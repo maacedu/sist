@@ -1,0 +1,332 @@
+// Motor de Cálculo Financeiro e Tabelas Oficiais — EL NATHAN INTELIGENTE
+
+export type OfficialVehicleCategory = 'VAN' | 'HR' | 'VUC' | 'MÉDIO 3/4';
+
+export type TollReimbursementStatus =
+  | 'reembolsavel_cliente'
+  | 'pago_empresa'
+  | 'adiantado_motorista'
+  | 'acerto_separado';
+
+export interface PricingBracket {
+  id: string;
+  minKm: number;
+  maxKm: number;
+  label: string;
+  rates: Record<string, number>;
+}
+
+export interface OfficialPricingConfig {
+  version: number;
+  aggregateBrackets: PricingBracket[];
+  clientBrackets: PricingBracket[];
+}
+
+export const INITIAL_VEHICLE_CATEGORIES = [
+  { code: 'VAN', label: 'VAN', description: 'Utilitário leve / Furgão', isOfficial: true, active: true },
+  { code: 'HR', label: 'HR', description: 'Hyundai HR / Caminhonete baú', isOfficial: true, active: true },
+  { code: 'VUC', label: 'VUC', description: 'Veículo Urbano de Carga', isOfficial: true, active: true },
+  { code: 'MÉDIO 3/4', label: 'MÉDIO 3/4', description: 'Caminhão médio 3/4', isOfficial: true, active: true },
+] as const;
+
+// SEÇÃO 4: TABELA OFICIAL DE PAGAMENTO DOS AGREGADOS (VALORES EXATOS)
+export const OFFICIAL_AGGREGATE_BRACKETS: PricingBracket[] = [
+  { id: 'agg_1_25', minKm: 1, maxKm: 25, label: '1–25 km', rates: { VAN: 248, HR: 250, VUC: 372, 'MÉDIO 3/4': 509 } },
+  { id: 'agg_26_50', minKm: 26, maxKm: 50, label: '26–50 km', rates: { VAN: 268, HR: 270, VUC: 383, 'MÉDIO 3/4': 521 } },
+  { id: 'agg_51_75', minKm: 51, maxKm: 75, label: '51–75 km', rates: { VAN: 273, HR: 275, VUC: 400, 'MÉDIO 3/4': 525 } },
+  { id: 'agg_76_100', minKm: 76, maxKm: 100, label: '76–100 km', rates: { VAN: 295, HR: 307, VUC: 409, 'MÉDIO 3/4': 558 } },
+  { id: 'agg_101_150', minKm: 101, maxKm: 150, label: '101–150 km', rates: { VAN: 324, HR: 342, VUC: 445, 'MÉDIO 3/4': 563 } },
+  { id: 'agg_151_200', minKm: 151, maxKm: 200, label: '151–200 km', rates: { VAN: 352, HR: 377, VUC: 489, 'MÉDIO 3/4': 668 } },
+  { id: 'agg_201_250', minKm: 201, maxKm: 250, label: '201–250 km', rates: { VAN: 451, HR: 487, VUC: 568, 'MÉDIO 3/4': 823 } },
+  { id: 'agg_251_300', minKm: 251, maxKm: 300, label: '251–300 km', rates: { VAN: 471, HR: 477, VUC: 548, 'MÉDIO 3/4': 843 } },
+  { id: 'agg_301_350', minKm: 301, maxKm: 350, label: '301–350 km', rates: { VAN: 559, HR: 569, VUC: 640, 'MÉDIO 3/4': 1066 } },
+  { id: 'agg_351_400', minKm: 351, maxKm: 400, label: '351–400 km', rates: { VAN: 579, HR: 589, VUC: 660, 'MÉDIO 3/4': 1086 } },
+  { id: 'agg_401_450', minKm: 401, maxKm: 450, label: '401–450 km', rates: { VAN: 666, HR: 679, VUC: 748, 'MÉDIO 3/4': 1188 } },
+  { id: 'agg_451_500', minKm: 451, maxKm: 500, label: '451–500 km', rates: { VAN: 686, HR: 699, VUC: 768, 'MÉDIO 3/4': 1208 } },
+];
+
+// SEÇÃO 5: TABELA OFICIAL DE FATURAMENTO DOS CLIENTES (VALORES EXATOS)
+export const OFFICIAL_CLIENT_BRACKETS: PricingBracket[] = [
+  { id: 'cli_1_50', minKm: 1, maxKm: 50, label: '1–50 km', rates: { VAN: 298, HR: 305, VUC: 443, 'MÉDIO 3/4': 581 } },
+  { id: 'cli_51_100', minKm: 51, maxKm: 100, label: '51–100 km', rates: { VAN: 325, HR: 337, VUC: 469, 'MÉDIO 3/4': 618 } },
+  { id: 'cli_101_150', minKm: 101, maxKm: 150, label: '101–150 km', rates: { VAN: 359, HR: 377, VUC: 505, 'MÉDIO 3/4': 623 } },
+  { id: 'cli_151_200', minKm: 151, maxKm: 200, label: '151–200 km', rates: { VAN: 392, HR: 417, VUC: 549, 'MÉDIO 3/4': 728 } },
+  { id: 'cli_201_250', minKm: 201, maxKm: 250, label: '201–250 km', rates: { VAN: 521, HR: 537, VUC: 638, 'MÉDIO 3/4': 933 } },
+  { id: 'cli_251_300', minKm: 251, maxKm: 300, label: '251–300 km', rates: { VAN: 521, HR: 537, VUC: 638, 'MÉDIO 3/4': 933 } },
+  { id: 'cli_301_350', minKm: 301, maxKm: 350, label: '301–350 km', rates: { VAN: 629, HR: 649, VUC: 750, 'MÉDIO 3/4': 1176 } },
+  { id: 'cli_351_400', minKm: 351, maxKm: 400, label: '351–400 km', rates: { VAN: 629, HR: 649, VUC: 750, 'MÉDIO 3/4': 1176 } },
+  { id: 'cli_401_450', minKm: 401, maxKm: 450, label: '401–450 km', rates: { VAN: 736, HR: 759, VUC: 858, 'MÉDIO 3/4': 1298 } },
+  { id: 'cli_451_500', minKm: 451, maxKm: 500, label: '451–500 km', rates: { VAN: 736, HR: 759, VUC: 858, 'MÉDIO 3/4': 1298 } },
+];
+
+export const OFFICIAL_PRICING_CONFIG: OfficialPricingConfig = {
+  version: 1,
+  aggregateBrackets: OFFICIAL_AGGREGATE_BRACKETS,
+  clientBrackets: OFFICIAL_CLIENT_BRACKETS,
+};
+
+export interface TollSummaryItem {
+  amount: number;
+  reimbursementStatus: TollReimbursementStatus;
+}
+
+export interface TripCalculationResult {
+  km: number;
+  vehicleCategory: string;
+  clientBracket: PricingBracket | null;
+  aggregateBracket: PricingBracket | null;
+  clientBracketLabel: string;
+  aggregateBracketLabel: string;
+  clientBilling: number;
+  aggregatePayment: number;
+  grossProfit: number;
+  tollsTotal: number;
+  tollsReimbursedByClient: number;
+  tollsPaidByCompany: number;
+  tollsAdvancedByDriver: number;
+  tollsSeparateSettlement: number;
+  companyExpenses: number;
+  netResult: number;
+  pricingSnapshot: {
+    tableVersion: number;
+    clientBracketId: string;
+    clientBracketLabel: string;
+    clientBilling: number;
+    aggregateBracketId: string;
+    aggregateBracketLabel: string;
+    aggregatePayment: number;
+    vehicleCategory: string;
+    calculatedAtIso: string;
+  };
+  outOfRange: boolean;
+  customNegotiatedPricing: boolean;
+  errorMessage?: string;
+}
+
+export function normalizeCategoryKey(category: string): string {
+  const upper = category.trim().toUpperCase();
+  if (upper === '3/4' || upper === 'MEDIO 3/4' || upper === 'MÉDIO 3/4' || upper === 'MEDIO' || upper === 'MÉDIO') {
+    return 'MÉDIO 3/4';
+  }
+  return upper;
+}
+
+export function findBracketForKm(brackets: PricingBracket[], km: number): PricingBracket | null {
+  if (!Number.isFinite(km) || km <= 0) return null;
+  // Support fractional km by rounding or inclusive ceiling within bracket bounds:
+  // e.g., 25.4 km -> if strictly between brackets, match Math.ceil(km) or floor?
+  // Standard KM tables use integer boundaries; for e.g. 25 -> 1-25, 26 -> 26-50.
+  const normalizedKm = Math.ceil(km);
+  return brackets.find((b) => normalizedKm >= b.minKm && normalizedKm <= b.maxKm) ?? null;
+}
+
+export function calculateTripFinancials(params: {
+  km: number;
+  vehicleCategory: string;
+  tolls?: TollSummaryItem[];
+  companyExpenses?: number;
+  pricingConfig?: OfficialPricingConfig;
+  customOverride?: { clientBilling: number; aggregatePayment: number } | null;
+}): TripCalculationResult {
+  const config = params.pricingConfig ?? OFFICIAL_PRICING_CONFIG;
+  const cat = normalizeCategoryKey(params.vehicleCategory);
+  const km = Number(params.km);
+  const companyExpenses = Number(params.companyExpenses ?? 0);
+
+  const clientBracket = findBracketForKm(config.clientBrackets, km);
+  const aggregateBracket = findBracketForKm(config.aggregateBrackets, km);
+
+  const tableClientBilling = clientBracket ? Number(clientBracket.rates[cat] ?? 0) : 0;
+  const tableAggregatePayment = aggregateBracket ? Number(aggregateBracket.rates[cat] ?? 0) : 0;
+
+  const isMissingFromTables =
+    !clientBracket || !aggregateBracket || tableClientBilling <= 0 || tableAggregatePayment <= 0;
+
+  const canUseCustomOverride =
+    Number.isFinite(km) &&
+    km > 0 &&
+    isMissingFromTables &&
+    Boolean(params.customOverride) &&
+    Number(params.customOverride?.clientBilling ?? 0) > 0 &&
+    Number(params.customOverride?.aggregatePayment ?? 0) > 0;
+
+  const clientBilling = canUseCustomOverride
+    ? Number(params.customOverride!.clientBilling)
+    : tableClientBilling;
+  const aggregatePayment = canUseCustomOverride
+    ? Number(params.customOverride!.aggregatePayment)
+    : tableAggregatePayment;
+  const grossProfit = Number((clientBilling - aggregatePayment).toFixed(2));
+
+  const tolls = params.tolls ?? [];
+  let tollsTotal = 0;
+  let tollsReimbursedByClient = 0;
+  let tollsPaidByCompany = 0;
+  let tollsAdvancedByDriver = 0;
+  let tollsSeparateSettlement = 0;
+
+  for (const t of tolls) {
+    const amt = Number(t.amount || 0);
+    tollsTotal += amt;
+    switch (t.reimbursementStatus) {
+      case 'reembolsavel_cliente':
+        tollsReimbursedByClient += amt;
+        break;
+      case 'pago_empresa':
+        tollsPaidByCompany += amt;
+        break;
+      case 'adiantado_motorista':
+        tollsAdvancedByDriver += amt;
+        break;
+      case 'acerto_separado':
+        tollsSeparateSettlement += amt;
+        break;
+    }
+  }
+
+  tollsTotal = Number(tollsTotal.toFixed(2));
+  tollsReimbursedByClient = Number(tollsReimbursedByClient.toFixed(2));
+  tollsPaidByCompany = Number(tollsPaidByCompany.toFixed(2));
+  tollsAdvancedByDriver = Number(tollsAdvancedByDriver.toFixed(2));
+  tollsSeparateSettlement = Number(tollsSeparateSettlement.toFixed(2));
+
+  // Regra Seção 7:
+  // Resultado após despesas = lucro bruto - despesas que efetivamente pertencem à empresa
+  // (Pedágio pago pela empresa reduz o resultado; pedágio reembolsado pelo cliente ou acerto separado não reduz duas vezes)
+  const netResult = Number((grossProfit - tollsPaidByCompany - companyExpenses).toFixed(2));
+
+  const maxConfiguredKm = Math.max(
+    500,
+    ...config.clientBrackets.map((b) => b.maxKm),
+    ...config.aggregateBrackets.map((b) => b.maxKm)
+  );
+
+  const outOfRange = !canUseCustomOverride && isMissingFromTables;
+  let errorMessage: string | undefined;
+  if (!Number.isFinite(km) || km <= 0) {
+    errorMessage = 'Quilometragem deve ser maior que zero.';
+  } else if (outOfRange && km > maxConfiguredKm) {
+    errorMessage = `Quilometragem (${km} km) acima da maior faixa cadastrada (${maxConfiguredKm} km). Informe um frete combinado abaixo ou adicione esta faixa em Administração > Tabelas.`;
+  } else if (outOfRange && (!clientBracket || !aggregateBracket)) {
+    errorMessage = 'Faixa de quilometragem não encontrada nas tabelas oficiais.';
+  } else if (outOfRange && (tableClientBilling <= 0 || tableAggregatePayment <= 0)) {
+    errorMessage = `Categoria "${cat}" não possui valor cadastrado nesta faixa. Cadastre o valor na tabela oficial no Admin ou use valor combinado.`;
+  }
+
+  const clientLabel = canUseCustomOverride
+    ? `Combinado (${km} km)`
+    : clientBracket?.label ?? 'Fora da faixa';
+  const aggLabel = canUseCustomOverride
+    ? `Combinado (${km} km)`
+    : aggregateBracket?.label ?? 'Fora da faixa';
+
+  return {
+    km,
+    vehicleCategory: cat,
+    clientBracket,
+    aggregateBracket,
+    clientBracketLabel: clientLabel,
+    aggregateBracketLabel: aggLabel,
+    clientBilling,
+    aggregatePayment,
+    grossProfit,
+    tollsTotal,
+    tollsReimbursedByClient,
+    tollsPaidByCompany,
+    tollsAdvancedByDriver,
+    tollsSeparateSettlement,
+    companyExpenses,
+    netResult,
+    pricingSnapshot: {
+      tableVersion: config.version,
+      clientBracketId: canUseCustomOverride ? 'custom_negotiated' : clientBracket?.id ?? 'custom',
+      clientBracketLabel: clientLabel,
+      clientBilling,
+      aggregateBracketId: canUseCustomOverride ? 'custom_negotiated' : aggregateBracket?.id ?? 'custom',
+      aggregateBracketLabel: aggLabel,
+      aggregatePayment,
+      vehicleCategory: cat,
+      calculatedAtIso: new Date().toISOString(),
+    },
+    outOfRange,
+    customNegotiatedPricing: canUseCustomOverride,
+    errorMessage,
+  };
+}
+
+export function formatBRL(value: number): string {
+  return new Intl.NumberFormat('pt-BR', {
+    style: 'currency',
+    currency: 'BRL',
+  }).format(value);
+}
+
+export interface MandatoryTestCaseResult {
+  id: string;
+  name: string;
+  category: string;
+  km: number;
+  expectedClient: number;
+  expectedAggregate: number;
+  expectedProfit: number;
+  actualClient: number;
+  actualAggregate: number;
+  actualProfit: number;
+  clientBracketLabel: string;
+  aggregateBracketLabel: string;
+  passed: boolean;
+}
+
+export function runMandatoryFinancialTests(config: OfficialPricingConfig = OFFICIAL_PRICING_CONFIG): {
+  mandatoryTests: MandatoryTestCaseResult[];
+  boundaryTestsPassed: number;
+  boundaryTestsTotal: number;
+  allPassed: boolean;
+} {
+  const cases = [
+    { id: 'T1', name: 'Teste 1 — VAN, 275 km', category: 'VAN', km: 275, expectedClient: 521, expectedAggregate: 471, expectedProfit: 50 },
+    { id: 'T2', name: 'Teste 2 — HR, 275 km', category: 'HR', km: 275, expectedClient: 537, expectedAggregate: 477, expectedProfit: 60 },
+    { id: 'T3', name: 'Teste 3 — VUC, 275 km', category: 'VUC', km: 275, expectedClient: 638, expectedAggregate: 548, expectedProfit: 90 },
+    { id: 'T4', name: 'Teste 4 — MÉDIO 3/4, 325 km', category: 'MÉDIO 3/4', km: 325, expectedClient: 1176, expectedAggregate: 1066, expectedProfit: 110 },
+  ];
+
+  const mandatoryTests: MandatoryTestCaseResult[] = cases.map((c) => {
+    const res = calculateTripFinancials({ km: c.km, vehicleCategory: c.category, pricingConfig: config });
+    const passed =
+      res.clientBilling === c.expectedClient &&
+      res.aggregatePayment === c.expectedAggregate &&
+      res.grossProfit === c.expectedProfit;
+    return {
+      ...c,
+      actualClient: res.clientBilling,
+      actualAggregate: res.aggregatePayment,
+      actualProfit: res.grossProfit,
+      clientBracketLabel: res.clientBracketLabel,
+      aggregateBracketLabel: res.aggregateBracketLabel,
+      passed,
+    };
+  });
+
+  // Boundary tests across all 1-500 km limits
+  const boundaryKms = [1, 25, 26, 50, 51, 75, 76, 100, 101, 150, 151, 200, 201, 250, 251, 300, 301, 350, 351, 400, 401, 450, 451, 500];
+  const categories = ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'];
+  let boundaryTestsPassed = 0;
+  let boundaryTestsTotal = 0;
+
+  for (const km of boundaryKms) {
+    for (const cat of categories) {
+      boundaryTestsTotal++;
+      const r = calculateTripFinancials({ km, vehicleCategory: cat, pricingConfig: config });
+      if (!r.outOfRange && r.clientBilling > 0 && r.aggregatePayment > 0 && r.grossProfit === r.clientBilling - r.aggregatePayment) {
+        boundaryTestsPassed++;
+      }
+    }
+  }
+
+  return {
+    mandatoryTests,
+    boundaryTestsPassed,
+    boundaryTestsTotal,
+    allPassed: mandatoryTests.every((t) => t.passed) && boundaryTestsPassed === boundaryTestsTotal,
+  };
+}

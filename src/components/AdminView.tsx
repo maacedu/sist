@@ -1,0 +1,1870 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Download,
+  Edit3,
+  FileSpreadsheet,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { User } from 'firebase/auth';
+import {
+  OFFICIAL_PRICING_CONFIG,
+  calculateTripFinancials,
+  formatBRL,
+  normalizeCategoryKey,
+  runMandatoryFinancialTests,
+  type OfficialPricingConfig,
+  type PricingBracket,
+  type TollReimbursementStatus,
+} from '../lib/pricing';
+import {
+  createTripWithTolls,
+  deleteClientAdmin,
+  deleteVehicleCategoryAdmin,
+  saveClient,
+  saveDriverWithPII,
+  savePricingTable,
+  saveVehicleCategory,
+  syncTeamAuthorizedUids,
+  updateAppSettings,
+  updateUserAccess,
+  updateVehicleCategory,
+} from '../lib/dataService';
+import {
+  downloadCsvTemplate,
+  normalizeBrazilianDate,
+  parseBrazilianMoney,
+  parseSpreadsheetFile,
+  pickRowField,
+} from '../lib/importers';
+import type {
+  AppSettings,
+  AuditLog,
+  Client,
+  ClientInvoice,
+  Driver,
+  Payment,
+  PricingTableDoc,
+  RecordStatus,
+  Toll,
+  Trip,
+  UserProfile,
+  UserRole,
+  VehicleCategory,
+} from '../types';
+
+interface AdminViewProps {
+  user: User;
+  authorizedUids: string[];
+  isAdmin: boolean;
+  clients: Client[];
+  categories: VehicleCategory[];
+  pricingTableDoc: PricingTableDoc | null;
+  pricingTables: PricingTableDoc[];
+  pricingConfig: OfficialPricingConfig;
+  settings: AppSettings | null;
+  settingsList: AppSettings[];
+  usersList: UserProfile[];
+  auditLogs: AuditLog[];
+  drivers: Driver[];
+  trips: Trip[];
+  tolls: Toll[];
+  payments: Payment[];
+  clientInvoices: ClientInvoice[];
+  onNotify: (msg: string) => void;
+}
+
+type AdminTab = 'clientes' | 'tabelas' | 'veiculos' | 'config' | 'importar' | 'usuarios' | 'auditoria';
+
+export const AdminView: React.FC<AdminViewProps> = ({
+  user,
+  authorizedUids,
+  isAdmin,
+  clients,
+  categories,
+  pricingTableDoc,
+  pricingTables,
+  pricingConfig,
+  settings,
+  settingsList,
+  usersList,
+  auditLogs,
+  drivers,
+  trips,
+  tolls,
+  payments,
+  clientInvoices,
+  onNotify,
+}) => {
+  const [tab, setTab] = useState<AdminTab>('tabelas');
+  const [auditSearch, setAuditSearch] = useState('');
+  const [syncingTeam, setSyncingTeam] = useState(false);
+
+  // Bulk CSV/Excel Import
+  type ImportTarget = 'drivers' | 'clients' | 'trips';
+  interface BulkPreviewRow {
+    rowIndex: number;
+    label: string;
+    detail: string;
+    status: 'ready' | 'duplicate' | 'error';
+    reason?: string;
+    payload?: unknown;
+  }
+  const [importTarget, setImportTarget] = useState<ImportTarget>('drivers');
+  const [importRows, setImportRows] = useState<BulkPreviewRow[]>([]);
+  const [importFilename, setImportFilename] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+  const [importStatusMsg, setImportStatusMsg] = useState<string | null>(null);
+  const bulkFileRef = useRef<HTMLInputElement | null>(null);
+
+  // Client Modal
+  const [clientModal, setClientModal] = useState(false);
+  const [editingClient, setEditingClient] = useState<Client | null>(null);
+  const [confirmDeleteClientId, setConfirmDeleteClientId] = useState<string | null>(null);
+  const [clientForm, setClientForm] = useState({
+    name: '',
+    document: '',
+    contactName: '',
+    phone: '',
+    defaultTollRule: 'reembolsavel_cliente' as TollReimbursementStatus,
+    status: 'ativo' as RecordStatus,
+    notes: '',
+  });
+
+  // New Vehicle Category
+  const [catCode, setCatCode] = useState('');
+  const [catLabel, setCatLabel] = useState('');
+  const [catDesc, setCatDesc] = useState('');
+
+  // Editable Pricing Tables
+  const [aggBrackets, setAggBrackets] = useState<PricingBracket[]>(pricingConfig.aggregateBrackets);
+  const [cliBrackets, setCliBrackets] = useState<PricingBracket[]>(pricingConfig.clientBrackets);
+  const [savingTables, setSavingTables] = useState(false);
+  const [newBracketMin, setNewBracketMin] = useState<number>(501);
+  const [newBracketMax, setNewBracketMax] = useState<number>(550);
+  const [newBracketTarget, setNewBracketTarget] = useState<'both' | 'aggregate' | 'client'>('both');
+
+  React.useEffect(() => {
+    setAggBrackets(pricingConfig.aggregateBrackets);
+    setCliBrackets(pricingConfig.clientBrackets);
+    const maxExisting = Math.max(
+      ...pricingConfig.aggregateBrackets.map((b) => b.maxKm),
+      ...pricingConfig.clientBrackets.map((b) => b.maxKm),
+      500
+    );
+    setNewBracketMin(maxExisting + 1);
+    setNewBracketMax(maxExisting + 50);
+  }, [pricingConfig]);
+
+  // Settings Form
+  const [companyName, setCompanyName] = useState(settings?.companyName || 'El Nathan Transportes');
+  const [defaultTollRule, setDefaultTollRule] = useState<TollReimbursementStatus>(
+    settings?.defaultTollRule || 'reembolsavel_cliente'
+  );
+  const [requireConfirm, setRequireConfirm] = useState(
+    settings?.requireConfirmationBeforeSave ?? true
+  );
+
+  React.useEffect(() => {
+    if (settings) {
+      setCompanyName(settings.companyName);
+      setDefaultTollRule(settings.defaultTollRule);
+      setRequireConfirm(settings.requireConfirmationBeforeSave);
+    }
+  }, [settings]);
+
+  const testResults = useMemo(
+    () =>
+      runMandatoryFinancialTests({
+        version: pricingConfig.version,
+        aggregateBrackets: aggBrackets,
+        clientBrackets: cliBrackets,
+      }),
+    [aggBrackets, cliBrackets, pricingConfig.version]
+  );
+
+  const activeCategoryCodes = useMemo(
+    () => categories.filter((c) => c.active).map((c) => c.code),
+    [categories]
+  );
+
+  const filteredAuditLogs = useMemo(() => {
+    const q = auditSearch.trim().toLowerCase();
+    if (!q) return auditLogs;
+    return auditLogs.filter(
+      (l) =>
+        l.summary.toLowerCase().includes(q) ||
+        l.actorEmail.toLowerCase().includes(q) ||
+        l.entityType.toLowerCase().includes(q)
+    );
+  }, [auditLogs, auditSearch]);
+
+  const openClientCreate = () => {
+    setEditingClient(null);
+    setClientForm({
+      name: '',
+      document: '',
+      contactName: '',
+      phone: '',
+      defaultTollRule: settings?.defaultTollRule || 'reembolsavel_cliente',
+      status: 'ativo',
+      notes: '',
+    });
+    setClientModal(true);
+  };
+
+  const openClientEdit = (cli: Client) => {
+    setEditingClient(cli);
+    setClientForm({
+      name: cli.name,
+      document: cli.document || '',
+      contactName: cli.contactName || '',
+      phone: cli.phone || '',
+      defaultTollRule: cli.defaultTollRule,
+      status: cli.status,
+      notes: cli.notes || '',
+    });
+    setClientModal(true);
+  };
+
+  const handleSaveClient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveClient({
+      user,
+      authorizedUids,
+      existingClient: editingClient ?? undefined,
+      ...clientForm,
+    });
+    onNotify(`Cliente ${clientForm.name} salvo.`);
+    setClientModal(false);
+  };
+
+  const handleAddCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!catCode.trim() || !catLabel.trim()) return;
+    await saveVehicleCategory({
+      user,
+      authorizedUids,
+      code: catCode,
+      label: catLabel,
+      description: catDesc,
+    });
+    onNotify(`Categoria ${catCode.toUpperCase()} cadastrada.`);
+    setCatCode('');
+    setCatLabel('');
+    setCatDesc('');
+  };
+
+  const handleAddCustomBracket = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+    const min = Math.floor(Number(newBracketMin));
+    const max = Math.floor(Number(newBracketMax));
+    if (min <= 500 || max < min || max > 5000) {
+      onNotify('Faixas adicionais devem começar acima de 500 km (501 até 5000 km).');
+      return;
+    }
+
+    const overlaps = (list: PricingBracket[]) =>
+      list.some((b) => min <= b.maxKm && max >= b.minKm);
+
+    if (
+      (newBracketTarget === 'both' || newBracketTarget === 'aggregate') &&
+      overlaps(aggBrackets)
+    ) {
+      onNotify(`A faixa ${min}–${max} km conflita com uma faixa existente na tabela dos agregados.`);
+      return;
+    }
+    if (
+      (newBracketTarget === 'both' || newBracketTarget === 'client') &&
+      overlaps(cliBrackets)
+    ) {
+      onNotify(`A faixa ${min}–${max} km conflita com uma faixa existente na tabela dos clientes.`);
+      return;
+    }
+
+    const baseRates: Record<string, number> = {};
+    for (const code of activeCategoryCodes) {
+      baseRates[code] = 0;
+    }
+    const label = `${min}–${max}`;
+
+    if (newBracketTarget === 'both' || newBracketTarget === 'aggregate') {
+      setAggBrackets((prev) =>
+        [
+          ...prev,
+          { id: `custom_agg_${min}_${max}_${Date.now()}`, minKm: min, maxKm: max, label, rates: { ...baseRates } },
+        ].sort((a, b) => a.minKm - b.minKm)
+      );
+    }
+    if (newBracketTarget === 'both' || newBracketTarget === 'client') {
+      setCliBrackets((prev) =>
+        [
+          ...prev,
+          { id: `custom_cli_${min}_${max}_${Date.now()}`, minKm: min, maxKm: max, label, rates: { ...baseRates } },
+        ].sort((a, b) => a.minKm - b.minKm)
+      );
+    }
+
+    setNewBracketMin(max + 1);
+    setNewBracketMax(max + 50);
+    onNotify(`Faixa ${label} km adicionada. Preencha os valores e clique em "Salvar Tabelas".`);
+  };
+
+  const handleSaveTables = async () => {
+    if (!pricingTableDoc) return;
+    setSavingTables(true);
+    try {
+      await savePricingTable({
+        user,
+        authorizedUids,
+        tableDoc: pricingTableDoc,
+        aggregateBrackets: aggBrackets,
+        clientBrackets: cliBrackets,
+      });
+      onNotify('Tabelas atualizadas. Viagens antigas mantiveram seus valores originais.');
+    } finally {
+      setSavingTables(false);
+    }
+  };
+
+  const handleRestoreOfficialTables = () => {
+    setAggBrackets(OFFICIAL_PRICING_CONFIG.aggregateBrackets);
+    setCliBrackets(OFFICIAL_PRICING_CONFIG.clientBrackets);
+    onNotify('Valores oficiais carregados no editor. Clique em "Salvar Tabelas" para persistir.');
+  };
+
+  const handleDeleteClient = async (cli: Client) => {
+    const hasLinks =
+      trips.some((t) => t.clientId === cli.id) ||
+      clientInvoices.some((inv) => inv.clientId === cli.id);
+    if (hasLinks) {
+      onNotify(
+        `Cliente ${cli.name} possui viagens/faturas vinculadas. Altere a situação para Inativo para preservar o histórico.`
+      );
+      setConfirmDeleteClientId(null);
+      return;
+    }
+    await deleteClientAdmin({ user, authorizedUids, client: cli });
+    onNotify(`Cliente ${cli.name} excluído.`);
+    setConfirmDeleteClientId(null);
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settings) return;
+    await updateAppSettings({
+      user,
+      authorizedUids,
+      settings,
+      updates: {
+        companyName,
+        defaultTollRule,
+        requireConfirmationBeforeSave: requireConfirm,
+      },
+    });
+    onNotify('Configurações operacionais salvas.');
+  };
+
+  const handleSyncTeamAccess = async () => {
+    if (!isAdmin) return;
+    setSyncingTeam(true);
+    try {
+      const teamUids = usersList.filter((u) => u.status === 'ativo').map((u) => u.uid);
+      const count = await syncTeamAuthorizedUids({
+        user,
+        teamUids,
+        drivers,
+        clients,
+        categories,
+        pricingTables,
+        settingsList,
+        trips,
+        tolls,
+        payments,
+        clientInvoices,
+      });
+      onNotify(`Permissões da equipe sincronizadas em ${count} registros.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao sincronizar equipe.');
+    } finally {
+      setSyncingTeam(false);
+    }
+  };
+
+  const handleDownloadBackup = () => {
+    const backup = {
+      exportedAt: new Date().toISOString(),
+      app: 'EL NATHAN INTELIGENTE',
+      drivers,
+      clients,
+      vehicleCategories: categories,
+      pricingTable: pricingTableDoc,
+      trips,
+      tolls,
+      payments,
+      clientInvoices,
+      settings,
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `elnathan_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    onNotify('Backup JSON gerado e baixado.');
+  };
+
+  const handleBulkSpreadsheetFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setImportBusy(true);
+    setImportStatusMsg(null);
+    setImportFilename(file.name);
+    try {
+      const parsed = await parseSpreadsheetFile(file);
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const preview: BulkPreviewRow[] = [];
+
+      if (importTarget === 'drivers') {
+        const existingPlates = new Set(
+          drivers.flatMap((d) => d.vehicles.map((v) => v.plate.toUpperCase().replace(/[^A-Z0-9]/g, '')))
+        );
+        const existingNames = new Set(drivers.map((d) => d.name.trim().toLowerCase()));
+
+        parsed.rows.forEach((row, idx) => {
+          const name = pickRowField(row, ['nome', 'motorista', 'nome_completo', 'name']);
+          const phone = pickRowField(row, ['telefone', 'celular', 'whatsapp', 'phone']);
+          const cpf = pickRowField(row, ['cpf', 'documento']);
+          const pixKey = pickRowField(row, ['pix', 'chave_pix', 'pix_key']);
+          const rawCat = pickRowField(row, ['categoria', 'veiculo', 'tipo_veiculo', 'category']) || 'VAN';
+          const category = normalizeCategoryKey(rawCat);
+          const plate = pickRowField(row, ['placa', 'plate'])
+            .toUpperCase()
+            .replace(/[^A-Z0-9]/g, '');
+          const model = pickRowField(row, ['modelo', 'model']);
+
+          if (!name || !plate) {
+            preview.push({
+              rowIndex: idx + 2,
+              label: name || '(Sem nome)',
+              detail: plate || 'Sem placa',
+              status: 'error',
+              reason: 'Nome e placa são obrigatórios.',
+            });
+            return;
+          }
+          if (existingPlates.has(plate) || existingNames.has(name.toLowerCase())) {
+            preview.push({
+              rowIndex: idx + 2,
+              label: name,
+              detail: `${category} · ${plate}`,
+              status: 'duplicate',
+              reason: 'Motorista ou placa já cadastrado.',
+            });
+            return;
+          }
+          existingPlates.add(plate);
+          existingNames.add(name.toLowerCase());
+          preview.push({
+            rowIndex: idx + 2,
+            label: name,
+            detail: `${category} · ${plate}${phone ? ` · ${phone}` : ''}`,
+            status: 'ready',
+            payload: {
+              name,
+              phone: phone || 'Não informado',
+              cpf: cpf || 'Não informado',
+              pixKey,
+              vehicles: [{ id: `veh_${Date.now()}_${idx}`, category, plate, model }],
+            },
+          });
+        });
+      } else if (importTarget === 'clients') {
+        const existingClients = new Set(clients.map((c) => c.name.trim().toLowerCase()));
+        parsed.rows.forEach((row, idx) => {
+          const name = pickRowField(row, ['nome', 'cliente', 'razao_social', 'name']);
+          const document = pickRowField(row, ['cnpj', 'cpf', 'cnpj_cpf', 'documento']);
+          const contactName = pickRowField(row, ['contato', 'responsavel', 'contact']);
+          const phone = pickRowField(row, ['telefone', 'celular', 'whatsapp', 'phone']);
+          const ruleRaw = pickRowField(row, ['regra_pedagio', 'pedagio', 'toll_rule']).toLowerCase();
+          let defaultTollRule: TollReimbursementStatus = settings?.defaultTollRule || 'reembolsavel_cliente';
+          if (ruleRaw.includes('motorista') || ruleRaw.includes('adiant')) defaultTollRule = 'adiantado_motorista';
+          else if (ruleRaw.includes('empresa')) defaultTollRule = 'pago_empresa';
+          else if (ruleRaw.includes('separado')) defaultTollRule = 'acerto_separado';
+
+          if (!name || name.length < 2) {
+            preview.push({
+              rowIndex: idx + 2,
+              label: '(Sem nome)',
+              detail: '-',
+              status: 'error',
+              reason: 'Nome do cliente obrigatório.',
+            });
+            return;
+          }
+          if (existingClients.has(name.toLowerCase())) {
+            preview.push({
+              rowIndex: idx + 2,
+              label: name,
+              detail: document || 'Sem CNPJ/CPF',
+              status: 'duplicate',
+              reason: 'Cliente já cadastrado.',
+            });
+            return;
+          }
+          existingClients.add(name.toLowerCase());
+          preview.push({
+            rowIndex: idx + 2,
+            label: name,
+            detail: `${document || 'Sem doc.'}${phone ? ` · ${phone}` : ''}`,
+            status: 'ready',
+            payload: { name, document, contactName, phone, defaultTollRule },
+          });
+        });
+      } else {
+        parsed.rows.forEach((row, idx) => {
+          const tripDate = normalizeBrazilianDate(
+            pickRowField(row, ['data', 'data_viagem', 'date']),
+            todayIso
+          );
+          const driverRaw = pickRowField(row, ['motorista', 'driver', 'nome_motorista']);
+          const catRaw = pickRowField(row, ['categoria', 'veiculo', 'category']);
+          const plateRaw = pickRowField(row, ['placa', 'plate'])
+            .toUpperCase()
+            .replace(/[^A-Z0-9]/g, '');
+          const clientRaw = pickRowField(row, ['cliente', 'client']);
+          const km = Number(
+            String(pickRowField(row, ['km', 'quilometragem', 'distancia'])).replace(',', '.')
+          );
+          const tollAmt = parseBrazilianMoney(pickRowField(row, ['pedagio', 'pedagios', 'toll']));
+          const companyExpenses = parseBrazilianMoney(
+            pickRowField(row, ['despesas', 'despesa', 'expenses'])
+          );
+          const customClient = parseBrazilianMoney(
+            pickRowField(row, ['frete_cliente_combinado', 'valor_cliente_combinado'])
+          );
+          const customAgg = parseBrazilianMoney(
+            pickRowField(row, ['frete_agregado_combinado', 'valor_agregado_combinado'])
+          );
+          const notes = pickRowField(row, ['observacoes', 'obs', 'notes']);
+
+          const matchedDriver = drivers.find(
+            (d) =>
+              d.name.trim().toLowerCase() === driverRaw.trim().toLowerCase() ||
+              (driverRaw.trim().length >= 3 &&
+                d.name.trim().toLowerCase().includes(driverRaw.trim().toLowerCase()))
+          );
+          if (!matchedDriver) {
+            preview.push({
+              rowIndex: idx + 2,
+              label: driverRaw || '(Sem motorista)',
+              detail: `${tripDate} · ${km || 0} km`,
+              status: 'error',
+              reason: 'Motorista não encontrado no cadastro.',
+            });
+            return;
+          }
+          if (!Number.isFinite(km) || km <= 0 || km > 5000) {
+            preview.push({
+              rowIndex: idx + 2,
+              label: matchedDriver.name,
+              detail: `${tripDate}`,
+              status: 'error',
+              reason: 'KM inválido (deve ser entre 1 e 5000).',
+            });
+            return;
+          }
+
+          const vehicleCategory = catRaw
+            ? normalizeCategoryKey(catRaw)
+            : matchedDriver.defaultVehicleCategory;
+          const vehiclePlate =
+            plateRaw ||
+            matchedDriver.vehicles.find((v) => v.category.toUpperCase() === vehicleCategory)?.plate ||
+            matchedDriver.defaultPlate;
+          const matchedClient = clientRaw
+            ? clients.find((c) => c.name.trim().toLowerCase() === clientRaw.trim().toLowerCase()) ??
+              clients.find((c) => c.name.trim().toLowerCase().includes(clientRaw.trim().toLowerCase())) ??
+              null
+            : null;
+          const tollRule: TollReimbursementStatus =
+            matchedClient?.defaultTollRule || settings?.defaultTollRule || 'reembolsavel_cliente';
+
+          const calc = calculateTripFinancials({
+            km,
+            vehicleCategory,
+            tolls: tollAmt > 0 ? [{ amount: tollAmt, reimbursementStatus: tollRule }] : [],
+            companyExpenses,
+            pricingConfig,
+            customOverride:
+              customClient > 0 && customAgg > 0
+                ? { clientBilling: customClient, aggregatePayment: customAgg }
+                : null,
+          });
+
+          if (calc.outOfRange) {
+            preview.push({
+              rowIndex: idx + 2,
+              label: `${matchedDriver.name} (${vehicleCategory})`,
+              detail: `${tripDate} · ${km} km`,
+              status: 'error',
+              reason: calc.errorMessage || 'KM ou categoria fora da tabela.',
+            });
+            return;
+          }
+
+          preview.push({
+            rowIndex: idx + 2,
+            label: `${matchedDriver.name} · ${vehicleCategory} (${km} km)`,
+            detail: `${tripDate} · Fat. ${formatBRL(calc.clientBilling)} · Agreg. ${formatBRL(
+              calc.aggregatePayment
+            )} · Lucro ${formatBRL(calc.grossProfit)}`,
+            status: 'ready',
+            payload: {
+              driver: matchedDriver,
+              vehicleCategory,
+              vehiclePlate,
+              client: matchedClient,
+              km,
+              tripDate,
+              tolls:
+                tollAmt > 0
+                  ? [
+                      {
+                        id: `tol_imp_${idx}`,
+                        amount: tollAmt,
+                        highway: '',
+                        plaza: '',
+                        paidBy: tollRule === 'adiantado_motorista' ? 'motorista' : 'empresa',
+                        paymentMethod: 'tag',
+                        tagOperator: 'Sem Parar',
+                        reimbursementStatus: tollRule,
+                        receiptRef: 'Importado em lote',
+                      },
+                    ]
+                  : [],
+              companyExpenses,
+              customOverride:
+                calc.customNegotiatedPricing && customClient > 0 && customAgg > 0
+                  ? { clientBilling: customClient, aggregatePayment: customAgg }
+                  : null,
+              notes: notes || (clientRaw && !matchedClient ? `Cliente planilha: ${clientRaw}` : ''),
+            },
+          });
+        });
+      }
+
+      setImportRows(preview);
+      const readyCount = preview.filter((r) => r.status === 'ready').length;
+      setImportStatusMsg(`${preview.length} linha(s) lida(s): ${readyCount} pronta(s) para importar.`);
+    } catch (err) {
+      setImportStatusMsg(err instanceof Error ? err.message : 'Erro ao ler planilha.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleCommitBulkImport = async () => {
+    const readyRows = importRows.filter((r) => r.status === 'ready' && r.payload);
+    if (readyRows.length === 0 || !isAdmin) return;
+
+    setImportBusy(true);
+    try {
+      let imported = 0;
+      for (const row of readyRows) {
+        if (importTarget === 'drivers') {
+          const p = row.payload as {
+            name: string;
+            phone: string;
+            cpf: string;
+            pixKey?: string;
+            vehicles: Array<{ id: string; category: string; plate: string; model?: string }>;
+          };
+          await saveDriverWithPII({
+            user,
+            authorizedUids,
+            name: p.name,
+            phone: p.phone,
+            cpf: p.cpf,
+            pixKey: p.pixKey,
+            vehicles: p.vehicles,
+            status: 'ativo',
+            notes: 'Importado em lote',
+          });
+        } else if (importTarget === 'clients') {
+          const p = row.payload as {
+            name: string;
+            document?: string;
+            contactName?: string;
+            phone?: string;
+            defaultTollRule: TollReimbursementStatus;
+          };
+          await saveClient({
+            user,
+            authorizedUids,
+            name: p.name,
+            document: p.document,
+            contactName: p.contactName,
+            phone: p.phone,
+            defaultTollRule: p.defaultTollRule,
+            status: 'ativo',
+            notes: 'Importado em lote',
+          });
+        } else {
+          const p = row.payload as Parameters<typeof createTripWithTolls>[0];
+          await createTripWithTolls({
+            user,
+            authorizedUids,
+            settings,
+            pricingConfig,
+            driver: p.driver,
+            vehicleCategory: p.vehicleCategory,
+            vehiclePlate: p.vehiclePlate,
+            client: p.client,
+            km: p.km,
+            tripDate: p.tripDate,
+            tolls: p.tolls,
+            companyExpenses: p.companyExpenses,
+            customOverride: p.customOverride,
+            notes: p.notes,
+            source: 'manual',
+          });
+        }
+        imported++;
+      }
+      onNotify(`${imported} registro(s) importado(s) em lote com sucesso.`);
+      setImportRows([]);
+      setImportFilename('');
+      setImportStatusMsg(`${imported} registro(s) gravado(s) no banco.`);
+    } catch (err) {
+      setImportStatusMsg(err instanceof Error ? err.message : 'Erro durante a gravação em lote.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Apple Segmented Sub-navigation */}
+      <div className="ios-card p-3">
+        <div className="ios-segmented w-full sm:w-auto">
+          {(
+            [
+              ['tabelas', 'Tabelas Oficiais'],
+              ['clientes', 'Clientes'],
+              ['veiculos', 'Categorias de Veículos'],
+              ['config', 'Configurações & Backup'],
+              ['importar', 'Importar Planilhas'],
+              ['usuarios', 'Usuários e Permissões'],
+              ['auditoria', 'Auditoria & Testes'],
+            ] as Array<[AdminTab, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setTab(key)}
+              className={`ios-segmented-item ${
+                tab === key ? 'ios-segmented-active' : 'ios-segmented-idle'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* TAB: TABELAS OFICIAIS */}
+      {tab === 'tabelas' && (
+        <div className="space-y-6">
+          <div className="ios-card flex flex-wrap items-center justify-between gap-4 p-5">
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
+                Tabelas Oficiais Independentes (Versão {pricingTableDoc?.version ?? 1})
+              </h2>
+              <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Alterações futuras afetam somente novas viagens. Todas as viagens antigas preservam seus snapshots originais.
+              </p>
+            </div>
+            {isAdmin && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRestoreOfficialTables}
+                  className="ios-btn-secondary"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Restaurar Padrão Oficial
+                </button>
+                <button
+                  type="button"
+                  disabled={savingTables}
+                  onClick={handleSaveTables}
+                  className="ios-btn-primary"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {savingTables ? 'Salvando...' : 'Salvar Tabelas'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {isAdmin && (
+            <form
+              onSubmit={handleAddCustomBracket}
+              className="ios-card flex flex-wrap items-end justify-between gap-4 p-5"
+            >
+              <div>
+                <h3 className="font-display text-sm font-bold text-[#1D1D1F] dark:text-white">
+                  Adicionar Nova Faixa de KM (&gt; 500 km)
+                </h3>
+                <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  As faixas oficiais de 1 a 500 km são preservadas. Adicione novas faixas estendidas conforme necessidade.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-end gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    KM Inicial
+                  </label>
+                  <input
+                    type="number"
+                    min={501}
+                    max={5000}
+                    value={newBracketMin}
+                    onChange={(e) => setNewBracketMin(Number(e.target.value))}
+                    className="ios-input mt-1 w-24 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    KM Final
+                  </label>
+                  <input
+                    type="number"
+                    min={501}
+                    max={5000}
+                    value={newBracketMax}
+                    onChange={(e) => setNewBracketMax(Number(e.target.value))}
+                    className="ios-input mt-1 w-24 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Aplicar em
+                  </label>
+                  <select
+                    value={newBracketTarget}
+                    onChange={(e) =>
+                      setNewBracketTarget(e.target.value as 'both' | 'aggregate' | 'client')
+                    }
+                    className="ios-input mt-1 py-1.5 text-xs"
+                  >
+                    <option value="both">Ambas as Tabelas</option>
+                    <option value="aggregate">Somente Agregados</option>
+                    <option value="client">Somente Clientes</option>
+                  </select>
+                </div>
+                <button type="submit" className="ios-btn-secondary">
+                  <Plus className="h-3.5 w-3.5" />
+                  Adicionar Faixa
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+            {/* Tabela Agregados */}
+            <div className="ios-card overflow-hidden">
+              <div className="border-b border-black/[0.06] px-5 py-3.5 dark:border-white/[0.08]">
+                <h3 className="font-display text-sm font-bold text-[#1D1D1F] dark:text-white">
+                  1. Tabela Oficial de Pagamento dos Agregados
+                </h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-black/[0.06] text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                      <th className="px-4 py-2.5">Faixa KM</th>
+                      {activeCategoryCodes.map((code) => (
+                        <th key={code} className="px-3 py-2.5 text-right">
+                          {code}
+                        </th>
+                      ))}
+                      {isAdmin && <th className="px-2 py-2.5" />}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                    {aggBrackets.map((b, bIdx) => {
+                      const isCustom = !b.id.startsWith('agg_');
+                      return (
+                        <tr key={b.id}>
+                          <td className="px-4 py-2 font-mono font-semibold whitespace-nowrap">
+                            {b.label}
+                          </td>
+                          {activeCategoryCodes.map((code) => (
+                            <td key={code} className="px-2 py-1.5 text-right">
+                              <input
+                                type="number"
+                                disabled={!isAdmin}
+                                value={b.rates[code] ?? 0}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  setAggBrackets((prev) =>
+                                    prev.map((row, idx) =>
+                                      idx === bIdx
+                                        ? { ...row, rates: { ...row.rates, [code]: val } }
+                                        : row
+                                    )
+                                  );
+                                }}
+                                className="ios-input w-20 px-2 py-1 text-right font-mono text-xs disabled:border-transparent disabled:bg-transparent"
+                              />
+                            </td>
+                          ))}
+                          {isAdmin && (
+                            <td className="px-2 py-1.5 text-right">
+                              {isCustom && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAggBrackets((prev) => prev.filter((row) => row.id !== b.id))
+                                  }
+                                  className="rounded-lg p-1 text-[#D92D20] hover:bg-red-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
+                                  title="Remover faixa personalizada"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Tabela Clientes */}
+            <div className="ios-card overflow-hidden">
+              <div className="border-b border-black/[0.06] px-5 py-3.5 dark:border-white/[0.08]">
+                <h3 className="font-display text-sm font-bold text-[#1D1D1F] dark:text-white">
+                  2. Tabela Oficial de Faturamento dos Clientes
+                </h3>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-black/[0.06] text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                      <th className="px-4 py-2.5">Faixa KM Cliente</th>
+                      {activeCategoryCodes.map((code) => (
+                        <th key={code} className="px-3 py-2.5 text-right">
+                          {code}
+                        </th>
+                      ))}
+                      {isAdmin && <th className="px-2 py-2.5" />}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                    {cliBrackets.map((b, bIdx) => {
+                      const isCustom = !b.id.startsWith('cli_');
+                      return (
+                        <tr key={b.id}>
+                          <td className="px-4 py-2 font-mono font-semibold whitespace-nowrap">
+                            {b.label}
+                          </td>
+                          {activeCategoryCodes.map((code) => (
+                            <td key={code} className="px-2 py-1.5 text-right">
+                              <input
+                                type="number"
+                                disabled={!isAdmin}
+                                value={b.rates[code] ?? 0}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  setCliBrackets((prev) =>
+                                    prev.map((row, idx) =>
+                                      idx === bIdx
+                                        ? { ...row, rates: { ...row.rates, [code]: val } }
+                                        : row
+                                    )
+                                  );
+                                }}
+                                className="ios-input w-20 px-2 py-1 text-right font-mono text-xs disabled:border-transparent disabled:bg-transparent"
+                              />
+                            </td>
+                          ))}
+                          {isAdmin && (
+                            <td className="px-2 py-1.5 text-right">
+                              {isCustom && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCliBrackets((prev) => prev.filter((row) => row.id !== b.id))
+                                  }
+                                  className="rounded-lg p-1 text-[#D92D20] hover:bg-red-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
+                                  title="Remover faixa personalizada"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: CLIENTES */}
+      {tab === 'clientes' && (
+        <div className="space-y-4">
+          <div className="ios-card flex items-center justify-between p-5">
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
+                Clientes / Embarcadores
+              </h2>
+              <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Configure a regra padrão de reembolso de pedágios por cliente.
+              </p>
+            </div>
+            {isAdmin && (
+              <button type="button" onClick={openClientCreate} className="ios-btn-primary">
+                <Plus className="h-4 w-4" />
+                Novo Cliente
+              </button>
+            )}
+          </div>
+
+          <div className="ios-card overflow-hidden">
+            {clients.length === 0 ? (
+              <p className="px-6 py-10 text-center text-xs text-[#8E8E93]">
+                Nenhum cliente cadastrado ainda.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                      <th className="px-5 py-3">Cliente</th>
+                      <th className="px-3 py-3">CNPJ/Doc</th>
+                      <th className="px-3 py-3">Contato</th>
+                      <th className="px-3 py-3">Regra Padrão Pedágio</th>
+                      <th className="px-3 py-3">Situação</th>
+                      <th className="px-5 py-3 text-right">Editar</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                    {clients.map((cli) => (
+                      <tr key={cli.id}>
+                        <td className="px-5 py-3 font-medium">{cli.name}</td>
+                        <td className="px-3 py-3 font-mono text-xs">{cli.document || '—'}</td>
+                        <td className="px-3 py-3 text-xs">{cli.contactName || cli.phone || '—'}</td>
+                        <td className="px-3 py-3 text-xs">{cli.defaultTollRule}</td>
+                        <td className="px-3 py-3 text-xs font-semibold">{cli.status}</td>
+                        <td className="px-5 py-3 text-right">
+                          {isAdmin && (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openClientEdit(cli)}
+                                className="rounded-lg p-1.5 text-[#636366] hover:bg-[#007AFF]/10 hover:text-[#007AFF] dark:text-[#AEAEB2] dark:hover:bg-[#0A84FF]/20"
+                                title="Editar cliente"
+                              >
+                                <Edit3 className="h-4 w-4" />
+                              </button>
+                              {confirmDeleteClientId === cli.id ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteClient(cli)}
+                                    className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] dark:bg-[#FF453A]"
+                                  >
+                                    Excluir
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteClientId(null)}
+                                    className="ios-btn-secondary px-2 py-1 text-[11px]"
+                                  >
+                                    Não
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteClientId(cli.id)}
+                                  className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                                  title="Excluir cliente"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: VEICULOS */}
+      {tab === 'veiculos' && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="ios-card p-5">
+            <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+              Categorias Cadastradas
+            </h3>
+            <div className="mt-4 divide-y divide-black/[0.05] dark:divide-white/[0.08]">
+              {categories.map((cat) => (
+                <div key={cat.id} className="flex items-center justify-between gap-3 py-3 text-sm">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <p className="font-bold">{cat.code}</p>
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          cat.active
+                            ? 'text-[#15803D] dark:text-[#30D158]'
+                            : 'text-[#8E8E93]'
+                        }`}
+                      >
+                        {cat.active ? 'Ativa' : 'Inativa'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                      {cat.description || cat.label}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-[#8E8E93]">
+                      {cat.isOfficial ? 'Oficial' : 'Personalizada'}
+                    </span>
+                    {isAdmin && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await updateVehicleCategory({
+                              user,
+                              authorizedUids,
+                              category: cat,
+                              updates: {
+                                label: cat.label,
+                                description: cat.description,
+                                active: !cat.active,
+                              },
+                            });
+                            onNotify(
+                              `Categoria ${cat.code} marcada como ${!cat.active ? 'Ativa' : 'Inativa'}.`
+                            );
+                          }}
+                          className="ios-btn-secondary px-2.5 py-1 text-[11px]"
+                        >
+                          {cat.active ? 'Desativar' : 'Ativar'}
+                        </button>
+                        {!cat.isOfficial && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await deleteVehicleCategoryAdmin({
+                                user,
+                                authorizedUids,
+                                category: cat,
+                              });
+                              onNotify(`Categoria ${cat.code} removida.`);
+                            }}
+                            className="rounded-lg p-1.5 text-[#D92D20] hover:bg-red-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
+                            title="Excluir categoria personalizada"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {isAdmin && (
+            <form onSubmit={handleAddCategory} className="ios-card p-5">
+              <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                Cadastrar Nova Categoria
+              </h3>
+              <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Após cadastrar, preencha os valores dessa nova categoria na aba "Tabelas Oficiais".
+              </p>
+              <div className="mt-4 space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Código (ex: TOCO, TRUCK) *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={catCode}
+                    onChange={(e) => setCatCode(e.target.value.toUpperCase())}
+                    className="ios-input mt-1 w-full py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Nome de Exibição *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={catLabel}
+                    onChange={(e) => setCatLabel(e.target.value)}
+                    className="ios-input mt-1 w-full py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Descrição
+                  </label>
+                  <input
+                    type="text"
+                    value={catDesc}
+                    onChange={(e) => setCatDesc(e.target.value)}
+                    className="ios-input mt-1 w-full py-2"
+                  />
+                </div>
+                <button type="submit" className="ios-btn-primary">
+                  Adicionar Categoria
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* TAB: CONFIG & BACKUP */}
+      {tab === 'config' && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <form onSubmit={handleSaveSettings} className="ios-card p-6">
+            <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+              Regras Financeiras e Pedágio
+            </h3>
+            <div className="mt-4 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Nome da Transportadora
+                </label>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={companyName}
+                  onChange={(e) => setCompanyName(e.target.value)}
+                  className="ios-input mt-1 w-full py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Regra Padrão de Pedágio
+                </label>
+                <select
+                  disabled={!isAdmin}
+                  value={defaultTollRule}
+                  onChange={(e) => setDefaultTollRule(e.target.value as TollReimbursementStatus)}
+                  className="ios-input mt-1 w-full py-2"
+                >
+                  <option value="reembolsavel_cliente">Reembolsado pelo Cliente</option>
+                  <option value="adiantado_motorista">Adiantado pelo Motorista</option>
+                  <option value="pago_empresa">Pago pela Empresa</option>
+                  <option value="acerto_separado">Acerto Separado</option>
+                </select>
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-[12px] bg-[#F2F2F7] px-3.5 py-2.5 dark:bg-[#2C2C2E]">
+                <span className="text-xs font-medium text-[#1D1D1F] dark:text-white">
+                  Exigir confirmação explícita antes de salvar lançamentos da IA
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={!isAdmin}
+                  aria-checked={requireConfirm}
+                  onClick={() => isAdmin && setRequireConfirm((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                    requireConfirm
+                      ? 'bg-[#34C759] dark:bg-[#30D158]'
+                      : 'bg-black/15 dark:bg-white/20'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                      requireConfirm ? 'translate-x-5.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+              {isAdmin && (
+                <button type="submit" className="ios-btn-primary">
+                  Salvar Configurações
+                </button>
+              )}
+            </div>
+          </form>
+
+          <div className="ios-card p-6">
+            <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+              Backup Completo dos Dados
+            </h3>
+            <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+              Exporte uma cópia integral de motoristas, clientes, viagens, pedágios, pagamentos e tabelas oficiais em formato JSON.
+            </p>
+            <div className="mt-4 grid grid-cols-3 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]">
+              <div>
+                <span>Viagens</span>
+                <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                  {trips.length}
+                </p>
+              </div>
+              <div>
+                <span>Motoristas</span>
+                <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                  {drivers.length}
+                </p>
+              </div>
+              <div>
+                <span>Pagamentos</span>
+                <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                  {payments.length}
+                </p>
+              </div>
+            </div>
+            <button type="button" onClick={handleDownloadBackup} className="ios-btn-primary mt-5">
+              <Download className="h-4 w-4" />
+              Baixar Backup JSON
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: IMPORTAÇÃO EM LOTE */}
+      {tab === 'importar' && (
+        <div className="space-y-6">
+          <div className="ios-card p-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-black/[0.06] pb-4 dark:border-white/[0.08]">
+              <div>
+                <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                  Importação em Lote via Planilha (CSV / Excel)
+                </h3>
+                <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  Migre motoristas, clientes ou histórico de viagens usando modelos padronizados com validação financeira oficial.
+                </p>
+              </div>
+              <div className="ios-segmented">
+                {(
+                  [
+                    ['drivers', 'Motoristas'],
+                    ['clients', 'Clientes'],
+                    ['trips', 'Viagens'],
+                  ] as Array<[ImportTarget, string]>
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => {
+                      setImportTarget(k);
+                      setImportRows([]);
+                      setImportStatusMsg(null);
+                      setImportFilename('');
+                    }}
+                    className={`ios-segmented-item ${
+                      importTarget === k ? 'ios-segmented-active' : 'ios-segmented-idle'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {!isAdmin ? (
+              <div className="mt-4 flex items-center gap-2 rounded-[12px] bg-amber-50 p-3.5 text-xs text-amber-800 dark:bg-amber-950/35 dark:text-amber-200">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>Somente administradores podem executar importações em lote.</span>
+              </div>
+            ) : (
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <input
+                  ref={bulkFileRef}
+                  type="file"
+                  accept=".csv,.xlsx"
+                  onChange={handleBulkSpreadsheetFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={importBusy}
+                  onClick={() => bulkFileRef.current?.click()}
+                  className="ios-btn-primary"
+                >
+                  <Upload className="h-4 w-4" />
+                  {importBusy ? 'Processando...' : 'Selecionar Planilha (.csv ou .xlsx)'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (importTarget === 'drivers') {
+                      downloadCsvTemplate(
+                        'modelo_importacao_motoristas.csv',
+                        ['nome', 'telefone', 'cpf', 'pix', 'categoria', 'placa', 'modelo'],
+                        [
+                          ['Carlos Pereira', '(11) 98888-1122', '123.456.789-00', 'carlos@pix.com', 'VAN', 'ABC1D23', 'Renault Master'],
+                          ['Marcos Souza', '(11) 97777-3344', '', '11977773344', 'VUC', 'DEF4G56', 'VW Delivery'],
+                        ]
+                      );
+                    } else if (importTarget === 'clients') {
+                      downloadCsvTemplate(
+                        'modelo_importacao_clientes.csv',
+                        ['nome', 'cnpj_cpf', 'contato', 'telefone', 'regra_pedagio'],
+                        [
+                          ['Distribuidora Alfa Ltda', '12.345.678/0001-90', 'Fernanda', '(11) 94002-8922', 'reembolsavel_cliente'],
+                          ['Mercado Beta S.A.', '98.765.432/0001-10', 'Ricardo', '(11) 93322-1100', 'adiantado_motorista'],
+                        ]
+                      );
+                    } else {
+                      downloadCsvTemplate(
+                        'modelo_importacao_viagens.csv',
+                        ['data', 'motorista', 'categoria', 'placa', 'cliente', 'km', 'pedagio', 'despesas', 'observacoes'],
+                        [
+                          ['05/12/2026', 'Carlos Pereira', 'VAN', 'ABC1D23', 'Distribuidora Alfa Ltda', '275', '38,90', '0', 'Rota Campinas'],
+                          ['05/12/2026', 'Marcos Souza', 'VUC', 'DEF4G56', '', '140', '0', '0', 'Entrega centro'],
+                        ]
+                      );
+                    }
+                  }}
+                  className="ios-btn-secondary"
+                >
+                  <FileSpreadsheet className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                  Baixar Modelo CSV
+                </button>
+
+                {importFilename && (
+                  <span className="font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
+                    Arquivo: {importFilename}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {importStatusMsg && (
+              <p className="mt-3 text-xs font-medium text-[#0051D5] dark:text-[#64D2FF]">
+                {importStatusMsg}
+              </p>
+            )}
+
+            {importRows.length > 0 && (
+              <div className="mt-5 space-y-4">
+                <div className="max-h-80 overflow-y-auto rounded-[14px] border border-black/[0.06] dark:border-white/[0.08]">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-black/[0.06] bg-[#F2F2F7] text-[#636366] dark:border-white/[0.08] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]">
+                        <th className="px-4 py-2">Linha</th>
+                        <th className="px-3 py-2">Registro</th>
+                        <th className="px-3 py-2">Resumo / Cálculo</th>
+                        <th className="px-4 py-2 text-right">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                      {importRows.map((r) => (
+                        <tr key={r.rowIndex}>
+                          <td className="px-4 py-2 font-mono text-[#8E8E93]">#{r.rowIndex}</td>
+                          <td className="px-3 py-2 font-semibold text-[#1D1D1F] dark:text-white">
+                            {r.label}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-[#636366] dark:text-[#AEAEB2]">
+                            {r.detail}
+                          </td>
+                          <td className="px-4 py-2 text-right font-semibold">
+                            {r.status === 'ready' ? (
+                              <span className="text-[#15803D] dark:text-[#30D158]">Pronto</span>
+                            ) : r.status === 'duplicate' ? (
+                              <span className="text-[#B45309] dark:text-[#FF9F0A]">{r.reason}</span>
+                            ) : (
+                              <span className="text-[#D92D20] dark:text-[#FF453A]">{r.reason}</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {isAdmin && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4 dark:border-white/[0.08]">
+                    <span className="font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
+                      {importRows.filter((r) => r.status === 'ready').length} pronto(s) ·{' '}
+                      {importRows.filter((r) => r.status === 'duplicate').length} duplicado(s) ·{' '}
+                      {importRows.filter((r) => r.status === 'error').length} erro(s)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={importBusy || importRows.filter((r) => r.status === 'ready').length === 0}
+                      onClick={handleCommitBulkImport}
+                      className="ios-btn-primary px-5 py-2.5 text-sm"
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      {importBusy
+                        ? 'Gravando...'
+                        : `Importar ${importRows.filter((r) => r.status === 'ready').length} Registro(s)`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: USUÁRIOS */}
+      {tab === 'usuarios' && (
+        <div className="ios-card overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] px-5 py-4 dark:border-white/[0.08]">
+            <div>
+              <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                Gestão de Usuários e Permissões
+              </h3>
+              <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Sincronize o acesso compartilhado sempre que um novo operador entrar no sistema.
+              </p>
+            </div>
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={syncingTeam}
+                onClick={handleSyncTeamAccess}
+                className="ios-btn-secondary"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF] ${
+                    syncingTeam ? 'animate-spin' : ''
+                  }`}
+                />
+                {syncingTeam ? 'Sincronizando...' : 'Sincronizar Acesso da Equipe'}
+              </button>
+            )}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                  <th className="px-5 py-3">Nome</th>
+                  <th className="px-3 py-3">E-mail</th>
+                  <th className="px-3 py-3">Perfil</th>
+                  <th className="px-5 py-3">Situação</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                {usersList.map((u) => (
+                  <tr key={u.uid}>
+                    <td className="px-5 py-3 font-medium">
+                      <span>{u.displayName}</span>
+                      {u.role === 'visualizador' && u.status === 'ativo' && (
+                        <span className="ml-2 text-[11px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                          (Aguardando aprovação / Somente leitura)
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs">{u.email}</td>
+                    <td className="px-3 py-3">
+                      <select
+                        disabled={!isAdmin || u.uid === user.uid}
+                        value={u.role}
+                        onChange={async (e) => {
+                          await updateUserAccess({
+                            actor: user,
+                            authorizedUids,
+                            targetUser: u,
+                            role: e.target.value as UserRole,
+                            status: u.status,
+                          });
+                          onNotify(`Perfil de ${u.email} atualizado.`);
+                        }}
+                        className="ios-input py-1.5 text-xs"
+                      >
+                        <option value="admin">Administrador</option>
+                        <option value="operador">Operador</option>
+                        <option value="visualizador">Visualizador</option>
+                      </select>
+                    </td>
+                    <td className="px-5 py-3">
+                      <select
+                        disabled={!isAdmin || u.uid === user.uid}
+                        value={u.status}
+                        onChange={async (e) => {
+                          await updateUserAccess({
+                            actor: user,
+                            authorizedUids,
+                            targetUser: u,
+                            role: u.role,
+                            status: e.target.value as RecordStatus,
+                          });
+                          onNotify(`Status de ${u.email} atualizado.`);
+                        }}
+                        className="ios-input py-1.5 text-xs"
+                      >
+                        <option value="ativo">Ativo</option>
+                        <option value="inativo">Inativo</option>
+                      </select>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: AUDITORIA & TESTES OBRIGATÓRIOS */}
+      {tab === 'auditoria' && (
+        <div className="space-y-6">
+          {/* Mandatory Financial Test Validator */}
+          <div className="ios-card p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                  Verificação dos Testes Financeiros Obrigatórios
+                </h3>
+                <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  Cruzamento independente das duas tabelas oficiais + {testResults.boundaryTestsTotal}{' '}
+                  limites de faixas (1–500 km).
+                </p>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 text-xs font-bold ${
+                  testResults.allPassed
+                    ? 'text-[#15803D] dark:text-[#30D158]'
+                    : 'text-[#D92D20] dark:text-[#FF453A]'
+                }`}
+              >
+                <ShieldCheck className="h-4 w-4" />
+                {testResults.allPassed
+                  ? `100% Aprovado (${testResults.boundaryTestsPassed}/${testResults.boundaryTestsTotal} faixas)`
+                  : 'Divergência detectada'}
+              </span>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {testResults.mandatoryTests.map((t) => (
+                <div
+                  key={t.id}
+                  className="rounded-[14px] bg-[#F2F2F7] p-4 text-xs dark:bg-[#2C2C2E]"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#1D1D1F] dark:text-white">{t.name}</span>
+                    <CheckCircle2
+                      className={`h-4 w-4 ${
+                        t.passed
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : 'text-[#D92D20] dark:text-[#FF453A]'
+                      }`}
+                    />
+                  </div>
+                  <div className="mt-2 space-y-1 font-mono text-[#636366] dark:text-[#AEAEB2]">
+                    <p>
+                      Cliente ({t.clientBracketLabel}): {formatBRL(t.actualClient)}
+                    </p>
+                    <p>
+                      Agregado ({t.aggregateBracketLabel}): {formatBRL(t.actualAggregate)}
+                    </p>
+                    <p className="font-bold text-[#15803D] dark:text-[#30D158]">
+                      Lucro: {formatBRL(t.actualProfit)}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Audit Logs */}
+          <div className="ios-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] px-5 py-4 dark:border-white/[0.08]">
+              <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                Histórico de Auditoria
+              </h3>
+              <div className="relative">
+                <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8E8E93]" />
+                <input
+                  type="text"
+                  value={auditSearch}
+                  onChange={(e) => setAuditSearch(e.target.value)}
+                  placeholder="Filtrar evento ou usuário..."
+                  className="ios-input py-1.5 pl-8 pr-3 text-xs"
+                />
+              </div>
+            </div>
+            <div className="max-h-96 divide-y divide-black/[0.05] overflow-y-auto dark:divide-white/[0.07]">
+              {filteredAuditLogs.length === 0 ? (
+                <p className="px-6 py-8 text-center text-xs text-[#8E8E93]">
+                  Nenhum evento registrado.
+                </p>
+              ) : (
+                filteredAuditLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="flex items-start justify-between gap-4 px-5 py-3 text-xs"
+                  >
+                    <div>
+                      <p className="font-medium text-[#1D1D1F] dark:text-white">{log.summary}</p>
+                      <p className="mt-0.5 text-[#636366] dark:text-[#AEAEB2]">
+                        {log.actorEmail} · {log.entityType} ({log.action})
+                      </p>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Client iOS Sheet */}
+      {clientModal && (
+        <div className="ios-modal-backdrop" onClick={() => setClientModal(false)}>
+          <form
+            onSubmit={handleSaveClient}
+            onClick={(e) => e.stopPropagation()}
+            className="ios-modal-sheet max-w-md"
+          >
+            <div className="mx-auto mb-3 h-1 w-9 rounded-full bg-black/15 sm:hidden dark:bg-white/20" />
+            <div className="flex items-center justify-between border-b border-black/[0.06] pb-3 dark:border-white/[0.08]">
+              <h3 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
+                {editingClient ? 'Editar Cliente' : 'Cadastrar Cliente'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setClientModal(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Nome / Razão Social *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={clientForm.name}
+                  onChange={(e) => setClientForm((f) => ({ ...f, name: e.target.value }))}
+                  className="ios-input mt-1 w-full py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  CNPJ / CPF
+                </label>
+                <input
+                  type="text"
+                  value={clientForm.document}
+                  onChange={(e) => setClientForm((f) => ({ ...f, document: e.target.value }))}
+                  className="ios-input mt-1 w-full py-2 font-mono"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Contato
+                  </label>
+                  <input
+                    type="text"
+                    value={clientForm.contactName}
+                    onChange={(e) => setClientForm((f) => ({ ...f, contactName: e.target.value }))}
+                    className="ios-input mt-1 w-full py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Telefone
+                  </label>
+                  <input
+                    type="text"
+                    value={clientForm.phone}
+                    onChange={(e) => setClientForm((f) => ({ ...f, phone: e.target.value }))}
+                    className="ios-input mt-1 w-full py-2"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Regra Padrão de Pedágio
+                </label>
+                <select
+                  value={clientForm.defaultTollRule}
+                  onChange={(e) =>
+                    setClientForm((f) => ({
+                      ...f,
+                      defaultTollRule: e.target.value as TollReimbursementStatus,
+                    }))
+                  }
+                  className="ios-input mt-1 w-full py-2"
+                >
+                  <option value="reembolsavel_cliente">Reembolsado pelo Cliente</option>
+                  <option value="adiantado_motorista">Adiantado pelo Motorista</option>
+                  <option value="pago_empresa">Pago pela Empresa</option>
+                  <option value="acerto_separado">Acerto Separado</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Situação
+                </label>
+                <select
+                  value={clientForm.status}
+                  onChange={(e) =>
+                    setClientForm((f) => ({ ...f, status: e.target.value as RecordStatus }))
+                  }
+                  className="ios-input mt-1 w-full py-2"
+                >
+                  <option value="ativo">Ativo</option>
+                  <option value="inativo">Inativo</option>
+                </select>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setClientModal(false)}
+                className="ios-btn-secondary px-4 py-2.5"
+              >
+                Cancelar
+              </button>
+              <button type="submit" className="ios-btn-primary px-5 py-2.5 text-sm">
+                Salvar Cliente
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

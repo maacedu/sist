@@ -1,0 +1,6 @@
+{
+  "name": "EL NATHAN INTELIGENTE",
+  "description": "Sistema inteligente de gestão operacional e financeira da El Nathan Transportes: controle de agregados, tabelas oficiais, pedágios, faturamento, lucro e assistente de IA por voz e texto.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

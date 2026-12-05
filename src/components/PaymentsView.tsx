@@ -1,0 +1,771 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Copy,
+  Eye,
+  FileDown,
+  MessageCircle,
+  RotateCcw,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
+import type { User } from 'firebase/auth';
+import { formatBRL } from '../lib/pricing';
+import {
+  revealDriverPII,
+  reverseDriverPayment,
+  settleDriverPayments,
+} from '../lib/dataService';
+import { exportReportToPDF } from '../lib/reports';
+import {
+  buildDriverPaymentReceiptMessage,
+  buildDriverPendingClosingMessage,
+  buildWhatsAppUrl,
+} from '../lib/whatsapp';
+import type { Driver, DriverPrivatePII, Payment, SettlementMethod, Trip } from '../types';
+
+interface PaymentsViewProps {
+  user: User;
+  authorizedUids: string[];
+  drivers: Driver[];
+  trips: Trip[];
+  payments: Payment[];
+  canEdit: boolean;
+  isAdmin: boolean;
+  onNotify: (msg: string) => void;
+}
+
+export const PaymentsView: React.FC<PaymentsViewProps> = ({
+  user,
+  authorizedUids,
+  drivers,
+  trips,
+  payments,
+  canEdit,
+  isAdmin,
+  onNotify,
+}) => {
+  const [selectedDriverId, setSelectedDriverId] = useState<string>('');
+  const [driverSearch, setDriverSearch] = useState('');
+  const [onlyPendingDrivers, setOnlyPendingDrivers] = useState(false);
+  const [selectedTripIds, setSelectedTripIds] = useState<Set<string>>(new Set());
+  const [adjustments, setAdjustments] = useState(0);
+  const [paymentDate, setPaymentDate] = useState(new Date().toISOString().slice(0, 10));
+  const [paymentMethod, setPaymentMethod] = useState<SettlementMethod>('PIX');
+  const [receiptRef, setReceiptRef] = useState('');
+  const [notes, setNotes] = useState('');
+  const [settling, setSettling] = useState(false);
+  const [reversingId, setReversingId] = useState<string | null>(null);
+  const [confirmReverseId, setConfirmReverseId] = useState<string | null>(null);
+  const [driverPiiMap, setDriverPiiMap] = useState<Record<string, DriverPrivatePII>>({});
+  const [loadingPix, setLoadingPix] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const driverSummaries = useMemo(() => {
+    const q = driverSearch.trim().toLowerCase();
+    return drivers
+      .map((d) => {
+        const pendingTrips = trips.filter(
+          (t) => t.driverId === d.id && t.paymentStatus === 'pendente' && !t.paymentId
+        );
+        const pendingTotal = pendingTrips.reduce(
+          (s, t) => s + t.aggregatePayment + t.tollsAdvancedByDriver,
+          0
+        );
+        const paidTotal = payments
+          .filter((p) => p.driverId === d.id && p.status === 'confirmado')
+          .reduce((s, p) => s + p.totalPaid, 0);
+        return {
+          driver: d,
+          pendingCount: pendingTrips.length,
+          pendingTotal,
+          paidTotal,
+        };
+      })
+      .filter((item) => {
+        if (onlyPendingDrivers && item.pendingCount === 0) return false;
+        if (!q) return true;
+        return item.driver.name.toLowerCase().includes(q);
+      })
+      .sort((a, b) => b.pendingTotal - a.pendingTotal || a.driver.name.localeCompare(b.driver.name));
+  }, [drivers, trips, payments, driverSearch, onlyPendingDrivers]);
+
+  useEffect(() => {
+    if (!selectedDriverId && driverSummaries.length > 0) {
+      setSelectedDriverId(driverSummaries[0].driver.id);
+    }
+  }, [driverSummaries, selectedDriverId]);
+
+  const activeDriver = useMemo(
+    () =>
+      drivers.find((d) => d.id === selectedDriverId) ??
+      driverSummaries[0]?.driver ??
+      drivers[0] ??
+      null,
+    [drivers, driverSummaries, selectedDriverId]
+  );
+
+  const pendingTripsForDriver = useMemo(() => {
+    if (!activeDriver) return [];
+    return trips.filter(
+      (t) => t.driverId === activeDriver.id && t.paymentStatus === 'pendente' && !t.paymentId
+    );
+  }, [activeDriver, trips]);
+
+  const selectedTrips = useMemo(
+    () => pendingTripsForDriver.filter((t) => selectedTripIds.has(t.id)),
+    [pendingTripsForDriver, selectedTripIds]
+  );
+
+  const settlementCalc = useMemo(() => {
+    const tripsAmount = selectedTrips.reduce((s, t) => s + t.aggregatePayment, 0);
+    const tollReimb = selectedTrips.reduce((s, t) => s + t.tollsAdvancedByDriver, 0);
+    const total = tripsAmount + tollReimb + Number(adjustments || 0);
+    return { tripsAmount, tollReimb, total };
+  }, [selectedTrips, adjustments]);
+
+  const toggleTrip = (tripId: string) => {
+    setSelectedTripIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(tripId)) next.delete(tripId);
+      else next.add(tripId);
+      return next;
+    });
+  };
+
+  const handleRevealAndCopyPix = async () => {
+    if (!activeDriver || !isAdmin) return;
+    let pii = driverPiiMap[activeDriver.id];
+    if (!pii) {
+      setLoadingPix(true);
+      try {
+        const fetched = await revealDriverPII(user, authorizedUids, activeDriver);
+        if (fetched) {
+          pii = fetched;
+          setDriverPiiMap((prev) => ({ ...prev, [activeDriver.id]: fetched }));
+        }
+      } finally {
+        setLoadingPix(false);
+      }
+    }
+    if (pii?.pixKey) {
+      try {
+        await navigator.clipboard.writeText(pii.pixKey);
+        onNotify(`Chave PIX de ${activeDriver.name} copiada: ${pii.pixKey}`);
+      } catch {
+        onNotify(`Chave PIX: ${pii.pixKey}`);
+      }
+    } else if (pii) {
+      onNotify(`${activeDriver.name} não possui chave PIX cadastrada.`);
+    }
+  };
+
+  const handleSettle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeDriver || selectedTrips.length === 0) return;
+    setSettling(true);
+    setErrorMsg(null);
+    try {
+      await settleDriverPayments({
+        user,
+        authorizedUids,
+        driver: activeDriver,
+        selectedTrips,
+        adjustmentsAmount: Number(adjustments || 0),
+        paymentDate,
+        paymentMethod,
+        receiptRef,
+        notes,
+      });
+      onNotify(
+        `Pagamento de ${formatBRL(settlementCalc.total)} registrado para ${activeDriver.name}.`
+      );
+      setSelectedTripIds(new Set());
+      setAdjustments(0);
+      setReceiptRef('');
+      setNotes('');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao registrar pagamento.');
+    } finally {
+      setSettling(false);
+    }
+  };
+
+  const handleReversePayment = async (p: Payment) => {
+    if (!isAdmin) return;
+    setReversingId(p.id);
+    try {
+      await reverseDriverPayment({ user, authorizedUids, payment: p });
+      onNotify(`Pagamento para ${p.driverName} estornado. As viagens voltaram para Pendente.`);
+      setConfirmReverseId(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao estornar pagamento.');
+    } finally {
+      setReversingId(null);
+    }
+  };
+
+  const handleExportDriverStatement = () => {
+    if (!activeDriver) return;
+    const driverTrips = trips.filter(
+      (t) => t.driverId === activeDriver.id && t.paymentStatus !== 'cancelada'
+    );
+    exportReportToPDF({
+      title: `Demonstrativo Individual — ${activeDriver.name}`,
+      subtitle: `Veículo padrão: ${activeDriver.defaultVehicleCategory} (${activeDriver.defaultPlate})`,
+      filename: `demonstrativo_${activeDriver.name.toLowerCase().replace(/\s+/g, '_')}`,
+      headers: ['Viagem', 'Data', 'KM', 'Agregado', 'Pedágio Adiant.', 'Total', 'Status'],
+      rows: driverTrips.map((t) => [
+        t.tripNumber,
+        t.tripDate,
+        `${t.km} km`,
+        formatBRL(t.aggregatePayment),
+        formatBRL(t.tollsAdvancedByDriver),
+        formatBRL(t.aggregatePayment + t.tollsAdvancedByDriver),
+        t.paymentStatus === 'pago' ? 'Pago' : 'Pendente',
+      ]),
+      totalsRow: [
+        'TOTAL',
+        `${driverTrips.length} viagens`,
+        `${driverTrips.reduce((s, t) => s + t.km, 0)} km`,
+        formatBRL(driverTrips.reduce((s, t) => s + t.aggregatePayment, 0)),
+        formatBRL(driverTrips.reduce((s, t) => s + t.tollsAdvancedByDriver, 0)),
+        formatBRL(
+          driverTrips.reduce((s, t) => s + t.aggregatePayment + t.tollsAdvancedByDriver, 0)
+        ),
+        '-',
+      ],
+    });
+  };
+
+  const handleExportSinglePaymentReceipt = (p: Payment) => {
+    const linkedTrips = trips.filter((t) => p.tripIds.includes(t.id));
+    exportReportToPDF({
+      title: `Recibo de Liquidação — ${p.driverName}`,
+      subtitle: `Data: ${p.paymentDate} · Forma: ${p.paymentMethod} · Ref: ${p.receiptRef || 'N/I'}`,
+      filename: `recibo_${p.driverName.toLowerCase().replace(/\s+/g, '_')}_${p.paymentDate}`,
+      headers: ['Viagem', 'Data', 'Veículo', 'KM', 'Frete Agregado', 'Pedágio Adiant.', 'Subtotal'],
+      rows: linkedTrips.map((t) => [
+        t.tripNumber,
+        t.tripDate,
+        `${t.vehicleCategory} (${t.vehiclePlate})`,
+        `${t.km} km`,
+        formatBRL(t.aggregatePayment),
+        formatBRL(t.tollsAdvancedByDriver),
+        formatBRL(t.aggregatePayment + t.tollsAdvancedByDriver),
+      ]),
+      totalsRow: [
+        'TOTAL PAGO',
+        `${p.tripIds.length} viagens`,
+        `Ajustes: ${formatBRL(p.adjustmentsAmount)}`,
+        '-',
+        formatBRL(p.tripsAmount),
+        formatBRL(p.tollReimbursementAmount),
+        formatBRL(p.totalPaid),
+      ],
+    });
+  };
+
+  const activePix = activeDriver ? driverPiiMap[activeDriver.id]?.pixKey : undefined;
+  const activePhone = activeDriver ? driverPiiMap[activeDriver.id]?.phone : undefined;
+
+  const pendingWhatsAppHref = useMemo(() => {
+    if (!activeDriver || selectedTrips.length === 0) return '#';
+    const msg = buildDriverPendingClosingMessage({
+      driverName: activeDriver.name,
+      trips: selectedTrips,
+      adjustments: Number(adjustments || 0),
+      total: settlementCalc.total,
+      pixKey: activePix,
+    });
+    return buildWhatsAppUrl(msg, activePhone);
+  }, [activeDriver, selectedTrips, adjustments, settlementCalc.total, activePix, activePhone]);
+
+  const copyMessageSilently = async (msg: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(msg);
+      onNotify(`${label} copiado e aberto no WhatsApp.`);
+    } catch {
+      onNotify(`${label} aberto no WhatsApp.`);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Driver Financial Balances */}
+      <section className="ios-card overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] px-5 py-4 dark:border-white/[0.08]">
+          <h2 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+            Posição Financeira por Motorista Agregado
+          </h2>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8E8E93]" />
+              <input
+                type="text"
+                value={driverSearch}
+                onChange={(e) => setDriverSearch(e.target.value)}
+                placeholder="Filtrar motorista..."
+                className="ios-input py-1.5 pl-8 pr-3 text-xs"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 text-xs text-[#636366] dark:text-[#AEAEB2]">
+              <span>Somente com saldo a pagar</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={onlyPendingDrivers}
+                onClick={() => setOnlyPendingDrivers((v) => !v)}
+                className={`relative inline-flex h-5.5 w-10 shrink-0 items-center rounded-full transition-colors ${
+                  onlyPendingDrivers
+                    ? 'bg-[#34C759] dark:bg-[#30D158]'
+                    : 'bg-black/15 dark:bg-white/20'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow transition-transform ${
+                    onlyPendingDrivers ? 'translate-x-5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {driverSummaries.length === 0 ? (
+          <p className="px-6 py-8 text-center text-xs text-[#8E8E93]">
+            Nenhum motorista corresponde aos filtros atuais.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-black/[0.06] bg-black/[0.02] text-[11px] font-semibold tracking-wide text-[#636366] uppercase dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-[#AEAEB2]">
+                  <th className="px-5 py-3">Motorista</th>
+                  <th className="px-3 py-3 text-right">Viagens Pendentes</th>
+                  <th className="px-3 py-3 text-right">Total a Pagar</th>
+                  <th className="px-3 py-3 text-right">Total Já Pago</th>
+                  <th className="px-5 py-3 text-right">Selecionar</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                {driverSummaries.map((item) => {
+                  const isSelected = activeDriver?.id === item.driver.id;
+                  return (
+                    <tr
+                      key={item.driver.id}
+                      onClick={() => {
+                        setSelectedDriverId(item.driver.id);
+                        setSelectedTripIds(new Set());
+                      }}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected
+                          ? 'bg-[#007AFF]/[0.08] dark:bg-[#0A84FF]/[0.14]'
+                          : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.03]'
+                      }`}
+                    >
+                      <td className="px-5 py-3 font-semibold text-[#1D1D1F] dark:text-white">
+                        {item.driver.name}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs">
+                        {item.pendingCount}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#B45309] dark:text-[#FF9F0A]">
+                        {formatBRL(item.pendingTotal)}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
+                        {formatBRL(item.paidTotal)}
+                      </td>
+                      <td className="px-5 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedDriverId(item.driver.id);
+                            setSelectedTripIds(new Set());
+                          }}
+                          className={
+                            isSelected ? 'ios-btn-primary px-3 py-1.5' : 'ios-btn-secondary px-3 py-1.5'
+                          }
+                        >
+                          {isSelected ? 'Selecionado' : 'Acertar'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Settlement Form */}
+      {activeDriver && (
+        <section className="ios-card p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] pb-4 dark:border-white/[0.08]">
+            <div>
+              <h3 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
+                Fechamento de Pagamento — {activeDriver.name}
+              </h3>
+              <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Somente viagens pendentes aparecem abaixo para impedir pagamentos duplicados.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {isAdmin && (
+                <button
+                  type="button"
+                  disabled={loadingPix}
+                  onClick={handleRevealAndCopyPix}
+                  className="ios-btn-secondary"
+                >
+                  {activePix ? (
+                    <Copy className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                  )}
+                  {loadingPix
+                    ? 'Buscando PIX...'
+                    : activePix
+                    ? `PIX: ${activePix}`
+                    : 'Revelar / Copiar PIX'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleExportDriverStatement}
+                className="ios-btn-secondary"
+              >
+                <FileDown className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                Demonstrativo Individual (PDF)
+              </button>
+            </div>
+          </div>
+
+          {errorMsg && (
+            <div className="mt-4 flex items-center gap-2 rounded-[12px] bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
+              <ShieldAlert className="h-4 w-4 shrink-0" />
+              {errorMsg}
+            </div>
+          )}
+
+          {pendingTripsForDriver.length === 0 ? (
+            <p className="py-8 text-center text-sm text-[#8E8E93]">
+              Nenhuma viagem pendente de pagamento para {activeDriver.name}.
+            </p>
+          ) : (
+            <form onSubmit={handleSettle} className="mt-4 space-y-5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-4">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedTripIds(new Set(pendingTripsForDriver.map((t) => t.id)))
+                    }
+                    className="text-xs font-semibold text-[#007AFF] hover:underline dark:text-[#0A84FF]"
+                  >
+                    Selecionar todas as {pendingTripsForDriver.length} viagens pendentes
+                  </button>
+                  {selectedTripIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTripIds(new Set())}
+                      className="text-xs text-[#636366] hover:underline dark:text-[#AEAEB2]"
+                    >
+                      Limpar seleção
+                    </button>
+                  )}
+                </div>
+                <span className="font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  {selectedTrips.length} selecionada(s)
+                </span>
+              </div>
+
+              <div className="max-h-60 overflow-y-auto rounded-[14px] bg-[#F2F2F7] dark:bg-[#2C2C2E]">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-black/[0.06] text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                      <th className="px-3 py-2.5">Sel.</th>
+                      <th className="px-3 py-2.5">Viagem</th>
+                      <th className="px-3 py-2.5">Data</th>
+                      <th className="px-3 py-2.5 text-right">KM</th>
+                      <th className="px-3 py-2.5 text-right">Frete Agregado</th>
+                      <th className="px-3 py-2.5 text-right">Pedágio Adiant.</th>
+                      <th className="px-3 py-2.5 text-right">Subtotal</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                    {pendingTripsForDriver.map((t) => (
+                      <tr
+                        key={t.id}
+                        onClick={() => toggleTrip(t.id)}
+                        className="cursor-pointer transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                      >
+                        <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            checked={selectedTripIds.has(t.id)}
+                            onChange={() => toggleTrip(t.id)}
+                            className="h-4 w-4 accent-[#007AFF]"
+                          />
+                        </td>
+                        <td className="px-3 py-2.5 font-mono font-semibold">{t.tripNumber}</td>
+                        <td className="px-3 py-2.5 font-mono">{t.tripDate}</td>
+                        <td className="px-3 py-2.5 text-right font-mono">{t.km} km</td>
+                        <td className="px-3 py-2.5 text-right font-mono">
+                          {formatBRL(t.aggregatePayment)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono">
+                          {formatBRL(t.tollsAdvancedByDriver)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold">
+                          {formatBRL(t.aggregatePayment + t.tollsAdvancedByDriver)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Data do Pagamento
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={paymentDate}
+                    onChange={(e) => setPaymentDate(e.target.value)}
+                    className="ios-input mt-1 w-full py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Forma de Pagamento
+                  </label>
+                  <select
+                    value={paymentMethod}
+                    onChange={(e) => setPaymentMethod(e.target.value as SettlementMethod)}
+                    className="ios-input mt-1 w-full py-2"
+                  >
+                    <option value="PIX">PIX</option>
+                    <option value="TED">TED</option>
+                    <option value="Dinheiro">Dinheiro</option>
+                    <option value="Outro">Outro</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Ajustes / Descontos (R$)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={adjustments}
+                    onChange={(e) => setAdjustments(Number(e.target.value))}
+                    className="ios-input mt-1 w-full py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Comprovante
+                  </label>
+                  <input
+                    type="text"
+                    value={receiptRef}
+                    onChange={(e) => setReceiptRef(e.target.value)}
+                    placeholder="ID transação / recibo"
+                    className="ios-input mt-1 w-full py-2"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 border-t border-black/[0.06] pt-4 dark:border-white/[0.08]">
+                <div className="flex flex-wrap items-center gap-5 font-mono text-xs">
+                  <span>Viagens: {formatBRL(settlementCalc.tripsAmount)}</span>
+                  <span>Reemb. Pedágios: {formatBRL(settlementCalc.tollReimb)}</span>
+                  <span className="text-sm font-bold text-[#15803D] dark:text-[#30D158]">
+                    Total a Liquidar: {formatBRL(settlementCalc.total)}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedTrips.length > 0 && (
+                    <a
+                      href={pendingWhatsAppHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => {
+                        if (!activeDriver) return;
+                        const msg = buildDriverPendingClosingMessage({
+                          driverName: activeDriver.name,
+                          trips: selectedTrips,
+                          adjustments: Number(adjustments || 0),
+                          total: settlementCalc.total,
+                          pixKey: activePix,
+                        });
+                        void copyMessageSilently(msg, 'Resumo do fechamento');
+                      }}
+                      className="ios-btn-secondary text-[#15803D] dark:text-[#30D158]"
+                      title="Abrir WhatsApp com o resumo selecionado"
+                    >
+                      <MessageCircle className="h-4 w-4" />
+                      Enviar Prévia WhatsApp
+                    </a>
+                  )}
+
+                  {canEdit && (
+                    <button
+                      type="submit"
+                      disabled={settling || selectedTrips.length === 0}
+                      className="inline-flex items-center gap-2 rounded-[12px] bg-[#15803D] px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-[#166534] active:scale-[0.98] disabled:opacity-45 dark:bg-[#248A3D]"
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      {settling ? 'Liquidando...' : 'Confirmar Pagamento'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </form>
+          )}
+        </section>
+      )}
+
+      {/* Payment History */}
+      <section className="ios-card overflow-hidden">
+        <div className="border-b border-black/[0.06] px-5 py-4 dark:border-white/[0.08]">
+          <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+            Histórico de Pagamentos Realizados
+          </h3>
+        </div>
+        {payments.length === 0 ? (
+          <p className="px-6 py-8 text-center text-xs text-[#8E8E93]">
+            Nenhum pagamento liquidado ainda.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                  <th className="px-5 py-3">Data</th>
+                  <th className="px-3 py-3">Motorista</th>
+                  <th className="px-3 py-3">Forma</th>
+                  <th className="px-3 py-3 text-right">Viagens</th>
+                  <th className="px-3 py-3 text-right">Frete</th>
+                  <th className="px-3 py-3 text-right">Pedágios</th>
+                  <th className="px-3 py-3 text-right">Total Pago</th>
+                  <th className="px-3 py-3">Status</th>
+                  <th className="px-3 py-3">Comprovante</th>
+                  <th className="px-5 py-3 text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                {payments.map((p) => (
+                  <tr
+                    key={p.id}
+                    className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                  >
+                    <td className="px-5 py-3 font-mono text-xs">{p.paymentDate}</td>
+                    <td className="px-3 py-3 font-medium">{p.driverName}</td>
+                    <td className="px-3 py-3 text-xs">{p.paymentMethod}</td>
+                    <td className="px-3 py-3 text-right font-mono text-xs">{p.tripIds.length}</td>
+                    <td className="px-3 py-3 text-right font-mono text-xs">
+                      {formatBRL(p.tripsAmount)}
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono text-xs">
+                      {formatBRL(p.tollReimbursementAmount)}
+                    </td>
+                    <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
+                      {formatBRL(p.totalPaid)}
+                    </td>
+                    <td className="px-3 py-3 text-xs font-semibold">
+                      <span
+                        className={
+                          p.status === 'confirmado'
+                            ? 'text-[#15803D] dark:text-[#30D158]'
+                            : 'text-[#D92D20] dark:text-[#FF453A]'
+                        }
+                      >
+                        {p.status === 'confirmado' ? 'Confirmado' : 'Estornado'}
+                      </span>
+                    </td>
+                    <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                      {p.receiptRef || '—'}
+                    </td>
+                    <td className="px-5 py-3 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <a
+                          href={buildWhatsAppUrl(
+                            buildDriverPaymentReceiptMessage({
+                              payment: p,
+                              linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
+                            }),
+                            driverPiiMap[p.driverId]?.phone
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            const msg = buildDriverPaymentReceiptMessage({
+                              payment: p,
+                              linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
+                            });
+                            void copyMessageSilently(msg, `Comprovante de ${p.driverName}`);
+                          }}
+                          className="rounded-lg p-1.5 text-[#15803D] hover:bg-[#15803D]/10 dark:text-[#30D158] dark:hover:bg-[#30D158]/15"
+                          title="Enviar comprovante por WhatsApp"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => handleExportSinglePaymentReceipt(p)}
+                          className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
+                          title="Baixar recibo em PDF"
+                        >
+                          <FileDown className="h-3.5 w-3.5" />
+                        </button>
+                        {isAdmin &&
+                          p.status === 'confirmado' &&
+                          (confirmReverseId === p.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={reversingId === p.id}
+                                onClick={() => handleReversePayment(p)}
+                                className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                              >
+                                {reversingId === p.id ? '...' : 'Estornar'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmReverseId(null)}
+                                className="ios-btn-secondary px-2 py-1 text-[11px]"
+                              >
+                                Não
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmReverseId(p.id)}
+                              className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                              title="Estornar pagamento"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                            </button>
+                          ))}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

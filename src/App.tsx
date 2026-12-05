@@ -1,0 +1,1008 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  BarChart3,
+  Bot,
+  CheckCircle2,
+  ClipboardList,
+  CreditCard,
+  FileSpreadsheet,
+  LogOut,
+  Menu,
+  Moon,
+  Receipt,
+  Search,
+  Settings,
+  Sun,
+  Truck,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import {
+  auth,
+  db,
+  googleAuthProvider,
+  handleFirestoreError,
+  OperationType,
+} from './lib/firebase';
+import { OFFICIAL_PRICING_CONFIG, formatBRL, type OfficialPricingConfig } from './lib/pricing';
+import { bootstrapWorkspaceForUser, isRootAdminEmail } from './lib/dataService';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { AIAssistantView } from './components/AIAssistantView';
+import { DashboardView } from './components/DashboardView';
+import { TripsView } from './components/TripsView';
+import { TollsView } from './components/TollsView';
+import { DriversView } from './components/DriversView';
+import { PaymentsView } from './components/PaymentsView';
+import { ReceivablesView } from './components/ReceivablesView';
+import { ReportsView } from './components/ReportsView';
+import { AdminView } from './components/AdminView';
+import { CommandPalette } from './components/CommandPalette';
+import type {
+  AppSettings,
+  AuditLog,
+  Client,
+  ClientInvoice,
+  Driver,
+  Payment,
+  PricingTableDoc,
+  Toll,
+  Trip,
+  UserProfile,
+  VehicleCategory,
+} from './types';
+
+type ActiveModule =
+  | 'assistente'
+  | 'dashboard'
+  | 'viagens'
+  | 'pedagios'
+  | 'motoristas'
+  | 'pagamentos'
+  | 'receber'
+  | 'relatorios'
+  | 'admin';
+
+type NavItem = { id: ActiveModule; label: string; icon: React.FC<{ className?: string }> };
+
+const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
+  {
+    title: 'Operação',
+    items: [
+      { id: 'assistente', label: 'Assistente IA', icon: Bot },
+      { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
+      { id: 'viagens', label: 'Viagens', icon: ClipboardList },
+      { id: 'pedagios', label: 'Pedágios', icon: Receipt },
+      { id: 'motoristas', label: 'Motoristas', icon: Users },
+    ],
+  },
+  {
+    title: 'Financeiro',
+    items: [
+      { id: 'pagamentos', label: 'Pagamentos', icon: CreditCard },
+      { id: 'receber', label: 'A Receber', icon: Wallet },
+      { id: 'relatorios', label: 'Relatórios', icon: FileSpreadsheet },
+    ],
+  },
+  {
+    title: 'Sistema',
+    items: [{ id: 'admin', label: 'Administração', icon: Settings }],
+  },
+];
+
+const NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((g) => g.items);
+
+function getUserInitials(nameOrEmail?: string | null): string {
+  if (!nameOrEmail) return 'EN';
+  const clean = nameOrEmail.split('@')[0].trim();
+  const parts = clean.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
+}
+
+function MainApp() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [baseAuthorizedUids, setBaseAuthorizedUids] = useState<string[]>([]);
+  const [activeModule, setActiveModule] = useState<ActiveModule>('assistente');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState(() => {
+    try {
+      return localStorage.getItem('elnathan_theme') === 'dark';
+    } catch {
+      return false;
+    }
+  });
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [driverModalSignal, setDriverModalSignal] = useState(0);
+  const [manualDraftSignal, setManualDraftSignal] = useState(0);
+  const [preselectDriverRequest, setPreselectDriverRequest] = useState<{
+    driverId: string;
+    nonce: number;
+  } | null>(null);
+
+  // Real-time Firestore state
+  const [drivers, setDrivers] = useState<Driver[]>([]);
+  const [clients, setClients] = useState<Client[]>([]);
+  const [categories, setCategories] = useState<VehicleCategory[]>([]);
+  const [pricingTables, setPricingTables] = useState<PricingTableDoc[]>([]);
+  const [trips, setTrips] = useState<Trip[]>([]);
+  const [tolls, setTolls] = useState<Toll[]>([]);
+  const [payments, setPayments] = useState<Payment[]>([]);
+  const [clientInvoices, setClientInvoices] = useState<ClientInvoice[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [settingsList, setSettingsList] = useState<AppSettings[]>([]);
+  const [usersList, setUsersList] = useState<UserProfile[]>([]);
+
+  useEffect(() => {
+    if (darkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem('elnathan_theme', darkMode ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
+  }, [darkMode]);
+
+  // Global Ctrl+K / Cmd+K shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((p) => !p);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const notify = (msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => {
+      setToastMsg((cur) => (cur === msg ? null : cur));
+    }, 4500);
+  };
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
+      setUser(firebaseUser);
+      if (firebaseUser) {
+        try {
+          const boot = await bootstrapWorkspaceForUser(firebaseUser);
+          setProfile(boot.profile);
+          setBaseAuthorizedUids(boot.authorizedUids);
+        } catch (err) {
+          console.error(err);
+          setAuthError('Erro ao carregar perfil no banco de dados.');
+        }
+      } else {
+        setProfile(null);
+        setBaseAuthorizedUids([]);
+      }
+      setAuthLoading(false);
+    });
+    return () => unsub();
+  }, []);
+
+  // Real-time Firestore listeners (only attached when authenticated!)
+  useEffect(() => {
+    if (!user || !profile) return;
+
+    const isRoot = isRootAdminEmail(user.email);
+    const profileIsAdmin = profile.role === 'admin' || isRoot;
+    const makeQ = (colName: string) =>
+      isRoot
+        ? collection(db, colName)
+        : query(collection(db, colName), where('authorizedUids', 'array-contains', user.uid));
+
+    const unsubs = [
+      onSnapshot(
+        makeQ('drivers'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Driver);
+          list.sort((a, b) => a.name.localeCompare(b.name));
+          setDrivers(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'drivers')
+      ),
+      onSnapshot(
+        makeQ('clients'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Client);
+          list.sort((a, b) => a.name.localeCompare(b.name));
+          setClients(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'clients')
+      ),
+      onSnapshot(
+        makeQ('vehicleCategories'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as VehicleCategory);
+          setCategories(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'vehicleCategories')
+      ),
+      onSnapshot(
+        makeQ('pricingTables'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PricingTableDoc);
+          setPricingTables(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'pricingTables')
+      ),
+      onSnapshot(
+        makeQ('trips'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Trip);
+          list.sort(
+            (a, b) => b.tripDate.localeCompare(a.tripDate) || b.tripNumber.localeCompare(a.tripNumber)
+          );
+          setTrips(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'trips')
+      ),
+      onSnapshot(
+        makeQ('tolls'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Toll);
+          list.sort((a, b) => b.tollDate.localeCompare(a.tollDate));
+          setTolls(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'tolls')
+      ),
+      onSnapshot(
+        makeQ('payments'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Payment);
+          list.sort((a, b) => b.paymentDate.localeCompare(a.paymentDate));
+          setPayments(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'payments')
+      ),
+      onSnapshot(
+        makeQ('clientInvoices'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientInvoice);
+          list.sort((a, b) => b.issueDate.localeCompare(a.issueDate));
+          setClientInvoices(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'clientInvoices')
+      ),
+      onSnapshot(
+        makeQ('auditLogs'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog);
+          setAuditLogs(list.slice(0, 120));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'auditLogs')
+      ),
+      onSnapshot(
+        makeQ('appSettings'),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AppSettings);
+          setSettingsList(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'appSettings')
+      ),
+      onSnapshot(
+        profileIsAdmin
+          ? collection(db, 'users')
+          : query(collection(db, 'users'), where('uid', '==', user.uid)),
+        (snap) => {
+          const list = snap.docs.map((d) => d.data() as UserProfile);
+          setUsersList(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+      ),
+    ];
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [user, profile]);
+
+  const activePricingDoc = pricingTables[0] ?? null;
+  const activePricingConfig: OfficialPricingConfig = useMemo(() => {
+    if (!activePricingDoc) return OFFICIAL_PRICING_CONFIG;
+    return {
+      version: activePricingDoc.version,
+      aggregateBrackets: activePricingDoc.aggregateBrackets,
+      clientBrackets: activePricingDoc.clientBrackets,
+    };
+  }, [activePricingDoc]);
+
+  const activeSettings = settingsList[0] ?? null;
+
+  // Dynamic team authorizedUids: merges self + active team members + existing workspace shared UIDs
+  const authorizedUids = useMemo(() => {
+    if (!user) return [];
+    const activeMemberUids = usersList.filter((u) => u.status === 'ativo').map((u) => u.uid);
+    const sharedFromSettings = activeSettings?.authorizedUids ?? [];
+    return Array.from(
+      new Set([user.uid, ...baseAuthorizedUids, ...activeMemberUids, ...sharedFromSettings])
+    ).slice(0, 25);
+  }, [user, baseAuthorizedUids, usersList, activeSettings]);
+
+  const isAdmin = profile?.role === 'admin' || isRootAdminEmail(user?.email);
+  const canEdit =
+    profile?.status === 'ativo' && (profile?.role === 'admin' || profile?.role === 'operador');
+
+  const pendingPaymentsCount = useMemo(
+    () => trips.filter((t) => t.paymentStatus === 'pendente').length,
+    [trips]
+  );
+
+  const pendingReceivablesCount = useMemo(
+    () =>
+      trips.filter(
+        (t) =>
+          t.paymentStatus !== 'cancelada' &&
+          (!t.clientBillingStatus || t.clientBillingStatus === 'a_faturar')
+      ).length + clientInvoices.filter((inv) => inv.status === 'aberta').length,
+    [trips, clientInvoices]
+  );
+
+  const handleGoogleLogin = async () => {
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleAuthProvider);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível autenticar com o Google. Verifique se pop-ups estão liberados.'
+      );
+    }
+  };
+
+  if (authLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F2F2F7] dark:bg-black">
+        <div className="text-center">
+          <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-black/15 border-t-[#007AFF] dark:border-white/15 dark:border-t-[#0A84FF]" />
+          <p className="mt-3 text-sm font-medium text-[#636366] dark:text-[#AEAEB2]">
+            Carregando EL NATHAN INTELIGENTE...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="flex min-h-screen flex-col justify-between p-5 sm:p-8">
+        <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-[11px] bg-[#007AFF] text-white shadow-[0_6px_16px_-4px_rgba(0,122,255,0.55)] dark:bg-[#0A84FF]">
+              <Truck className="h-4.5 w-4.5" />
+            </div>
+            <div className="leading-tight">
+              <span className="block font-display text-base font-bold tracking-tight text-[#1D1D1F] dark:text-white whitespace-nowrap">
+                EL NATHAN INTELIGENTE
+              </span>
+              <span className="hidden text-[11px] font-medium text-[#636366] sm:block dark:text-[#AEAEB2]">
+                El Nathan Transportes
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-black/[0.08] bg-white text-[#1D1D1F] shadow-xs transition-colors hover:bg-[#E5E5EA] dark:border-white/[0.12] dark:bg-[#1C1C1E] dark:text-white dark:hover:bg-[#2C2C2E]"
+              aria-label="Alternar tema"
+            >
+              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
+        </header>
+
+        <main className="mx-auto my-8 grid w-full max-w-6xl grid-cols-1 items-stretch gap-6 lg:my-12 lg:grid-cols-12">
+          <div className="ios-card flex flex-col justify-between p-7 sm:p-9 lg:col-span-7">
+            <div>
+              <p className="text-xs font-semibold tracking-wide text-[#007AFF] dark:text-[#0A84FF]">
+                Sistema Operacional e Financeiro · Gestão de Agregados
+              </p>
+              <h1 className="mt-3 font-display text-3xl font-bold leading-[1.12] tracking-tight text-[#1D1D1F] dark:text-white sm:text-[40px] [text-wrap:balance]">
+                Controle de rotas, agregados e lucro em segundos.
+              </h1>
+              <p className="mt-3.5 max-w-xl text-[15px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                Lance viagens por voz ou texto com cruzamento automático entre a tabela oficial de faturamento dos clientes e a tabela de pagamento dos motoristas agregados.
+              </p>
+
+              <div className="mt-7 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="rounded-[14px] bg-[#F2F2F7]/85 p-3.5 dark:bg-[#2C2C2E]/80">
+                  <p className="text-xs font-bold text-[#1D1D1F] dark:text-white">
+                    Voz e Texto com IA
+                  </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                    Pré-lançamento automático com conferência antes de salvar.
+                  </p>
+                </div>
+                <div className="rounded-[14px] bg-[#F2F2F7]/85 p-3.5 dark:bg-[#2C2C2E]/80">
+                  <p className="text-xs font-bold text-[#1D1D1F] dark:text-white">
+                    Pedágios por Foto/Tag
+                  </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                    Leitura de extratos CSV/Excel e recibos com vínculo à viagem.
+                  </p>
+                </div>
+                <div className="rounded-[14px] bg-[#F2F2F7]/85 p-3.5 dark:bg-[#2C2C2E]/80">
+                  <p className="text-xs font-bold text-[#1D1D1F] dark:text-white">
+                    Acertos e Faturas
+                  </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                    Repasse semanal de agregados e cobrança de clientes em PDF/WhatsApp.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="fintech-blue-card mt-7 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-white/85">
+                  Cruzamento Oficial em Tempo Real (VAN · 275 km)
+                </p>
+                <span className="font-mono text-[11px] font-medium text-white/75">
+                  Faixa 251–300 km
+                </span>
+              </div>
+              <div className="mt-3.5 grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div>
+                  <span className="text-[11px] font-medium text-white/75">
+                    Faturamento Cliente
+                  </span>
+                  <p className="mt-1 font-mono text-lg font-bold text-white">
+                    {formatBRL(521)}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[11px] font-medium text-white/75">
+                    Pagamento Agregado
+                  </span>
+                  <p className="mt-1 font-mono text-lg font-bold text-white">
+                    {formatBRL(471)}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[11px] font-medium text-white/75">
+                    Lucro Bruto
+                  </span>
+                  <p className="mt-1 font-mono text-lg font-bold text-[#86EFAC]">
+                    + {formatBRL(50)}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="ios-card flex flex-col justify-between p-7 sm:p-9 lg:col-span-5">
+            <div>
+              <div className="flex h-12 w-12 items-center justify-center rounded-[15px] bg-[#007AFF] text-white shadow-[0_10px_24px_-6px_rgba(0,122,255,0.65)] dark:bg-[#0A84FF]">
+                <Truck className="h-5.5 w-5.5" />
+              </div>
+              <h2 className="mt-6 font-display text-2xl font-bold tracking-tight text-[#1D1D1F] dark:text-white">
+                Acessar Painel Administrativo
+              </h2>
+              <p className="mt-2.5 text-sm leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                Entre com sua conta Google autorizada para gerenciar viagens, pedágios, pagamentos e relatórios financeiros.
+              </p>
+
+              {authError && (
+                <div className="mt-4 rounded-[12px] border border-red-200 bg-red-50 p-3 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
+                  {authError}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={handleGoogleLogin}
+                className="mt-7 flex w-full items-center justify-center gap-3 rounded-[14px] bg-[#1D1D1F] px-5 py-3.5 text-sm font-semibold text-white shadow-[0_8px_20px_-6px_rgba(0,0,0,0.35)] transition-all duration-150 hover:bg-[#2C2C2E] active:scale-[0.985] dark:bg-white dark:text-[#1D1D1F] dark:hover:bg-[#F2F2F7]"
+              >
+                <svg className="h-4.5 w-4.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#4285F4"
+                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                  />
+                </svg>
+                <span>Entrar com Conta Google</span>
+              </button>
+            </div>
+
+            <div className="mt-8 border-t border-black/[0.06] pt-4 text-xs leading-relaxed text-[#8E8E93] dark:border-white/[0.08]">
+              Acesso protegido por perfil (Administrador, Operador e Visualizador) · Sincronização em tempo real · Trilha completa de auditoria
+            </div>
+          </div>
+        </main>
+
+        <footer className="mx-auto w-full max-w-6xl text-center text-xs text-[#8E8E93]">
+          El Nathan Transportes · Plataforma Operacional e Financeira
+        </footer>
+        <OfflineIndicator />
+      </div>
+    );
+  }
+
+  if (profile?.status === 'inativo') {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F2F2F7] p-6 dark:bg-black">
+        <div className="ios-card w-full max-w-md p-6 text-center">
+          <h2 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
+            Acesso Desativado
+          </h2>
+          <p className="mt-2 text-sm text-[#636366] dark:text-[#AEAEB2]">
+            Seu usuário ({user.email}) está inativo. Solicite a reativação ao administrador.
+          </p>
+          <button
+            type="button"
+            onClick={() => signOut(auth)}
+            className="ios-btn-primary mt-5"
+          >
+            Sair
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const currentNav = NAV_ITEMS.find((n) => n.id === activeModule);
+  const userInitials = getUserInitials(profile?.displayName || user.email);
+  const roleLabel = isAdmin
+    ? 'Administrador'
+    : profile?.role === 'operador'
+    ? 'Operador'
+    : 'Visualizador';
+
+  const renderSidebarNav = (onAfterSelect?: () => void) => (
+    <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
+      {NAV_GROUPS.map((group) => (
+        <div key={group.title}>
+          <p className="mb-1.5 px-3 text-[10px] font-bold tracking-[0.08em] text-[#8E8E93] uppercase">
+            {group.title}
+          </p>
+          <div className="space-y-0.5">
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active = activeModule === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveModule(item.id);
+                    onAfterSelect?.();
+                  }}
+                  className={`group flex w-full items-center justify-between rounded-[11px] px-3 py-2.5 text-[13px] font-semibold transition-all duration-150 whitespace-nowrap ${
+                    active
+                      ? 'bg-[#007AFF]/12 text-[#007AFF] shadow-[inset_0_0_0_1px_rgba(0,122,255,0.14)] dark:bg-[#0A84FF]/20 dark:text-[#0A84FF] dark:shadow-[inset_0_0_0_1px_rgba(10,132,255,0.22)]'
+                      : 'text-[#3A3A3C] hover:bg-black/[0.045] hover:text-[#1D1D1F] dark:text-[#EBEBF5]/75 dark:hover:bg-white/[0.07] dark:hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-3">
+                    <Icon
+                      className={`h-4 w-4 shrink-0 transition-colors ${
+                        active
+                          ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                          : 'text-[#636366] group-hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:group-hover:text-white'
+                      }`}
+                    />
+                    <span>{item.label}</span>
+                  </span>
+                  {item.id === 'pagamentos' && pendingPaymentsCount > 0 && (
+                    <span
+                      className={`font-mono text-xs font-bold ${
+                        active
+                          ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                          : 'text-[#B45309] dark:text-[#FF9F0A]'
+                      }`}
+                    >
+                      {pendingPaymentsCount}
+                    </span>
+                  )}
+                  {item.id === 'receber' && pendingReceivablesCount > 0 && (
+                    <span className="font-mono text-xs font-bold text-[#007AFF] dark:text-[#0A84FF]">
+                      {pendingReceivablesCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </nav>
+  );
+
+  return (
+    <div className="flex min-h-screen text-[#1D1D1F] dark:text-[#F5F5F7]">
+      {/* Desktop iPadOS / macOS Vibrancy Sidebar */}
+      <aside className="ios-glass sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-black/[0.06] lg:flex dark:border-white/[0.08]">
+        <div className="flex h-16 items-center gap-3 border-b border-black/[0.06] px-5 dark:border-white/[0.08]">
+          <div className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-[#007AFF] text-white shadow-[0_4px_12px_-3px_rgba(0,122,255,0.55)] dark:bg-[#0A84FF]">
+            <Truck className="h-4 w-4" />
+          </div>
+          <div className="min-w-0 leading-tight">
+            <span className="block truncate font-display text-[13px] font-bold tracking-tight text-[#1D1D1F] dark:text-white">
+              EL NATHAN INTELIGENTE
+            </span>
+            <span className="block truncate text-[10px] font-medium text-[#8E8E93]">
+              El Nathan Transportes
+            </span>
+          </div>
+        </div>
+
+        {renderSidebarNav()}
+
+        <div className="border-t border-black/[0.06] p-3.5 dark:border-white/[0.08]">
+          <div className="flex items-center gap-2.5 rounded-[12px] bg-black/[0.035] px-2.5 py-2 dark:bg-white/[0.05]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#007AFF]/14 font-display text-xs font-bold text-[#007AFF] dark:bg-[#0A84FF]/22 dark:text-[#0A84FF]">
+              {userInitials}
+            </div>
+            <div className="min-w-0 flex-1 text-xs">
+              <p className="truncate font-semibold text-[#1D1D1F] dark:text-white">
+                {profile?.displayName || user.email}
+              </p>
+              <p className="truncate text-[11px] text-[#8E8E93]">{roleLabel}</p>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* Mobile Slide-Over Sheet Sidebar */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-black/40 backdrop-blur-xs"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="ios-glass relative z-10 flex w-72 flex-col border-r border-black/[0.08] dark:border-white/[0.12]">
+            <div className="flex h-14 items-center justify-between border-b border-black/[0.06] px-5 dark:border-white/[0.08]">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-7 w-7 items-center justify-center rounded-[9px] bg-[#007AFF] text-white dark:bg-[#0A84FF]">
+                  <Truck className="h-3.5 w-3.5" />
+                </div>
+                <span className="font-display text-sm font-bold text-[#1D1D1F] dark:text-white">
+                  EL NATHAN INTELIGENTE
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
+                aria-label="Fechar menu"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {renderSidebarNav(() => setMobileMenuOpen(false))}
+            <div className="border-t border-black/[0.06] p-3.5 dark:border-white/[0.08]">
+              <div className="flex items-center gap-2.5 rounded-[12px] bg-black/[0.035] px-2.5 py-2 dark:bg-white/[0.05]">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#007AFF]/14 font-display text-xs font-bold text-[#007AFF] dark:bg-[#0A84FF]/22 dark:text-[#0A84FF]">
+                  {userInitials}
+                </div>
+                <div className="min-w-0 flex-1 text-xs">
+                  <p className="truncate font-semibold text-[#1D1D1F] dark:text-white">
+                    {profile?.displayName || user.email}
+                  </p>
+                  <p className="truncate text-[11px] text-[#8E8E93]">{roleLabel}</p>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex min-w-0 flex-1 flex-col pb-16 lg:pb-0">
+        <header className="ios-glass sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-black/[0.06] px-4 sm:h-16 sm:px-6 dark:border-white/[0.08]">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[#1D1D1F] hover:bg-black/[0.05] lg:hidden dark:text-white dark:hover:bg-white/[0.08]"
+              aria-label="Abrir menu"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div className="flex min-w-0 items-center gap-2 text-sm">
+              <span className="hidden text-[#8E8E93] sm:inline">El Nathan Transportes</span>
+              <span className="hidden text-[#C7C7CC] dark:text-[#48484A] sm:inline">/</span>
+              <span className="truncate font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                {currentNav?.label}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="ios-btn-secondary py-1.5"
+              title="Spotlight (Ctrl+K)"
+            >
+              <Search className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+              <span className="hidden sm:inline">Busca rápida</span>
+              <span className="hidden font-mono text-[10px] text-[#8E8E93] md:inline">⌘K</span>
+            </button>
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-black/[0.08] bg-[#F2F2F7] text-[#1D1D1F] transition-colors hover:bg-[#E5E5EA] dark:border-white/[0.1] dark:bg-[#2C2C2E] dark:text-white dark:hover:bg-[#3A3A3C]"
+              aria-label="Alternar tema"
+            >
+              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => signOut(auth)}
+              className="ios-btn-secondary"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Sair</span>
+            </button>
+          </div>
+        </header>
+
+        {toastMsg && (
+          <div className="fixed bottom-16 right-4 z-50 flex items-center gap-2.5 rounded-[16px] border border-white/15 bg-[#1D1D1F]/92 px-4 py-3 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl lg:bottom-5 dark:bg-[#2C2C2E]/95">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-[#30D158]" />
+            <span>{toastMsg}</span>
+          </div>
+        )}
+
+        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 lg:p-7">
+          {profile?.role === 'visualizador' && !isAdmin && (
+            <div className="mb-5 rounded-[14px] border border-amber-300/60 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/35 dark:text-amber-200">
+              <strong>Modo Visualizador (Somente Leitura):</strong>{' '}
+              {trips.length === 0 && drivers.length === 0
+                ? 'Sua conta aguarda liberação e sincronização pelo administrador em Administração → Usuários e Permissões.'
+                : 'Você possui permissão apenas para consulta. Para lançar ou alterar viagens, solicite o perfil Operador ao administrador.'}
+            </div>
+          )}
+          <div key={activeModule} className="ios-view-enter">
+            {activeModule === 'assistente' && (
+              <AIAssistantView
+                user={user}
+                authorizedUids={authorizedUids}
+                drivers={drivers}
+                clients={clients}
+                categories={categories}
+                trips={trips}
+                settings={activeSettings}
+                pricingConfig={activePricingConfig}
+                canEdit={canEdit}
+                preselectDriverRequest={preselectDriverRequest}
+                manualDraftSignal={manualDraftSignal}
+                onOpenDriverModal={() => {
+                  setActiveModule('motoristas');
+                  setDriverModalSignal((s) => s + 1);
+                }}
+                onTripSaved={notify}
+                onViewAllTrips={() => setActiveModule('viagens')}
+              />
+            )}
+
+            {activeModule === 'dashboard' && (
+              <DashboardView
+                trips={trips}
+                tolls={tolls}
+                drivers={drivers}
+                clients={clients}
+                categories={categories}
+                invoices={clientInvoices}
+                onGoToAssistant={() => setActiveModule('assistente')}
+                onNavigate={(mod) => setActiveModule(mod)}
+              />
+            )}
+
+            {activeModule === 'viagens' && (
+              <TripsView
+                user={user}
+                authorizedUids={authorizedUids}
+                trips={trips}
+                tolls={tolls}
+                drivers={drivers}
+                clients={clients}
+                auditLogs={auditLogs}
+                pricingConfig={activePricingConfig}
+                canEdit={canEdit}
+                isAdmin={isAdmin}
+                onNotify={notify}
+              />
+            )}
+
+            {activeModule === 'pedagios' && (
+              <TollsView
+                user={user}
+                authorizedUids={authorizedUids}
+                tolls={tolls}
+                trips={trips}
+                canEdit={canEdit}
+                onNotify={notify}
+              />
+            )}
+
+            {activeModule === 'motoristas' && (
+              <DriversView
+                user={user}
+                authorizedUids={authorizedUids}
+                drivers={drivers}
+                trips={trips}
+                payments={payments}
+                categories={categories}
+                canEdit={canEdit}
+                isAdmin={isAdmin}
+                openModalSignal={driverModalSignal}
+                onQuickLaunchTrip={(driverId) => {
+                  setActiveModule('assistente');
+                  setPreselectDriverRequest({ driverId, nonce: Date.now() });
+                }}
+                onNotify={notify}
+              />
+            )}
+
+            {activeModule === 'pagamentos' && (
+              <PaymentsView
+                user={user}
+                authorizedUids={authorizedUids}
+                drivers={drivers}
+                trips={trips}
+                payments={payments}
+                canEdit={canEdit}
+                isAdmin={isAdmin}
+                onNotify={notify}
+              />
+            )}
+
+            {activeModule === 'receber' && (
+              <ReceivablesView
+                user={user}
+                authorizedUids={authorizedUids}
+                clients={clients}
+                trips={trips}
+                invoices={clientInvoices}
+                canEdit={canEdit}
+                isAdmin={isAdmin}
+                onNotify={notify}
+              />
+            )}
+
+            {activeModule === 'relatorios' && (
+              <ReportsView
+                trips={trips}
+                tolls={tolls}
+                payments={payments}
+                invoices={clientInvoices}
+              />
+            )}
+
+            {activeModule === 'admin' && (
+              <AdminView
+                user={user}
+                authorizedUids={authorizedUids}
+                isAdmin={isAdmin}
+                clients={clients}
+                categories={categories}
+                pricingTableDoc={activePricingDoc}
+                pricingTables={pricingTables}
+                pricingConfig={activePricingConfig}
+                settings={activeSettings}
+                settingsList={settingsList}
+                usersList={usersList}
+                auditLogs={auditLogs}
+                drivers={drivers}
+                trips={trips}
+                tolls={tolls}
+                payments={payments}
+                clientInvoices={clientInvoices}
+                onNotify={notify}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* iOS Frosted Tab Bar (Mobile) */}
+      <nav
+        aria-label="Navegação rápida móvel"
+        className="ios-glass fixed bottom-0 left-0 right-0 z-30 flex h-13 items-center justify-around border-t border-black/[0.08] lg:hidden dark:border-white/[0.1]"
+      >
+        {(
+          [
+            { id: 'assistente', label: 'IA', icon: Bot },
+            { id: 'viagens', label: 'Viagens', icon: ClipboardList },
+            { id: 'motoristas', label: 'Motoristas', icon: Users },
+            { id: 'pagamentos', label: 'Pagar', icon: CreditCard },
+          ] as Array<{ id: ActiveModule; label: string; icon: React.FC<{ className?: string }> }>
+        ).map((item) => {
+          const Icon = item.icon;
+          const active = activeModule === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveModule(item.id)}
+              className={`flex min-h-[44px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-semibold transition-colors ${
+                active
+                  ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                  : 'text-[#8E8E93] dark:text-[#8E8E93]'
+              }`}
+            >
+              <Icon className="h-[19px] w-[19px]" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(true)}
+          className="flex min-h-[44px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-semibold text-[#8E8E93]"
+        >
+          <Menu className="h-[19px] w-[19px]" />
+          <span>Mais</span>
+        </button>
+      </nav>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        drivers={drivers}
+        trips={trips}
+        canEdit={canEdit}
+        onNavigate={(mod) => setActiveModule(mod)}
+        onLaunchDriverTrip={(driverId) => {
+          setActiveModule('assistente');
+          setPreselectDriverRequest({ driverId, nonce: Date.now() });
+        }}
+        onNewManualTrip={() => {
+          setActiveModule('assistente');
+          setManualDraftSignal((s) => s + 1);
+        }}
+        onNewDriver={() => {
+          setActiveModule('motoristas');
+          setDriverModalSignal((s) => s + 1);
+        }}
+      />
+
+      <OfflineIndicator />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <MainApp />
+    </ErrorBoundary>
+  );
+}

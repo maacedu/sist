@@ -1,0 +1,374 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Usuário autenticado e perfil de acesso do sistema El Nathan Inteligente.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "operador", "visualizador"] },
+        "status": { "type": "string", "enum": ["ativo", "inativo"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "createdAt", "updatedAt"]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Registro de administradores autorizados.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "Driver": {
+      "title": "Driver",
+      "description": "Motorista agregado e seus veículos cadastrados.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "phonePreview": { "type": "string", "maxLength": 30 },
+        "cpfMasked": { "type": "string", "maxLength": 20 },
+        "defaultVehicleCategory": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "defaultPlate": { "type": "string", "minLength": 4, "maxLength": 15 },
+        "vehicles": { "type": "array" },
+        "status": { "type": "string", "enum": ["ativo", "inativo"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "name", "defaultVehicleCategory", "defaultPlate", "vehicles", "status", "createdAt", "updatedAt"]
+    },
+    "DriverPrivatePII": {
+      "title": "DriverPrivatePII",
+      "description": "Dados sensíveis do motorista (CPF completo, telefone completo, chave PIX) com acesso restrito.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "cpf": { "type": "string", "maxLength": 20 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "pixKey": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "cpf", "phone", "createdAt", "updatedAt"]
+    },
+    "Client": {
+      "title": "Client",
+      "description": "Cliente embarcador atendido pela El Nathan Transportes.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "document": { "type": "string", "maxLength": 30 },
+        "contactName": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "defaultTollRule": { "type": "string", "enum": ["reembolsavel_cliente", "pago_empresa", "adiantado_motorista", "acerto_separado"] },
+        "status": { "type": "string", "enum": ["ativo", "inativo"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "name", "defaultTollRule", "status", "createdAt", "updatedAt"]
+    },
+    "VehicleCategory": {
+      "title": "VehicleCategory",
+      "description": "Categoria de veículo (VAN, HR, VUC, MÉDIO 3/4 ou categorias adicionais).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 200 },
+        "isOfficial": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "code", "label", "isOfficial", "active", "createdAt", "updatedAt"]
+    },
+    "PricingTable": {
+      "title": "PricingTable",
+      "description": "Tabelas oficiais de pagamento aos agregados e faturamento dos clientes.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "version": { "type": "number" },
+        "aggregateBrackets": { "type": "array" },
+        "clientBrackets": { "type": "array" },
+        "updatedBy": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "name", "version", "aggregateBrackets", "clientBrackets", "createdAt", "updatedAt"]
+    },
+    "Trip": {
+      "title": "Trip",
+      "description": "Lançamento operacional e financeiro de viagem com snapshot de tabelas.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "tripNumber": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "tripDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "driverName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "vehicleCategory": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "vehiclePlate": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 140 },
+        "km": { "type": "number" },
+        "clientBracketLabel": { "type": "string", "maxLength": 40 },
+        "aggregateBracketLabel": { "type": "string", "maxLength": 40 },
+        "clientBilling": { "type": "number" },
+        "aggregatePayment": { "type": "number" },
+        "grossProfit": { "type": "number" },
+        "tollsTotal": { "type": "number" },
+        "tollsReimbursedByClient": { "type": "number" },
+        "tollsPaidByCompany": { "type": "number" },
+        "tollsAdvancedByDriver": { "type": "number" },
+        "tollsSeparateSettlement": { "type": "number" },
+        "tollsCount": { "type": "number" },
+        "companyExpenses": { "type": "number" },
+        "netResult": { "type": "number" },
+        "paymentStatus": { "type": "string", "enum": ["pendente", "pago", "cancelada"] },
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "clientBillingStatus": { "type": "string", "enum": ["a_faturar", "faturado", "recebido"] },
+        "clientInvoiceId": { "type": "string", "maxLength": 128 },
+        "clientInvoiceNumber": { "type": "string", "maxLength": 60 },
+        "customNegotiatedPricing": { "type": "boolean" },
+        "receiptRef": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "pricingSnapshot": { "type": "object" },
+        "source": { "type": "string", "enum": ["ia_voz", "ia_texto", "manual"] },
+        "createdBy": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "authorizedUids",
+        "tripNumber",
+        "tripDate",
+        "driverId",
+        "driverName",
+        "vehicleCategory",
+        "vehiclePlate",
+        "km",
+        "clientBracketLabel",
+        "aggregateBracketLabel",
+        "clientBilling",
+        "aggregatePayment",
+        "grossProfit",
+        "tollsTotal",
+        "tollsReimbursedByClient",
+        "tollsPaidByCompany",
+        "tollsAdvancedByDriver",
+        "tollsSeparateSettlement",
+        "tollsCount",
+        "companyExpenses",
+        "netResult",
+        "paymentStatus",
+        "pricingSnapshot",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Toll": {
+      "title": "Toll",
+      "description": "Registro individual de pedágio vinculado a uma viagem.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "tripId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tripNumber": { "type": "string", "maxLength": 40 },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "driverName": { "type": "string", "maxLength": 140 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 140 },
+        "amount": { "type": "number" },
+        "highway": { "type": "string", "maxLength": 120 },
+        "plaza": { "type": "string", "maxLength": 120 },
+        "tollDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "paidBy": { "type": "string", "enum": ["motorista", "empresa", "cliente"] },
+        "paymentMethod": { "type": "string", "enum": ["tag", "dinheiro", "cartao", "pix"] },
+        "tagOperator": { "type": "string", "enum": ["Sem Parar", "ConectCar", "Veloe", "Outras", "Nenhum"] },
+        "reimbursementStatus": { "type": "string", "enum": ["reembolsavel_cliente", "pago_empresa", "adiantado_motorista", "acerto_separado"] },
+        "receiptRef": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "tripId", "driverId", "amount", "tollDate", "paidBy", "paymentMethod", "tagOperator", "reimbursementStatus", "createdAt", "updatedAt"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Lote de pagamento liquidado para um motorista agregado.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "driverName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "tripIds": { "type": "array" },
+        "tripsAmount": { "type": "number" },
+        "tollReimbursementAmount": { "type": "number" },
+        "adjustmentsAmount": { "type": "number" },
+        "totalPaid": { "type": "number" },
+        "paymentDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "paymentMethod": { "type": "string", "enum": ["PIX", "TED", "Dinheiro", "Outro"] },
+        "receiptRef": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["confirmado", "estornado"] },
+        "createdBy": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "driverId", "driverName", "tripIds", "tripsAmount", "tollReimbursementAmount", "adjustmentsAmount", "totalPaid", "paymentDate", "paymentMethod", "status", "createdAt", "updatedAt"]
+    },
+    "ClientInvoice": {
+      "title": "ClientInvoice",
+      "description": "Fatura / conta a receber agrupando viagens faturadas para um cliente embarcador.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "tripIds": { "type": "array" },
+        "freightAmount": { "type": "number" },
+        "reimbursableTollsAmount": { "type": "number" },
+        "adjustmentsAmount": { "type": "number" },
+        "totalBilled": { "type": "number" },
+        "issueDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "dueDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "paidDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "paymentMethod": { "type": "string", "enum": ["Boleto", "PIX", "TED", "Carteira", "Outro"] },
+        "receiptRef": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["aberta", "recebida", "cancelada"] },
+        "createdBy": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "authorizedUids",
+        "invoiceNumber",
+        "clientName",
+        "tripIds",
+        "freightAmount",
+        "reimbursableTollsAmount",
+        "adjustmentsAmount",
+        "totalBilled",
+        "issueDate",
+        "dueDate",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Registro imutável de auditoria de alterações no sistema.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "entityType": { "type": "string", "enum": ["trip", "toll", "driver", "driver_pii", "client", "payment", "client_invoice", "pricing_table", "vehicle_category", "settings", "user"] },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "action": { "type": "string", "enum": ["create", "update", "delete", "reveal_pii", "payment_settle"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "entityType", "entityId", "action", "summary", "actorEmail", "actorUid", "createdAt"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Configurações operacionais e financeiras gerais.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "companyName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "defaultTollRule": { "type": "string", "enum": ["reembolsavel_cliente", "pago_empresa", "adiantado_motorista", "acerto_separado"] },
+        "requireConfirmationBeforeSave": { "type": "boolean" },
+        "nextTripSeq": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "companyName", "defaultTollRule", "requireConfirmationBeforeSave", "nextTripSeq", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Perfis de usuários e papéis de acesso."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRegistry" },
+      "description": "Registro de administradores."
+    },
+    "/drivers/{driverId}": {
+      "schema": { "$ref": "#/entities/Driver" },
+      "description": "Motoristas agregados e frota vinculada."
+    },
+    "/drivers/{driverId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/DriverPrivatePII" },
+      "description": "Dados sensíveis (CPF, telefone completo, PIX) protegidos por acesso restrito."
+    },
+    "/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "Clientes embarcadores e regras padrão de pedágio."
+    },
+    "/vehicleCategories/{categoryId}": {
+      "schema": { "$ref": "#/entities/VehicleCategory" },
+      "description": "Categorias de veículos da transportadora."
+    },
+    "/pricingTables/{tableId}": {
+      "schema": { "$ref": "#/entities/PricingTable" },
+      "description": "Tabelas oficiais de pagamento aos agregados e faturamento dos clientes."
+    },
+    "/trips/{tripId}": {
+      "schema": { "$ref": "#/entities/Trip" },
+      "description": "Viagens lançadas com valores calculados e snapshot das tabelas."
+    },
+    "/tolls/{tollId}": {
+      "schema": { "$ref": "#/entities/Toll" },
+      "description": "Pedágios individuais vinculados às viagens."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Lotes de pagamentos efetuados aos motoristas agregados."
+    },
+    "/clientInvoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/ClientInvoice" },
+      "description": "Faturas e contas a receber emitidas contra clientes embarcadores."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Histórico imutável de auditoria operacional e financeira."
+    },
+    "/appSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Configurações globais da El Nathan Transportes."
+    }
+  }
+}

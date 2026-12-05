@@ -1,0 +1,635 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isRootAdmin() {
+      return isVerified() && request.auth.token.email == 'elnathan.transportes@gmail.com';
+    }
+
+    function isAdmin() {
+      return isRootAdmin() || (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isEditor() {
+      return isAdmin() || (
+        isVerified()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'ativo'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'operador']
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateStr(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidTollRule(rule) {
+      return rule in ['reembolsavel_cliente', 'pago_empresa', 'adiantado_motorista', 'acerto_separado'];
+    }
+
+    function hasValidAuthorizedUids(data) {
+      return data.authorizedUids is list
+        && data.authorizedUids.size() >= 1
+        && data.authorizedUids.size() <= 25
+        && data.authorizedUids[0] is string
+        && data.ownerId in data.authorizedUids;
+    }
+
+    function isOwnerOrMember(data) {
+      return isRootAdmin() || data.ownerId == request.auth.uid || request.auth.uid in data.authorizedUids;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['admin', 'operador', 'visualizador']
+        && data.status in ['ativo', 'inativo']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRegistry(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDriver(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'name', 'defaultVehicleCategory', 'defaultPlate', 'vehicles', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'name', 'phonePreview', 'cpfMasked', 'defaultVehicleCategory', 'defaultPlate', 'vehicles', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && (!('phonePreview' in data) || (data.phonePreview is string && data.phonePreview.size() <= 30))
+        && (!('cpfMasked' in data) || (data.cpfMasked is string && data.cpfMasked.size() <= 20))
+        && data.defaultVehicleCategory is string && data.defaultVehicleCategory.size() >= 1 && data.defaultVehicleCategory.size() <= 40
+        && data.defaultPlate is string && data.defaultPlate.size() >= 4 && data.defaultPlate.size() <= 15
+        && data.vehicles is list && data.vehicles.size() >= 1 && data.vehicles.size() <= 10 && data.vehicles[0] is map
+        && data.status in ['ativo', 'inativo']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriverPrivatePII(data) {
+      return data.keys().hasAll(['ownerId', 'cpf', 'phone', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'cpf', 'phone', 'pixKey', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.cpf is string && data.cpf.size() <= 20
+        && data.phone is string && data.phone.size() <= 30
+        && (!('pixKey' in data) || (data.pixKey is string && data.pixKey.size() <= 140))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'name', 'defaultTollRule', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'name', 'document', 'contactName', 'phone', 'defaultTollRule', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && (!('document' in data) || (data.document is string && data.document.size() <= 30))
+        && (!('contactName' in data) || (data.contactName is string && data.contactName.size() <= 120))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 30))
+        && isValidTollRule(data.defaultTollRule)
+        && data.status in ['ativo', 'inativo']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVehicleCategory(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'code', 'label', 'isOfficial', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'code', 'label', 'description', 'isOfficial', 'active', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 40
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 60
+        && (!('description' in data) || (data.description is string && data.description.size() <= 200))
+        && data.isOfficial is bool
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPricingTable(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'name', 'version', 'aggregateBrackets', 'clientBrackets', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'name', 'version', 'aggregateBrackets', 'clientBrackets', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.version is number && data.version >= 1
+        && data.aggregateBrackets is list && data.aggregateBrackets.size() >= 1 && data.aggregateBrackets.size() <= 50 && data.aggregateBrackets[0] is map
+        && data.clientBrackets is list && data.clientBrackets.size() >= 1 && data.clientBrackets.size() <= 50 && data.clientBrackets[0] is map
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTrip(data) {
+      return data.keys().hasAll([
+          'ownerId', 'authorizedUids', 'tripNumber', 'tripDate', 'driverId', 'driverName',
+          'vehicleCategory', 'vehiclePlate', 'km', 'clientBracketLabel', 'aggregateBracketLabel',
+          'clientBilling', 'aggregatePayment', 'grossProfit', 'tollsTotal',
+          'tollsReimbursedByClient', 'tollsPaidByCompany', 'tollsAdvancedByDriver',
+          'tollsSeparateSettlement', 'tollsCount', 'companyExpenses', 'netResult',
+          'paymentStatus', 'pricingSnapshot', 'source', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'authorizedUids', 'tripNumber', 'tripDate', 'driverId', 'driverName',
+          'vehicleCategory', 'vehiclePlate', 'clientId', 'clientName', 'km',
+          'clientBracketLabel', 'aggregateBracketLabel', 'clientBilling', 'aggregatePayment',
+          'grossProfit', 'tollsTotal', 'tollsReimbursedByClient', 'tollsPaidByCompany',
+          'tollsAdvancedByDriver', 'tollsSeparateSettlement', 'tollsCount', 'companyExpenses',
+          'netResult', 'paymentStatus', 'paymentId',
+          'clientBillingStatus', 'clientInvoiceId', 'clientInvoiceNumber', 'customNegotiatedPricing',
+          'receiptRef', 'notes', 'pricingSnapshot', 'source', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.tripNumber is string && data.tripNumber.size() >= 2 && data.tripNumber.size() <= 40
+        && isValidDateStr(data.tripDate)
+        && data.driverId is string && data.driverId.size() >= 1 && data.driverId.size() <= 128
+        && data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 140
+        && data.vehicleCategory is string && data.vehicleCategory.size() >= 1 && data.vehicleCategory.size() <= 40
+        && data.vehiclePlate is string && data.vehiclePlate.size() >= 1 && data.vehiclePlate.size() <= 20
+        && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128))
+        && (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 140))
+        && data.km is number && data.km > 0 && data.km <= 5000
+        && data.clientBracketLabel is string && data.clientBracketLabel.size() >= 1 && data.clientBracketLabel.size() <= 40
+        && data.aggregateBracketLabel is string && data.aggregateBracketLabel.size() >= 1 && data.aggregateBracketLabel.size() <= 40
+        && data.clientBilling is number && data.clientBilling >= 0
+        && data.aggregatePayment is number && data.aggregatePayment >= 0
+        && data.grossProfit is number
+        && data.tollsTotal is number && data.tollsTotal >= 0
+        && data.tollsReimbursedByClient is number && data.tollsReimbursedByClient >= 0
+        && data.tollsPaidByCompany is number && data.tollsPaidByCompany >= 0
+        && data.tollsAdvancedByDriver is number && data.tollsAdvancedByDriver >= 0
+        && data.tollsSeparateSettlement is number && data.tollsSeparateSettlement >= 0
+        && data.tollsCount is number && data.tollsCount >= 0
+        && data.companyExpenses is number && data.companyExpenses >= 0
+        && data.netResult is number
+        && data.paymentStatus in ['pendente', 'pago', 'cancelada']
+        && (!('paymentId' in data) || (data.paymentId is string && data.paymentId.size() <= 128))
+        && (!('clientBillingStatus' in data) || data.clientBillingStatus in ['a_faturar', 'faturado', 'recebido'])
+        && (!('clientInvoiceId' in data) || (data.clientInvoiceId is string && data.clientInvoiceId.size() <= 128))
+        && (!('clientInvoiceNumber' in data) || (data.clientInvoiceNumber is string && data.clientInvoiceNumber.size() <= 60))
+        && (!('customNegotiatedPricing' in data) || data.customNegotiatedPricing is bool)
+        && (!('receiptRef' in data) || (data.receiptRef is string && data.receiptRef.size() <= 300))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.pricingSnapshot is map
+        && data.source in ['ia_voz', 'ia_texto', 'manual']
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidToll(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'tripId', 'driverId', 'amount', 'tollDate', 'paidBy', 'paymentMethod', 'tagOperator', 'reimbursementStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'tripId', 'tripNumber', 'driverId', 'driverName', 'clientId', 'clientName', 'amount', 'highway', 'plaza', 'tollDate', 'paidBy', 'paymentMethod', 'tagOperator', 'reimbursementStatus', 'receiptRef', 'notes', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.tripId is string && data.tripId.size() >= 1 && data.tripId.size() <= 128
+        && (!('tripNumber' in data) || (data.tripNumber is string && data.tripNumber.size() <= 40))
+        && data.driverId is string && data.driverId.size() >= 1 && data.driverId.size() <= 128
+        && (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 140))
+        && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128))
+        && (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 140))
+        && data.amount is number && data.amount >= 0 && data.amount <= 50000
+        && (!('highway' in data) || (data.highway is string && data.highway.size() <= 120))
+        && (!('plaza' in data) || (data.plaza is string && data.plaza.size() <= 120))
+        && isValidDateStr(data.tollDate)
+        && data.paidBy in ['motorista', 'empresa', 'cliente']
+        && data.paymentMethod in ['tag', 'dinheiro', 'cartao', 'pix']
+        && data.tagOperator in ['Sem Parar', 'ConectCar', 'Veloe', 'Outras', 'Nenhum']
+        && isValidTollRule(data.reimbursementStatus)
+        && (!('receiptRef' in data) || (data.receiptRef is string && data.receiptRef.size() <= 300))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'driverId', 'driverName', 'tripIds', 'tripsAmount', 'tollReimbursementAmount', 'adjustmentsAmount', 'totalPaid', 'paymentDate', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'driverId', 'driverName', 'tripIds', 'tripsAmount', 'tollReimbursementAmount', 'adjustmentsAmount', 'totalPaid', 'paymentDate', 'paymentMethod', 'receiptRef', 'notes', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.driverId is string && data.driverId.size() >= 1 && data.driverId.size() <= 128
+        && data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 140
+        && data.tripIds is list && data.tripIds.size() >= 1 && data.tripIds.size() <= 200 && data.tripIds[0] is string
+        && data.tripsAmount is number && data.tripsAmount >= 0
+        && data.tollReimbursementAmount is number && data.tollReimbursementAmount >= 0
+        && data.adjustmentsAmount is number
+        && data.totalPaid is number && data.totalPaid >= 0
+        && isValidDateStr(data.paymentDate)
+        && data.paymentMethod in ['PIX', 'TED', 'Dinheiro', 'Outro']
+        && (!('receiptRef' in data) || (data.receiptRef is string && data.receiptRef.size() <= 300))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.status in ['confirmado', 'estornado']
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClientInvoice(data) {
+      return data.keys().hasAll([
+          'ownerId', 'authorizedUids', 'invoiceNumber', 'clientName', 'tripIds',
+          'freightAmount', 'reimbursableTollsAmount', 'adjustmentsAmount', 'totalBilled',
+          'issueDate', 'dueDate', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'authorizedUids', 'invoiceNumber', 'clientId', 'clientName', 'tripIds',
+          'freightAmount', 'reimbursableTollsAmount', 'adjustmentsAmount', 'totalBilled',
+          'issueDate', 'dueDate', 'paidDate', 'paymentMethod', 'receiptRef', 'notes',
+          'status', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60
+        && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128))
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140
+        && data.tripIds is list && data.tripIds.size() >= 1 && data.tripIds.size() <= 300 && data.tripIds[0] is string
+        && data.freightAmount is number && data.freightAmount >= 0
+        && data.reimbursableTollsAmount is number && data.reimbursableTollsAmount >= 0
+        && data.adjustmentsAmount is number
+        && data.totalBilled is number && data.totalBilled >= 0
+        && isValidDateStr(data.issueDate)
+        && isValidDateStr(data.dueDate)
+        && (!('paidDate' in data) || isValidDateStr(data.paidDate))
+        && (!('paymentMethod' in data) || data.paymentMethod in ['Boleto', 'PIX', 'TED', 'Carteira', 'Outro'])
+        && (!('receiptRef' in data) || (data.receiptRef is string && data.receiptRef.size() <= 300))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.status in ['aberta', 'recebida', 'cancelada']
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'entityType', 'entityId', 'action', 'summary', 'actorEmail', 'actorUid', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'entityType', 'entityId', 'action', 'summary', 'actorEmail', 'actorUid', 'createdAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.entityType in ['trip', 'toll', 'driver', 'driver_pii', 'client', 'payment', 'client_invoice', 'pricing_table', 'vehicle_category', 'settings', 'user']
+        && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
+        && data.action in ['create', 'update', 'delete', 'reveal_pii', 'payment_settle']
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
+        && data.actorEmail is string && data.actorEmail.size() >= 1 && data.actorEmail.size() <= 200
+        && data.actorUid is string && data.actorUid == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAppSettings(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'nextTripSeq', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'nextTripSeq', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 140
+        && isValidTollRule(data.defaultTollRule)
+        && data.requireConfirmationBeforeSave is bool
+        && data.nextTripSeq is number && data.nextTripSeq >= 1
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isVerified() && (isAdmin() || existing().uid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUser(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isRootAdmin() ? incoming().role in ['admin', 'operador', 'visualizador'] : incoming().role == 'visualizador');
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'status', 'updatedAt'])) ||
+          (request.auth.uid == userId && incoming().role == existing().role && incoming().status == existing().status && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(userId) && request.auth.uid != userId;
+    }
+
+    match /admins/{uid} {
+      allow get: if isVerified() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isVerified() && isRootAdmin();
+      allow create: if isAdmin() && isValidId(uid) && isValidAdminRegistry(incoming()) && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isRootAdmin() && isValidId(uid);
+    }
+
+    match /drivers/{driverId} {
+      allow get: if isVerified() && isValidId(driverId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(driverId)
+        && isValidDriver(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(driverId)
+        && isValidDriver(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'phonePreview', 'cpfMasked', 'defaultVehicleCategory', 'defaultPlate',
+            'vehicles', 'status', 'notes', 'updatedAt', 'authorizedUids'
+          ])
+        );
+      allow delete: if isAdmin() && isValidId(driverId);
+
+      // Pillar 6: Strict PII Isolation for CPF, full phone, PIX key
+      match /private/{docId} {
+        allow get: if isVerified() && isValidId(driverId) && isValidId(docId) && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow list: if isVerified() && (isRootAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isEditor()
+          && isValidId(driverId)
+          && isValidId(docId)
+          && isValidDriverPrivatePII(incoming())
+          && incoming().ownerId == request.auth.uid
+          && existsAfter(/databases/$(database)/documents/drivers/$(driverId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isEditor()
+          && isValidId(driverId)
+          && isValidId(docId)
+          && isValidDriverPrivatePII(incoming())
+          && (isAdmin() || existing().ownerId == request.auth.uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['cpf', 'phone', 'pixKey', 'updatedAt']);
+        allow delete: if isAdmin() && isValidId(driverId) && isValidId(docId);
+      }
+    }
+
+    match /clients/{clientId} {
+      allow get: if isVerified() && isValidId(clientId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(clientId)
+        && isValidClient(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(clientId)
+        && isValidClient(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'document', 'contactName', 'phone', 'defaultTollRule', 'status', 'notes', 'authorizedUids', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(clientId);
+    }
+
+    match /vehicleCategories/{categoryId} {
+      allow get: if isVerified() && isValidId(categoryId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isAdmin()
+        && isValidId(categoryId)
+        && isValidVehicleCategory(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(categoryId)
+        && isValidVehicleCategory(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'description', 'active', 'authorizedUids', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    match /pricingTables/{tableId} {
+      allow get: if isVerified() && isValidId(tableId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isAdmin()
+        && isValidId(tableId)
+        && isValidPricingTable(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(tableId)
+        && isValidPricingTable(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'version', 'aggregateBrackets', 'clientBrackets', 'updatedBy', 'authorizedUids', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(tableId);
+    }
+
+    match /trips/{tripId} {
+      allow get: if isVerified() && isValidId(tripId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(tripId)
+        && isValidTrip(incoming())
+        && incoming().ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/drivers/$(incoming().driverId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(tripId)
+        && isValidTrip(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt']) ||
+          (
+            existing().paymentStatus != 'cancelada' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'clientBillingStatus', 'clientInvoiceId', 'clientInvoiceNumber', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().paymentStatus != 'pago' &&
+            existing().paymentStatus != 'cancelada' &&
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'tripDate', 'driverId', 'driverName', 'vehicleCategory', 'vehiclePlate',
+                'clientId', 'clientName', 'km', 'clientBracketLabel', 'aggregateBracketLabel',
+                'clientBilling', 'aggregatePayment', 'grossProfit', 'tollsTotal',
+                'tollsReimbursedByClient', 'tollsPaidByCompany', 'tollsAdvancedByDriver',
+                'tollsSeparateSettlement', 'tollsCount', 'companyExpenses', 'netResult',
+                'customNegotiatedPricing', 'receiptRef', 'notes', 'pricingSnapshot', 'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentId', 'updatedAt'])
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidId(tripId);
+    }
+
+    match /tolls/{tollId} {
+      allow get: if isVerified() && isValidId(tollId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(tollId)
+        && isValidToll(incoming())
+        && incoming().ownerId == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/trips/$(incoming().tripId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(tollId)
+        && isValidToll(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().tripId == existing().tripId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'amount', 'highway', 'plaza', 'tollDate', 'paidBy', 'paymentMethod',
+          'tagOperator', 'reimbursementStatus', 'receiptRef', 'notes', 'authorizedUids', 'updatedAt'
+        ]);
+      allow delete: if isEditor() && isValidId(tollId) && (isAdmin() || existing().ownerId == request.auth.uid);
+    }
+
+    match /payments/{paymentId} {
+      allow get: if isVerified() && isValidId(paymentId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(paymentId)
+        && isValidPayment(incoming())
+        && incoming().ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/drivers/$(incoming().driverId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(paymentId)
+        && isValidPayment(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['receiptRef', 'notes', 'status', 'authorizedUids', 'updatedAt'])) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt'])
+        );
+      allow delete: if isAdmin() && isValidId(paymentId);
+    }
+
+    match /clientInvoices/{invoiceId} {
+      allow get: if isVerified() && isValidId(invoiceId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(invoiceId)
+        && isValidClientInvoice(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(invoiceId)
+        && isValidClientInvoice(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt']) ||
+          (
+            existing().status == 'aberta' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paidDate', 'paymentMethod', 'receiptRef', 'notes', 'authorizedUids', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(invoiceId);
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isVerified() && isValidId(logId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /appSettings/{settingId} {
+      allow get: if isVerified() && isValidId(settingId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow create: if isAdmin()
+        && isValidId(settingId)
+        && isValidAppSettings(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(settingId)
+        && isValidAppSettings(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['nextTripSeq', 'updatedAt'])
+        );
+      allow delete: if false;
+    }
+  }
+}
