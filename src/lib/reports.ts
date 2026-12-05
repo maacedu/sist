@@ -1,7 +1,8 @@
 import ExcelJS from 'exceljs';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { formatBRL } from './pricing';
+import { getLocalIsoDate } from './date';
+import { formatBRL, roundCurrency } from './pricing';
 import type { ClientInvoice, Payment, Toll, Trip } from '../types';
 
 export type ReportType =
@@ -80,7 +81,7 @@ export function buildReportData(
     }
 
     case 'client_receivables': {
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayIso = getLocalIsoDate();
       const rows = invoices.map((inv) => {
         const statusLabel =
           inv.status === 'recebida'
@@ -374,11 +375,13 @@ export function buildReportData(
     }
 
     case 'payment_statement': {
+      const confirmed = payments.filter((p) => p.status !== 'estornado');
       const rows = payments.map((p) => [
         p.paymentDate,
         p.driverName,
         p.tripIds.length,
         p.paymentMethod,
+        p.status === 'estornado' ? 'Estornado' : 'Confirmado',
         formatBRL(p.tripsAmount),
         formatBRL(p.tollReimbursementAmount),
         formatBRL(p.adjustmentsAmount),
@@ -389,17 +392,29 @@ export function buildReportData(
         title: 'Demonstrativo de Pagamentos aos Agregados',
         subtitle: `Período: ${periodLabel}`,
         filename: 'demonstrativo_pagamentos',
-        headers: ['Data', 'Motorista', 'Viagens', 'Forma', 'Valor Viagens', 'Reemb. Pedágios', 'Ajustes', 'Total Pago', 'Comprovante'],
+        headers: [
+          'Data',
+          'Motorista',
+          'Viagens',
+          'Forma',
+          'Situação',
+          'Valor Viagens',
+          'Reemb. Pedágios',
+          'Ajustes',
+          'Total Pago',
+          'Comprovante',
+        ],
         rows,
         totalsRow: [
-          'TOTAL',
-          `${payments.length} liquidações`,
-          payments.reduce((s, p) => s + p.tripIds.length, 0),
+          'TOTAL CONFIRMADO',
+          `${confirmed.length} confirmada(s)`,
+          confirmed.reduce((s, p) => s + p.tripIds.length, 0),
           '-',
-          formatBRL(payments.reduce((s, p) => s + p.tripsAmount, 0)),
-          formatBRL(payments.reduce((s, p) => s + p.tollReimbursementAmount, 0)),
-          formatBRL(payments.reduce((s, p) => s + p.adjustmentsAmount, 0)),
-          formatBRL(payments.reduce((s, p) => s + p.totalPaid, 0)),
+          '-',
+          formatBRL(roundCurrency(confirmed.reduce((s, p) => s + p.tripsAmount, 0))),
+          formatBRL(roundCurrency(confirmed.reduce((s, p) => s + p.tollReimbursementAmount, 0))),
+          formatBRL(roundCurrency(confirmed.reduce((s, p) => s + p.adjustmentsAmount, 0))),
+          formatBRL(roundCurrency(confirmed.reduce((s, p) => s + p.totalPaid, 0))),
           '-',
         ],
       };
@@ -407,15 +422,25 @@ export function buildReportData(
   }
 }
 
+function sanitizeSpreadsheetCell(value: string | number): string | number {
+  if (typeof value !== 'string') return value;
+  if (/^[=+\-@\t\r]/.test(value)) {
+    return `'${value}`;
+  }
+  return value;
+}
+
 export async function exportReportToExcel(report: ReportTableData): Promise<void> {
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('Relatório');
+  ws.views = [{ state: 'frozen', ySplit: 4 }];
 
-  ws.addRow([`EL NATHAN TRANSPORTES — ${report.title}`]);
-  ws.addRow([report.subtitle]);
+  ws.addRow([sanitizeSpreadsheetCell(`EL NATHAN TRANSPORTES — ${report.title}`)]);
+  ws.addRow([sanitizeSpreadsheetCell(report.subtitle)]);
   ws.addRow([]);
 
-  const headerRow = ws.addRow(report.headers);
+  const safeHeaders = report.headers.map(sanitizeSpreadsheetCell);
+  const headerRow = ws.addRow(safeHeaders);
   headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
   headerRow.fill = {
     type: 'pattern',
@@ -424,11 +449,11 @@ export async function exportReportToExcel(report: ReportTableData): Promise<void
   };
 
   for (const row of report.rows) {
-    ws.addRow(row);
+    ws.addRow(row.map(sanitizeSpreadsheetCell));
   }
 
   if (report.totalsRow) {
-    const totalRow = ws.addRow(report.totalsRow);
+    const totalRow = ws.addRow(report.totalsRow.map(sanitizeSpreadsheetCell));
     totalRow.font = { bold: true };
     totalRow.fill = {
       type: 'pattern',
@@ -437,8 +462,18 @@ export async function exportReportToExcel(report: ReportTableData): Promise<void
     };
   }
 
-  ws.columns.forEach((col) => {
-    col.width = 20;
+  const allTableRows = [
+    report.headers,
+    ...report.rows,
+    ...(report.totalsRow ? [report.totalsRow] : []),
+  ];
+  ws.columns.forEach((col, colIdx) => {
+    let maxLen = 10;
+    for (const r of allTableRows) {
+      const cellStr = String(r[colIdx] ?? '');
+      if (cellStr.length > maxLen) maxLen = cellStr.length;
+    }
+    col.width = Math.min(44, Math.max(12, maxLen + 4));
   });
 
   const buffer = await wb.xlsx.writeBuffer();
@@ -448,7 +483,7 @@ export async function exportReportToExcel(report: ReportTableData): Promise<void
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${report.filename}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  a.download = `${report.filename}_${getLocalIsoDate()}.xlsx`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -469,16 +504,29 @@ export function exportReportToPDF(report: ReportTableData): void {
     startY: 34,
     head: [report.headers],
     body,
+    theme: 'striped',
     styles: { fontSize: 8, cellPadding: 2.5 },
     headStyles: { fillColor: [15, 23, 42], textColor: 255 },
     didParseCell: (data) => {
-      if (report.totalsRow && data.row.index === body.length - 1) {
+      const text = String(data.cell.raw ?? '');
+      if (data.section === 'body' && (/^-?R\$\s/.test(text) || /^\d+(\.\d+)?\s?km$/.test(text))) {
+        data.cell.styles.halign = 'right';
+      }
+      if (report.totalsRow && data.section === 'body' && data.row.index === body.length - 1) {
         data.cell.styles.fontStyle = 'bold';
         data.cell.styles.fillColor = [241, 245, 249];
         data.cell.styles.textColor = [15, 23, 42];
       }
     },
+    didDrawPage: (data) => {
+      const pageSize = doc.internal.pageSize;
+      const pageHeight = pageSize.getHeight();
+      const pageWidth = pageSize.getWidth();
+      doc.setFontSize(8);
+      doc.setTextColor(130);
+      doc.text(`Página ${data.pageNumber}`, pageWidth - 14, pageHeight - 8, { align: 'right' });
+    },
   });
 
-  doc.save(`${report.filename}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`${report.filename}_${getLocalIsoDate()}.pdf`);
 }

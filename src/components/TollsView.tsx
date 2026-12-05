@@ -14,15 +14,21 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { useEscapeKey } from '../hooks/useEscapeKey';
+import { getLocalIsoDate } from '../lib/date';
 import { formatBRL, type TollReimbursementStatus } from '../lib/pricing';
-import { addOrUpdateTollAndSyncTrip, deleteTollAndSyncTrip } from '../lib/dataService';
+import {
+  addOrUpdateTollAndSyncTrip,
+  batchAddTollsAndSyncTrips,
+  deleteTollAndSyncTrip,
+} from '../lib/dataService';
 import {
   downloadCsvTemplate,
   extractLocalTollCsvRows,
   parseSpreadsheetFile,
 } from '../lib/importers';
 import type {
+  AppSessionUser,
   ExtractedTollCandidate,
   Toll,
   TollPaidBy,
@@ -32,7 +38,7 @@ import type {
 } from '../types';
 
 interface TollsViewProps {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   tolls: Toll[];
   trips: Trip[];
@@ -63,6 +69,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingToll, setEditingToll] = useState<Toll | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -71,7 +78,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
     amount: 0,
     highway: '',
     plaza: '',
-    tollDate: new Date().toISOString().slice(0, 10),
+    tollDate: getLocalIsoDate(),
     paidBy: 'empresa' as TollPaidBy,
     paymentMethod: 'tag' as TollPaymentMethod,
     tagOperator: 'Sem Parar' as TollTagOperator,
@@ -92,6 +99,13 @@ export const TollsView: React.FC<TollsViewProps> = ({
   const [importReimb, setImportReimb] = useState<TollReimbursementStatus>('reembolsavel_cliente');
   const csvFileRef = useRef<HTMLInputElement | null>(null);
   const imgFileRef = useRef<HTMLInputElement | null>(null);
+
+  useEscapeKey(modalOpen, () => {
+    if (!saving) setModalOpen(false);
+  });
+  useEscapeKey(importModalOpen, () => {
+    if (!importSaving) setImportModalOpen(false);
+  });
 
   const filteredTolls = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -135,7 +149,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
       amount: 0,
       highway: '',
       plaza: '',
-      tollDate: defaultTrip?.tripDate ?? new Date().toISOString().slice(0, 10),
+      tollDate: defaultTrip?.tripDate ?? getLocalIsoDate(),
       paidBy: 'empresa',
       paymentMethod: 'tag',
       tagOperator: 'Sem Parar',
@@ -213,15 +227,22 @@ export const TollsView: React.FC<TollsViewProps> = ({
     const trip = trips.find((t) => t.id === toll.tripId);
     if (!trip) return;
     const tripTolls = tolls.filter((t) => t.tripId === trip.id);
-    await deleteTollAndSyncTrip({
-      user,
-      authorizedUids,
-      toll,
-      trip,
-      allTollsForTrip: tripTolls,
-    });
-    setConfirmDeleteId(null);
-    onNotify(`Pedágio removido da viagem ${trip.tripNumber}.`);
+    setDeletingId(toll.id);
+    try {
+      await deleteTollAndSyncTrip({
+        user,
+        authorizedUids,
+        toll,
+        trip,
+        allTollsForTrip: tripTolls,
+      });
+      setConfirmDeleteId(null);
+      onNotify(`Pedágio removido da viagem ${trip.tripNumber}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao remover pedágio.');
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const hasFilters = Boolean(search || dateFrom || dateTo || operatorFilter || reimbFilter);
@@ -294,7 +315,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
       },
       body: JSON.stringify({
         ...payload,
-        todayDate: new Date().toISOString().slice(0, 10),
+        todayDate: getLocalIsoDate(),
       }),
     });
     const data = await res.json();
@@ -324,7 +345,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
     setImportError(null);
     setImportSummary(null);
     try {
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayIso = getLocalIsoDate();
       const parsed = await parseSpreadsheetFile(file);
       const localItems = extractLocalTollCsvRows(parsed.rows, todayIso);
 
@@ -397,64 +418,29 @@ export const TollsView: React.FC<TollsViewProps> = ({
     setImportSaving(true);
     setImportError(null);
     try {
-      const virtualTollsByTrip = new Map<string, Toll[]>();
-      for (const trip of trips) {
-        virtualTollsByTrip.set(
-          trip.id,
-          tolls.filter((t) => t.tripId === trip.id)
-        );
-      }
+      const { importedCount, updatedTripsCount } = await batchAddTollsAndSyncTrips({
+        user,
+        authorizedUids,
+        trips,
+        existingTolls: tolls,
+        items: selected.map((item) => ({
+          tripId: item.matchedTripId,
+          amount: item.amount,
+          highway: item.highway,
+          plaza: item.plaza,
+          tollDate: item.tollDate,
+          paidBy: importPaidBy,
+          paymentMethod: importMethod,
+          tagOperator: item.tagOperator,
+          reimbursementStatus: importReimb,
+          receiptRef: item.receiptRef,
+          notes: item.vehiclePlate ? `Importado (Placa ${item.vehiclePlate})` : 'Importado de extrato',
+        })),
+      });
 
-      let importedCount = 0;
-      for (const item of selected) {
-        const trip = trips.find((t) => t.id === item.matchedTripId);
-        if (!trip) continue;
-        const currentTolls = virtualTollsByTrip.get(trip.id) ?? [];
-
-        const newId = await addOrUpdateTollAndSyncTrip({
-          user,
-          authorizedUids,
-          trip,
-          allTollsForTrip: currentTolls,
-          tollInput: {
-            amount: item.amount,
-            highway: item.highway,
-            plaza: item.plaza,
-            tollDate: item.tollDate,
-            paidBy: importPaidBy,
-            paymentMethod: importMethod,
-            tagOperator: item.tagOperator,
-            reimbursementStatus: importReimb,
-            receiptRef: item.receiptRef,
-            notes: item.vehiclePlate ? `Importado (Placa ${item.vehiclePlate})` : 'Importado de extrato',
-          },
-        });
-
-        virtualTollsByTrip.set(trip.id, [
-          ...currentTolls,
-          {
-            id: newId,
-            ownerId: user.uid,
-            authorizedUids,
-            tripId: trip.id,
-            tripNumber: trip.tripNumber,
-            driverId: trip.driverId,
-            driverName: trip.driverName,
-            amount: item.amount,
-            highway: item.highway,
-            plaza: item.plaza,
-            tollDate: item.tollDate,
-            paidBy: importPaidBy,
-            paymentMethod: importMethod,
-            tagOperator: item.tagOperator,
-            reimbursementStatus: importReimb,
-            receiptRef: item.receiptRef,
-          },
-        ]);
-        importedCount++;
-      }
-
-      onNotify(`${importedCount} pedágio(s) importado(s) e sincronizado(s) com as viagens.`);
+      onNotify(
+        `${importedCount} pedágio(s) importado(s) e sincronizado(s) em ${updatedTripsCount} viagem(ns).`
+      );
       setImportModalOpen(false);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Erro ao salvar pedágios importados.');
@@ -645,10 +631,11 @@ export const TollsView: React.FC<TollsViewProps> = ({
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
+                              disabled={deletingId === toll.id}
                               onClick={() => handleDelete(toll)}
-                              className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] dark:bg-[#FF453A]"
+                              className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
                             >
-                              Excluir
+                              {deletingId === toll.id ? '...' : 'Excluir'}
                             </button>
                             <button
                               type="button"
@@ -690,6 +677,9 @@ export const TollsView: React.FC<TollsViewProps> = ({
       {modalOpen && (
         <div className="ios-modal-backdrop" onClick={() => setModalOpen(false)}>
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingToll ? 'Editar Pedágio' : 'Novo Lançamento de Pedágio'}
             onSubmit={handleSave}
             onClick={(e) => e.stopPropagation()}
             className="ios-modal-sheet max-w-lg"
@@ -701,6 +691,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
               </h3>
               <button
                 type="button"
+                aria-label="Fechar"
                 onClick={() => setModalOpen(false)}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
               >
@@ -902,6 +893,9 @@ export const TollsView: React.FC<TollsViewProps> = ({
       {importModalOpen && (
         <div className="ios-modal-backdrop" onClick={() => setImportModalOpen(false)}>
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Importar Extrato de Pedágio"
             onClick={(e) => e.stopPropagation()}
             className="ios-modal-sheet max-w-4xl"
           >
@@ -917,6 +911,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Fechar"
                 onClick={() => setImportModalOpen(false)}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
               >

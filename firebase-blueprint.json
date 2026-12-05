@@ -6,7 +6,7 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "email": { "type": "string", "maxLength": 200, "description": "E-mail verificado ou vazio no acesso direto." },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "role": { "type": "string", "enum": ["admin", "operador", "visualizador"] },
         "status": { "type": "string", "enum": ["ativo", "inativo"] },

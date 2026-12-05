@@ -24,6 +24,14 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isAnonymousUser() {
+      return isSignedIn() && request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+
+    function isAuthenticatedAccess() {
+      return isVerified() || isAnonymousUser();
+    }
+
     function isRootAdmin() {
       return isVerified() && request.auth.token.email == 'elnathan.transportes@gmail.com';
     }
@@ -32,8 +40,12 @@ service cloud.firestore {
       return isRootAdmin() || (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
+    function isWorkspaceOwner(data) {
+      return isAnonymousUser() && data.ownerId == request.auth.uid;
+    }
+
     function isEditor() {
-      return isAdmin() || (
+      return isAdmin() || isAnonymousUser() || (
         isVerified()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'ativo'
@@ -70,7 +82,7 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.email is string && data.email.size() <= 200
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.role in ['admin', 'operador', 'visualizador']
         && data.status in ['ativo', 'inativo']
@@ -328,17 +340,27 @@ service cloud.firestore {
     // --- Collection Rules ---
 
     match /users/{userId} {
-      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
-      allow list: if isVerified() && (isAdmin() || existing().uid == request.auth.uid);
-      allow create: if isVerified()
+      allow get: if isAuthenticatedAccess() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAuthenticatedAccess() && (isAdmin() || existing().uid == request.auth.uid);
+      allow create: if isAuthenticatedAccess()
         && isValidId(userId)
         && request.auth.uid == userId
         && isValidUser(incoming())
         && incoming().uid == request.auth.uid
+        && (
+          (isVerified() && incoming().email == request.auth.token.email) ||
+          (isAnonymousUser() && incoming().email == '')
+        )
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (isRootAdmin() ? incoming().role in ['admin', 'operador', 'visualizador'] : incoming().role == 'visualizador');
-      allow update: if isVerified()
+        && (
+          isRootAdmin()
+            ? incoming().role in ['admin', 'operador', 'visualizador']
+            : isAnonymousUser()
+            ? incoming().role == 'operador'
+            : incoming().role == 'visualizador'
+        );
+      allow update: if isAuthenticatedAccess()
         && isValidId(userId)
         && isValidUser(incoming())
         && incoming().uid == existing().uid
@@ -361,8 +383,8 @@ service cloud.firestore {
     }
 
     match /drivers/{driverId} {
-      allow get: if isVerified() && isValidId(driverId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow get: if isAuthenticatedAccess() && isValidId(driverId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
       allow create: if isEditor()
         && isValidId(driverId)
         && isValidDriver(incoming())
@@ -383,12 +405,12 @@ service cloud.firestore {
             'vehicles', 'status', 'notes', 'updatedAt', 'authorizedUids'
           ])
         );
-      allow delete: if isAdmin() && isValidId(driverId);
+      allow delete: if isAuthenticatedAccess() && isValidId(driverId) && (isAdmin() || isWorkspaceOwner(existing()));
 
       // Pillar 6: Strict PII Isolation for CPF, full phone, PIX key
       match /private/{docId} {
-        allow get: if isVerified() && isValidId(driverId) && isValidId(docId) && (isAdmin() || existing().ownerId == request.auth.uid);
-        allow list: if isVerified() && (isRootAdmin() || existing().ownerId == request.auth.uid);
+        allow get: if isAuthenticatedAccess() && isValidId(driverId) && isValidId(docId) && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow list: if isAuthenticatedAccess() && (isRootAdmin() || existing().ownerId == request.auth.uid);
         allow create: if isEditor()
           && isValidId(driverId)
           && isValidId(docId)
@@ -406,13 +428,13 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['cpf', 'phone', 'pixKey', 'updatedAt']);
-        allow delete: if isAdmin() && isValidId(driverId) && isValidId(docId);
+        allow delete: if isAuthenticatedAccess() && isValidId(driverId) && isValidId(docId) && (isAdmin() || isWorkspaceOwner(existing()));
       }
     }
 
     match /clients/{clientId} {
-      allow get: if isVerified() && isValidId(clientId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow get: if isAuthenticatedAccess() && isValidId(clientId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
       allow create: if isEditor()
         && isValidId(clientId)
         && isValidClient(incoming())
@@ -429,54 +451,56 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'document', 'contactName', 'phone', 'defaultTollRule', 'status', 'notes', 'authorizedUids', 'updatedAt'
         ]);
-      allow delete: if isAdmin() && isValidId(clientId);
+      allow delete: if isAuthenticatedAccess() && isValidId(clientId) && (isAdmin() || isWorkspaceOwner(existing()));
     }
 
     match /vehicleCategories/{categoryId} {
-      allow get: if isVerified() && isValidId(categoryId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
-      allow create: if isAdmin()
+      allow get: if isAuthenticatedAccess() && isValidId(categoryId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
+      allow create: if isAuthenticatedAccess()
         && isValidId(categoryId)
         && isValidVehicleCategory(incoming())
+        && (isAdmin() || isAnonymousUser())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isAdmin()
+      allow update: if isAuthenticatedAccess()
         && isValidId(categoryId)
         && isValidVehicleCategory(incoming())
-        && (isAdmin() || isOwnerOrMember(existing()))
+        && (isAdmin() || isWorkspaceOwner(existing()))
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'description', 'active', 'authorizedUids', 'updatedAt']);
-      allow delete: if isAdmin() && isValidId(categoryId);
+      allow delete: if isAuthenticatedAccess() && isValidId(categoryId) && (isAdmin() || isWorkspaceOwner(existing()));
     }
 
     match /pricingTables/{tableId} {
-      allow get: if isVerified() && isValidId(tableId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
-      allow create: if isAdmin()
+      allow get: if isAuthenticatedAccess() && isValidId(tableId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
+      allow create: if isAuthenticatedAccess()
         && isValidId(tableId)
         && isValidPricingTable(incoming())
+        && (isAdmin() || isAnonymousUser())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isAdmin()
+      allow update: if isAuthenticatedAccess()
         && isValidId(tableId)
         && isValidPricingTable(incoming())
-        && (isAdmin() || isOwnerOrMember(existing()))
+        && (isAdmin() || isWorkspaceOwner(existing()))
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'version', 'aggregateBrackets', 'clientBrackets', 'updatedBy', 'authorizedUids', 'updatedAt'
         ]);
-      allow delete: if isAdmin() && isValidId(tableId);
+      allow delete: if isAuthenticatedAccess() && isValidId(tableId) && (isAdmin() || isWorkspaceOwner(existing()));
     }
 
     match /trips/{tripId} {
-      allow get: if isVerified() && isValidId(tripId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow get: if isAuthenticatedAccess() && isValidId(tripId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
       allow create: if isEditor()
         && isValidId(tripId)
         && isValidTrip(incoming())
@@ -493,6 +517,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
+          isWorkspaceOwner(existing()) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt']) ||
           (
             existing().paymentStatus != 'cancelada' &&
@@ -516,12 +541,12 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if isAdmin() && isValidId(tripId);
+      allow delete: if isAuthenticatedAccess() && isValidId(tripId) && (isAdmin() || isWorkspaceOwner(existing()));
     }
 
     match /tolls/{tollId} {
-      allow get: if isVerified() && isValidId(tollId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow get: if isAuthenticatedAccess() && isValidId(tollId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
       allow create: if isEditor()
         && isValidId(tollId)
         && isValidToll(incoming())
@@ -545,8 +570,8 @@ service cloud.firestore {
     }
 
     match /payments/{paymentId} {
-      allow get: if isVerified() && isValidId(paymentId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow get: if isAuthenticatedAccess() && isValidId(paymentId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
       allow create: if isEditor()
         && isValidId(paymentId)
         && isValidPayment(incoming())
@@ -562,15 +587,15 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['receiptRef', 'notes', 'status', 'authorizedUids', 'updatedAt'])) ||
+          ((isAdmin() || isWorkspaceOwner(existing())) && incoming().diff(existing()).affectedKeys().hasOnly(['receiptRef', 'notes', 'status', 'authorizedUids', 'updatedAt'])) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt'])
         );
-      allow delete: if isAdmin() && isValidId(paymentId);
+      allow delete: if isAuthenticatedAccess() && isValidId(paymentId) && (isAdmin() || isWorkspaceOwner(existing()));
     }
 
     match /clientInvoices/{invoiceId} {
-      allow get: if isVerified() && isValidId(invoiceId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow get: if isAuthenticatedAccess() && isValidId(invoiceId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
       allow create: if isEditor()
         && isValidId(invoiceId)
         && isValidClientInvoice(incoming())
@@ -586,6 +611,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
+          isWorkspaceOwner(existing()) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt']) ||
           (
             existing().status == 'aberta' &&
@@ -594,12 +620,12 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isAdmin() && isValidId(invoiceId);
+      allow delete: if isAuthenticatedAccess() && isValidId(invoiceId) && (isAdmin() || isWorkspaceOwner(existing()));
     }
 
     match /auditLogs/{logId} {
-      allow get: if isVerified() && isValidId(logId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
+      allow get: if isAuthenticatedAccess() && isValidId(logId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
       allow create: if isEditor()
         && isValidId(logId)
         && isValidAuditLog(incoming())
@@ -610,11 +636,12 @@ service cloud.firestore {
     }
 
     match /appSettings/{settingId} {
-      allow get: if isVerified() && isValidId(settingId) && (isAdmin() || isOwnerOrMember(existing()));
-      allow list: if isVerified() && isOwnerOrMember(existing());
-      allow create: if isAdmin()
+      allow get: if isAuthenticatedAccess() && isValidId(settingId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
+      allow create: if isAuthenticatedAccess()
         && isValidId(settingId)
         && isValidAppSettings(incoming())
+        && (isAdmin() || isAnonymousUser())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -627,6 +654,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
+          isWorkspaceOwner(existing()) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['nextTripSeq', 'updatedAt'])
         );
       allow delete: if false;

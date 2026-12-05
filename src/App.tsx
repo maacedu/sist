@@ -10,7 +10,12 @@ import {
   CheckCircle2,
   ClipboardList,
   CreditCard,
+  Delete,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
+  KeyRound,
+  Lock,
   LogOut,
   Menu,
   Moon,
@@ -23,17 +28,8 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
-import {
-  auth,
-  db,
-  googleAuthProvider,
-  handleFirestoreError,
-  OperationType,
-} from './lib/firebase';
-import { OFFICIAL_PRICING_CONFIG, formatBRL, type OfficialPricingConfig } from './lib/pricing';
-import { bootstrapWorkspaceForUser, isRootAdminEmail } from './lib/dataService';
+import { formatBRL, OFFICIAL_PRICING_CONFIG, type OfficialPricingConfig } from './lib/pricing';
+import { bootstrapWorkspaceForUser, subscribeWorkspace } from './lib/dataService';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { AIAssistantView } from './components/AIAssistantView';
@@ -47,6 +43,7 @@ import { ReportsView } from './components/ReportsView';
 import { AdminView } from './components/AdminView';
 import { CommandPalette } from './components/CommandPalette';
 import type {
+  AppSessionUser,
   AppSettings,
   AuditLog,
   Client,
@@ -100,9 +97,9 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
 
 const NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((g) => g.items);
 
-function getUserInitials(nameOrEmail?: string | null): string {
-  if (!nameOrEmail) return 'EN';
-  const clean = nameOrEmail.split('@')[0].trim();
+function getUserInitials(name?: string | null): string {
+  if (!name) return 'EN';
+  const clean = name.trim();
   const parts = clean.split(/[\s._-]+/).filter(Boolean);
   if (parts.length >= 2) {
     return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
@@ -111,8 +108,14 @@ function getUserInitials(nameOrEmail?: string | null): string {
 }
 
 function MainApp() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [pinStatusLoading, setPinStatusLoading] = useState(true);
+  const [pinConfigured, setPinConfigured] = useState(true);
+  const [pinInput, setPinInput] = useState('');
+  const [showPin, setShowPin] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [baseAuthorizedUids, setBaseAuthorizedUids] = useState<string[]>([]);
   const [activeModule, setActiveModule] = useState<ActiveModule>('assistente');
@@ -126,7 +129,6 @@ function MainApp() {
     }
   });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
   const [driverModalSignal, setDriverModalSignal] = useState(0);
   const [manualDraftSignal, setManualDraftSignal] = useState(0);
   const [preselectDriverRequest, setPreselectDriverRequest] = useState<{
@@ -134,7 +136,7 @@ function MainApp() {
     nonce: number;
   } | null>(null);
 
-  // Real-time Firestore state
+  // Local workspace state
   const [drivers, setDrivers] = useState<Driver[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   const [categories, setCategories] = useState<VehicleCategory[]>([]);
@@ -146,6 +148,21 @@ function MainApp() {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [settingsList, setSettingsList] = useState<AppSettings[]>([]);
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
+
+  const user: AppSessionUser | null = useMemo(
+    () =>
+      sessionToken
+        ? {
+            uid: 'elnathan_admin',
+            email: '',
+            displayName: 'El Nathan Transportes',
+            phoneNumber: null,
+            isAnonymous: false,
+            getIdToken: async () => sessionToken,
+          }
+        : null,
+    [sessionToken]
+  );
 
   useEffect(() => {
     if (darkMode) {
@@ -160,7 +177,6 @@ function MainApp() {
     }
   }, [darkMode]);
 
-  // Global Ctrl+K / Cmd+K shortcut
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -172,6 +188,62 @@ function MainApp() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/status');
+        if (res.ok) {
+          const data = (await res.json()) as { pinConfigured?: boolean };
+          if (!cancelled && typeof data.pinConfigured === 'boolean') {
+            setPinConfigured(data.pinConfigured);
+          }
+        }
+      } catch {
+        // Keep default status if offline
+      } finally {
+        if (!cancelled) {
+          setPinStatusLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    let unsub: (() => void) | undefined;
+
+    (async () => {
+      const boot = await bootstrapWorkspaceForUser(user);
+      if (cancelled) return;
+      setProfile(boot.profile);
+      setBaseAuthorizedUids(boot.authorizedUids);
+
+      unsub = subscribeWorkspace((snap) => {
+        setDrivers(snap.drivers);
+        setClients(snap.clients);
+        setCategories(snap.categories);
+        setPricingTables(snap.pricingTables);
+        setTrips(snap.trips);
+        setTolls(snap.tolls);
+        setPayments(snap.payments);
+        setClientInvoices(snap.clientInvoices);
+        setAuditLogs(snap.auditLogs.slice(0, 120));
+        setSettingsList(snap.settingsList);
+        setUsersList(snap.usersList);
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, [user]);
+
   const notify = (msg: string) => {
     setToastMsg(msg);
     setTimeout(() => {
@@ -179,143 +251,73 @@ function MainApp() {
     }, 4500);
   };
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
-      if (firebaseUser) {
-        try {
-          const boot = await bootstrapWorkspaceForUser(firebaseUser);
-          setProfile(boot.profile);
-          setBaseAuthorizedUids(boot.authorizedUids);
-        } catch (err) {
-          console.error(err);
-          setAuthError('Erro ao carregar perfil no banco de dados.');
-        }
-      } else {
-        setProfile(null);
-        setBaseAuthorizedUids([]);
+  const handlePinSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setAuthError(null);
+    const cleanPin = pinInput.trim();
+    if (cleanPin.length < 4) {
+      setAuthError('Digite o PIN de acesso (mínimo 4 dígitos).');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const endpoint = pinConfigured ? '/api/auth/login-pin' : '/api/auth/claim-pin';
+      let res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: cleanPin }),
+      });
+
+      // Handle case where PIN became configured concurrently
+      if (res.status === 409 && !pinConfigured) {
+        setPinConfigured(true);
+        res = await fetch('/api/auth/login-pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: cleanPin }),
+        });
+      } else if (res.status === 409 && pinConfigured) {
+        setPinConfigured(false);
+        res = await fetch('/api/auth/claim-pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: cleanPin }),
+        });
       }
-      setAuthLoading(false);
-    });
-    return () => unsub();
-  }, []);
 
-  // Real-time Firestore listeners (only attached when authenticated!)
-  useEffect(() => {
-    if (!user || !profile) return;
+      const data = (await res.json()) as { token?: string; error?: string };
+      if (!res.ok || !data.token) {
+        setAuthError(data.error || 'PIN incorreto. Tente novamente.');
+        return;
+      }
 
-    const isRoot = isRootAdminEmail(user.email);
-    const profileIsAdmin = profile.role === 'admin' || isRoot;
-    const makeQ = (colName: string) =>
-      isRoot
-        ? collection(db, colName)
-        : query(collection(db, colName), where('authorizedUids', 'array-contains', user.uid));
+      setPinConfigured(true);
+      setPinInput('');
+      setSessionToken(data.token);
+    } catch {
+      setAuthError('Não foi possível validar o PIN agora. Verifique se o servidor está ativo.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
-    const unsubs = [
-      onSnapshot(
-        makeQ('drivers'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Driver);
-          list.sort((a, b) => a.name.localeCompare(b.name));
-          setDrivers(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'drivers')
-      ),
-      onSnapshot(
-        makeQ('clients'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Client);
-          list.sort((a, b) => a.name.localeCompare(b.name));
-          setClients(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'clients')
-      ),
-      onSnapshot(
-        makeQ('vehicleCategories'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as VehicleCategory);
-          setCategories(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'vehicleCategories')
-      ),
-      onSnapshot(
-        makeQ('pricingTables'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PricingTableDoc);
-          setPricingTables(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'pricingTables')
-      ),
-      onSnapshot(
-        makeQ('trips'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Trip);
-          list.sort(
-            (a, b) => b.tripDate.localeCompare(a.tripDate) || b.tripNumber.localeCompare(a.tripNumber)
-          );
-          setTrips(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'trips')
-      ),
-      onSnapshot(
-        makeQ('tolls'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Toll);
-          list.sort((a, b) => b.tollDate.localeCompare(a.tollDate));
-          setTolls(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'tolls')
-      ),
-      onSnapshot(
-        makeQ('payments'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Payment);
-          list.sort((a, b) => b.paymentDate.localeCompare(a.paymentDate));
-          setPayments(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'payments')
-      ),
-      onSnapshot(
-        makeQ('clientInvoices'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientInvoice);
-          list.sort((a, b) => b.issueDate.localeCompare(a.issueDate));
-          setClientInvoices(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'clientInvoices')
-      ),
-      onSnapshot(
-        makeQ('auditLogs'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AuditLog);
-          setAuditLogs(list.slice(0, 120));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'auditLogs')
-      ),
-      onSnapshot(
-        makeQ('appSettings'),
-        (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AppSettings);
-          setSettingsList(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'appSettings')
-      ),
-      onSnapshot(
-        profileIsAdmin
-          ? collection(db, 'users')
-          : query(collection(db, 'users'), where('uid', '==', user.uid)),
-        (snap) => {
-          const list = snap.docs.map((d) => d.data() as UserProfile);
-          setUsersList(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'users')
-      ),
-    ];
+  const handleLockSession = () => {
+    setSessionToken(null);
+    setProfile(null);
+    setPinInput('');
+    setAuthError(null);
+  };
 
-    return () => {
-      unsubs.forEach((u) => u());
-    };
-  }, [user, profile]);
+  const handleKeypadPress = (digit: string) => {
+    setAuthError(null);
+    setPinInput((prev) => (prev.length >= 32 ? prev : `${prev}${digit}`));
+  };
+
+  const handleKeypadBackspace = () => {
+    setAuthError(null);
+    setPinInput((prev) => prev.slice(0, -1));
+  };
 
   const activePricingDoc = pricingTables[0] ?? null;
   const activePricingConfig: OfficialPricingConfig = useMemo(() => {
@@ -329,7 +331,6 @@ function MainApp() {
 
   const activeSettings = settingsList[0] ?? null;
 
-  // Dynamic team authorizedUids: merges self + active team members + existing workspace shared UIDs
   const authorizedUids = useMemo(() => {
     if (!user) return [];
     const activeMemberUids = usersList.filter((u) => u.status === 'ativo').map((u) => u.uid);
@@ -339,9 +340,8 @@ function MainApp() {
     ).slice(0, 25);
   }, [user, baseAuthorizedUids, usersList, activeSettings]);
 
-  const isAdmin = profile?.role === 'admin' || isRootAdminEmail(user?.email);
-  const canEdit =
-    profile?.status === 'ativo' && (profile?.role === 'admin' || profile?.role === 'operador');
+  const isAdmin = true;
+  const canEdit = true;
 
   const pendingPaymentsCount = useMemo(
     () => trips.filter((t) => t.paymentStatus === 'pendente').length,
@@ -358,20 +358,7 @@ function MainApp() {
     [trips, clientInvoices]
   );
 
-  const handleGoogleLogin = async () => {
-    setAuthError(null);
-    try {
-      await signInWithPopup(auth, googleAuthProvider);
-    } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível autenticar com o Google. Verifique se pop-ups estão liberados.'
-      );
-    }
-  };
-
-  if (authLoading) {
+  if (pinStatusLoading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F2F2F7] dark:bg-black">
         <div className="text-center">
@@ -414,8 +401,8 @@ function MainApp() {
           </div>
         </header>
 
-        <main className="mx-auto my-8 grid w-full max-w-6xl grid-cols-1 items-stretch gap-6 lg:my-12 lg:grid-cols-12">
-          <div className="ios-card flex flex-col justify-between p-7 sm:p-9 lg:col-span-7">
+        <main className="mx-auto my-6 grid w-full max-w-6xl grid-cols-1 items-stretch gap-6 lg:my-10 lg:grid-cols-12">
+          <div className="ios-card hidden flex-col justify-between p-7 sm:p-9 lg:col-span-7 lg:flex">
             <div>
               <p className="text-xs font-semibold tracking-wide text-[#007AFF] dark:text-[#0A84FF]">
                 Sistema Operacional e Financeiro · Gestão de Agregados
@@ -495,51 +482,118 @@ function MainApp() {
 
           <div className="ios-card flex flex-col justify-between p-7 sm:p-9 lg:col-span-5">
             <div>
-              <div className="flex h-12 w-12 items-center justify-center rounded-[15px] bg-[#007AFF] text-white shadow-[0_10px_24px_-6px_rgba(0,122,255,0.65)] dark:bg-[#0A84FF]">
-                <Truck className="h-5.5 w-5.5" />
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex h-12 w-12 items-center justify-center rounded-[15px] bg-[#007AFF] text-white shadow-[0_10px_24px_-6px_rgba(0,122,255,0.65)] dark:bg-[#0A84FF]">
+                  <KeyRound className="h-5.5 w-5.5" />
+                </div>
+                <span className="text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  {pinConfigured ? 'Acesso por PIN' : 'Ativação do PIN'}
+                </span>
               </div>
-              <h2 className="mt-6 font-display text-2xl font-bold tracking-tight text-[#1D1D1F] dark:text-white">
-                Acessar Painel Administrativo
-              </h2>
-              <p className="mt-2.5 text-sm leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
-                Entre com sua conta Google autorizada para gerenciar viagens, pedágios, pagamentos e relatórios financeiros.
+
+              <h1 className="mt-5 font-display text-2xl font-bold tracking-tight text-[#1D1D1F] dark:text-white">
+                {pinConfigured ? 'Entrar com PIN' : 'Definir e Entrar com PIN'}
+              </h1>
+              <p className="mt-1.5 text-sm leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                {pinConfigured
+                  ? 'Digite seu PIN de acesso para abrir o sistema.'
+                  : 'Primeiro acesso: digite seu PIN desejado para ativar e entrar imediatamente.'}
               </p>
 
               {authError && (
-                <div className="mt-4 rounded-[12px] border border-red-200 bg-red-50 p-3 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
+                <div className="mt-4 rounded-[12px] border border-red-200 bg-red-50 p-3 text-xs leading-relaxed text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
                   {authError}
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={handleGoogleLogin}
-                className="mt-7 flex w-full items-center justify-center gap-3 rounded-[14px] bg-[#1D1D1F] px-5 py-3.5 text-sm font-semibold text-white shadow-[0_8px_20px_-6px_rgba(0,0,0,0.35)] transition-all duration-150 hover:bg-[#2C2C2E] active:scale-[0.985] dark:bg-white dark:text-[#1D1D1F] dark:hover:bg-[#F2F2F7]"
-              >
-                <svg className="h-4.5 w-4.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                  />
-                </svg>
-                <span>Entrar com Conta Google</span>
-              </button>
+              <form onSubmit={handlePinSubmit} className="mt-5 space-y-4">
+                <div>
+                  <label
+                    htmlFor="access-pin"
+                    className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]"
+                  >
+                    PIN de Acesso
+                  </label>
+                  <div className="relative mt-1.5">
+                    <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E8E93]" />
+                    <input
+                      id="access-pin"
+                      type={showPin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      autoComplete="off"
+                      autoFocus
+                      required
+                      value={pinInput}
+                      onChange={(e) => {
+                        setAuthError(null);
+                        setPinInput(e.target.value);
+                      }}
+                      placeholder="••••••••"
+                      className="ios-input h-[50px] w-full pl-10 pr-11 text-center font-mono text-lg tracking-[0.25em]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPin((s) => !s)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-[#8E8E93] hover:text-[#1D1D1F] dark:hover:text-white"
+                      aria-label="Mostrar ou ocultar PIN"
+                    >
+                      {showPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Compact numeric keypad */}
+                <div className="grid grid-cols-3 gap-2">
+                  {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
+                    <button
+                      key={digit}
+                      type="button"
+                      onClick={() => handleKeypadPress(digit)}
+                      className="flex h-11 items-center justify-center rounded-[12px] bg-[#F2F2F7] font-mono text-base font-bold text-[#1D1D1F] transition-colors hover:bg-[#E5E5EA] active:scale-[0.98] dark:bg-[#2C2C2E] dark:text-white dark:hover:bg-[#3A3A3C]"
+                    >
+                      {digit}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthError(null);
+                      setPinInput('');
+                    }}
+                    className="flex h-11 items-center justify-center rounded-[12px] bg-[#F2F2F7] text-xs font-semibold text-[#636366] transition-colors hover:bg-[#E5E5EA] dark:bg-[#2C2C2E] dark:text-[#AEAEB2] dark:hover:bg-[#3A3A3C]"
+                  >
+                    Limpar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleKeypadPress('0')}
+                    className="flex h-11 items-center justify-center rounded-[12px] bg-[#F2F2F7] font-mono text-base font-bold text-[#1D1D1F] transition-colors hover:bg-[#E5E5EA] active:scale-[0.98] dark:bg-[#2C2C2E] dark:text-white dark:hover:bg-[#3A3A3C]"
+                  >
+                    0
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleKeypadBackspace}
+                    aria-label="Apagar último dígito"
+                    className="flex h-11 items-center justify-center rounded-[12px] bg-[#F2F2F7] text-[#636366] transition-colors hover:bg-[#E5E5EA] dark:bg-[#2C2C2E] dark:text-[#AEAEB2] dark:hover:bg-[#3A3A3C]"
+                  >
+                    <Delete className="h-4.5 w-4.5" />
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="ios-btn-primary w-full py-3.5 text-sm"
+                >
+                  <Lock className="h-4 w-4" />
+                  <span>{authBusy ? 'Entrando...' : 'Entrar'}</span>
+                </button>
+              </form>
             </div>
 
-            <div className="mt-8 border-t border-black/[0.06] pt-4 text-xs leading-relaxed text-[#8E8E93] dark:border-white/[0.08]">
-              Acesso protegido por perfil (Administrador, Operador e Visualizador) · Sincronização em tempo real · Trilha completa de auditoria
+            <div className="mt-6 border-t border-black/[0.06] pt-3.5 text-center text-xs text-[#8E8E93] dark:border-white/[0.08]">
+              Acesso exclusivo com PIN · Dados salvos localmente no dispositivo
             </div>
           </div>
         </main>
@@ -552,35 +606,23 @@ function MainApp() {
     );
   }
 
-  if (profile?.status === 'inativo') {
+  if (!profile) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F2F2F7] p-6 dark:bg-black">
-        <div className="ios-card w-full max-w-md p-6 text-center">
-          <h2 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
-            Acesso Desativado
-          </h2>
-          <p className="mt-2 text-sm text-[#636366] dark:text-[#AEAEB2]">
-            Seu usuário ({user.email}) está inativo. Solicite a reativação ao administrador.
+      <div className="flex min-h-screen items-center justify-center bg-[#F2F2F7] dark:bg-black">
+        <div className="text-center">
+          <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-black/15 border-t-[#007AFF] dark:border-white/15 dark:border-t-[#0A84FF]" />
+          <p className="mt-3 text-sm font-medium text-[#636366] dark:text-[#AEAEB2]">
+            Preparando painel...
           </p>
-          <button
-            type="button"
-            onClick={() => signOut(auth)}
-            className="ios-btn-primary mt-5"
-          >
-            Sair
-          </button>
         </div>
       </div>
     );
   }
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeModule);
-  const userInitials = getUserInitials(profile?.displayName || user.email);
-  const roleLabel = isAdmin
-    ? 'Administrador'
-    : profile?.role === 'operador'
-    ? 'Operador'
-    : 'Visualizador';
+  const userLabel = profile.displayName || 'El Nathan Transportes';
+  const userInitials = getUserInitials(userLabel);
+  const roleLabel = 'Administrador';
 
   const renderSidebarNav = (onAfterSelect?: () => void) => (
     <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
@@ -669,7 +711,7 @@ function MainApp() {
             </div>
             <div className="min-w-0 flex-1 text-xs">
               <p className="truncate font-semibold text-[#1D1D1F] dark:text-white">
-                {profile?.displayName || user.email}
+                {userLabel}
               </p>
               <p className="truncate text-[11px] text-[#8E8E93]">{roleLabel}</p>
             </div>
@@ -711,7 +753,7 @@ function MainApp() {
                 </div>
                 <div className="min-w-0 flex-1 text-xs">
                   <p className="truncate font-semibold text-[#1D1D1F] dark:text-white">
-                    {profile?.displayName || user.email}
+                    {userLabel}
                   </p>
                   <p className="truncate text-[11px] text-[#8E8E93]">{roleLabel}</p>
                 </div>
@@ -764,8 +806,9 @@ function MainApp() {
             </button>
             <button
               type="button"
-              onClick={() => signOut(auth)}
+              onClick={handleLockSession}
               className="ios-btn-secondary"
+              title="Bloquear painel com PIN"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Sair</span>
@@ -781,14 +824,6 @@ function MainApp() {
         )}
 
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 lg:p-7">
-          {profile?.role === 'visualizador' && !isAdmin && (
-            <div className="mb-5 rounded-[14px] border border-amber-300/60 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/35 dark:text-amber-200">
-              <strong>Modo Visualizador (Somente Leitura):</strong>{' '}
-              {trips.length === 0 && drivers.length === 0
-                ? 'Sua conta aguarda liberação e sincronização pelo administrador em Administração → Usuários e Permissões.'
-                : 'Você possui permissão apenas para consulta. Para lançar ou alterar viagens, solicite o perfil Operador ao administrador.'}
-            </div>
-          )}
           <div key={activeModule} className="ios-view-enter">
             {activeModule === 'assistente' && (
               <AIAssistantView

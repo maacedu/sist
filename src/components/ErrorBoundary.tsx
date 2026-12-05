@@ -28,36 +28,48 @@ export class ErrorBoundary extends React.Component<
 
   render() {
     if (this.state.hasError) {
-      let displayMsg = this.state.message;
+      let displayMsg = 'Ocorreu uma falha inesperada na tela. Tente novamente ou recarregue o aplicativo.';
       try {
         const parsed = JSON.parse(this.state.message);
-        if (parsed && parsed.error) {
-          displayMsg = `Erro de permissão ou comunicação (${parsed.operationType} em ${parsed.path ?? 'recurso'}): ${parsed.error}`;
+        if (parsed && typeof parsed === 'object' && parsed.error) {
+          displayMsg =
+            'Não foi possível concluir a comunicação com o servidor de dados. Verifique sua conexão ou suas permissões de acesso.';
         }
       } catch {
-        // Keep raw message
+        if (this.state.message && !this.state.message.includes('{') && this.state.message.length < 180) {
+          displayMsg = this.state.message;
+        }
       }
 
       return (
-        <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6 dark:bg-slate-950">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center gap-3 text-red-600 dark:text-red-400">
+        <div className="flex min-h-screen items-center justify-center bg-[#DCE8F8] p-6 dark:bg-[#0B0F17]">
+          <div className="ios-card w-full max-w-md p-6">
+            <div className="flex items-center gap-3 text-[#D92D20] dark:text-[#FF453A]">
               <AlertTriangle className="h-5 w-5 shrink-0" />
-              <h2 className="font-display text-lg font-semibold">
+              <h2 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
                 Atenção no Sistema
               </h2>
             </div>
-            <p className="mt-3 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+            <p className="mt-3 text-sm leading-relaxed text-[#3A3A3C] dark:text-[#EBEBF5]/85">
               {displayMsg}
             </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="mt-5 inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500"
-            >
-              <RefreshCw className="h-4 w-4" />
-              Recarregar Aplicação
-            </button>
+            <div className="mt-5 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+                className="ios-btn-secondary px-4 py-2 text-sm"
+              >
+                Tentar novamente
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="ios-btn-primary px-4 py-2 text-sm"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Recarregar Aplicação
+              </button>
+            </div>
           </div>
         </div>
       );

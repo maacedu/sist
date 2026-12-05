@@ -15,6 +15,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import { formatBRL } from '../lib/pricing';
 import type { Driver, Trip } from '../types';
 
@@ -64,6 +65,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEscapeKey(open, onClose);
 
   useEffect(() => {
     if (open) {
@@ -271,6 +274,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/30 p-4 pt-16 backdrop-blur-sm sm:pt-24"
+      role="dialog"
+      aria-modal="true"
       onClick={onClose}
     >
       <div

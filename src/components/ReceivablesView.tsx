@@ -9,7 +9,8 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { useEscapeKey } from '../hooks/useEscapeKey';
+import { addDaysLocalIso, getLocalIsoDate } from '../lib/date';
 import { formatBRL } from '../lib/pricing';
 import {
   cancelClientInvoice,
@@ -19,6 +20,7 @@ import {
 import { exportReportToPDF } from '../lib/reports';
 import { buildClientInvoiceWhatsAppMessage, buildWhatsAppUrl } from '../lib/whatsapp';
 import type {
+  AppSessionUser,
   Client,
   ClientInvoice,
   ReceivablePaymentMethod,
@@ -26,7 +28,7 @@ import type {
 } from '../types';
 
 interface ReceivablesViewProps {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   clients: Client[];
   trips: Trip[];
@@ -39,14 +41,6 @@ interface ReceivablesViewProps {
 type ReceivablesTab = 'a_faturar' | 'faturas';
 type InvoiceFilter = 'all' | 'aberta' | 'vencida' | 'recebida' | 'cancelada';
 
-function addDaysIso(baseIso: string, days: number): string {
-  const [y, m, d] = baseIso.split('-').map(Number);
-  const dt = new Date(y, (m || 1) - 1, (d || 1) + days);
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
-    dt.getDate()
-  ).padStart(2, '0')}`;
-}
-
 export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   user,
   authorizedUids,
@@ -57,7 +51,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   isAdmin,
   onNotify,
 }) => {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getLocalIsoDate();
 
   const [tab, setTab] = useState<ReceivablesTab>('a_faturar');
   const [clientFilter, setClientFilter] = useState<string>('ALL');
@@ -67,7 +61,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [customClientName, setCustomClientName] = useState('');
   const [issueDate, setIssueDate] = useState(todayIso);
-  const [dueDate, setDueDate] = useState(addDaysIso(todayIso, 15));
+  const [dueDate, setDueDate] = useState(addDaysLocalIso(todayIso, 15));
   const [adjustments, setAdjustments] = useState(0);
   const [invoiceNotes, setInvoiceNotes] = useState('');
   const [creatingInvoice, setCreatingInvoice] = useState(false);
@@ -83,6 +77,10 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   const [savingSettle, setSavingSettle] = useState(false);
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
+
+  useEscapeKey(Boolean(settlingInvoice), () => {
+    if (!savingSettle) setSettlingInvoice(null);
+  });
 
   const unbilledTrips = useMemo(() => {
     return trips.filter(
@@ -843,6 +841,9 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
       {settlingInvoice && (
         <div className="ios-modal-backdrop" onClick={() => setSettlingInvoice(null)}>
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Registrar Recebimento da fatura ${settlingInvoice.invoiceNumber}`}
             onSubmit={handleConfirmReceive}
             onClick={(e) => e.stopPropagation()}
             className="ios-modal-sheet max-w-md"
@@ -859,6 +860,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Fechar"
                 onClick={() => setSettlingInvoice(null)}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
               >

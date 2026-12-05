@@ -1,16 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import { Ban, Copy, Edit3, Eye, History, RotateCcw, Search, Trash2, Truck, X } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import { calculateTripFinancials, formatBRL, type OfficialPricingConfig } from '../lib/pricing';
 import {
   cancelTrip,
   deleteTripWithTollsAdmin,
   updateTripFinancialsAndRecalcTolls,
 } from '../lib/dataService';
-import type { AuditLog, Client, Driver, Toll, Trip } from '../types';
+import type { AppSessionUser, AuditLog, Client, Driver, Toll, Trip } from '../types';
 
 interface TripsViewProps {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   trips: Trip[];
   tolls: Toll[];
@@ -80,6 +80,16 @@ export const TripsView: React.FC<TripsViewProps> = ({
   });
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEscapeKey(Boolean(editingTrip), () => {
+    if (!saving) setEditingTrip(null);
+  });
+  useEscapeKey(Boolean(selectedTrip) && !editingTrip, () => {
+    if (!saving) {
+      setConfirmAction(null);
+      setSelectedTrip(null);
+    }
+  });
 
   const filteredTrips = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -499,6 +509,9 @@ export const TripsView: React.FC<TripsViewProps> = ({
           }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Detalhes da viagem ${selectedTrip.tripNumber}`}
             className="ios-modal-sheet max-w-2xl"
             onClick={(e) => e.stopPropagation()}
           >
@@ -515,6 +528,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Fechar"
                 onClick={() => {
                   setConfirmAction(null);
                   setSelectedTrip(null);
@@ -740,6 +754,9 @@ export const TripsView: React.FC<TripsViewProps> = ({
       {editingTrip && (
         <div className="ios-modal-backdrop" onClick={() => setEditingTrip(null)}>
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Corrigir Viagem ${editingTrip.tripNumber}`}
             onSubmit={handleSaveEdit}
             onClick={(e) => e.stopPropagation()}
             className="ios-modal-sheet max-w-lg"
@@ -751,6 +768,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
               </h3>
               <button
                 type="button"
+                aria-label="Fechar"
                 onClick={() => setEditingTrip(null)}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
               >

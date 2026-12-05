@@ -9,6 +9,7 @@ import {
   Truck,
   Wallet,
 } from 'lucide-react';
+import { addDaysLocalIso, getLocalIsoDate } from '../lib/date';
 import { formatBRL } from '../lib/pricing';
 import type { Client, ClientInvoice, Driver, Toll, Trip, VehicleCategory } from '../types';
 
@@ -146,25 +147,21 @@ type DatePreset = 'all' | 'today' | '7d' | 'month' | 'prev_month' | 'custom';
 
 function getPresetRange(preset: Exclude<DatePreset, 'custom' | 'all'>): { from: string; to: string } {
   const now = new Date();
-  const toIso = (d: Date) =>
-    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const todayIso = getLocalIsoDate(now);
 
   if (preset === 'today') {
-    const t = toIso(now);
-    return { from: t, to: t };
+    return { from: todayIso, to: todayIso };
   }
   if (preset === '7d') {
-    const start = new Date(now);
-    start.setDate(now.getDate() - 6);
-    return { from: toIso(start), to: toIso(now) };
+    return { from: addDaysLocalIso(todayIso, -6), to: todayIso };
   }
   if (preset === 'month') {
     const start = new Date(now.getFullYear(), now.getMonth(), 1);
-    return { from: toIso(start), to: toIso(now) };
+    return { from: getLocalIsoDate(start), to: todayIso };
   }
   const start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   const end = new Date(now.getFullYear(), now.getMonth(), 0);
-  return { from: toIso(start), to: toIso(end) };
+  return { from: getLocalIsoDate(start), to: getLocalIsoDate(end) };
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -186,18 +183,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const alerts = useMemo(() => {
-    const now = new Date();
-    const toIso = (d: Date) =>
-      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    const todayIso = toIso(now);
-
-    const plus3 = new Date(now);
-    plus3.setDate(now.getDate() + 3);
-    const plus3Iso = toIso(plus3);
-
-    const minus7 = new Date(now);
-    minus7.setDate(now.getDate() - 7);
-    const minus7Iso = toIso(minus7);
+    const todayIso = getLocalIsoDate();
+    const plus3Iso = addDaysLocalIso(todayIso, 3);
+    const minus7Iso = addDaysLocalIso(todayIso, -7);
 
     const overdueInvoices = invoices.filter(
       (inv) => inv.status === 'aberta' && inv.dueDate < todayIso

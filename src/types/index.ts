@@ -1,5 +1,13 @@
-import type { Timestamp } from 'firebase/firestore';
 import type { PricingBracket, TollReimbursementStatus } from '../lib/pricing';
+
+export interface AppSessionUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  phoneNumber?: string | null;
+  isAnonymous?: boolean;
+  getIdToken: () => Promise<string>;
+}
 
 export type UserRole = 'admin' | 'operador' | 'visualizador';
 export type RecordStatus = 'ativo' | 'inativo';
@@ -10,8 +18,8 @@ export interface UserProfile {
   displayName: string;
   role: UserRole;
   status: RecordStatus;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface DriverVehicle {
@@ -33,8 +41,8 @@ export interface Driver {
   vehicles: DriverVehicle[];
   status: RecordStatus;
   notes?: string;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface DriverPrivatePII {
@@ -42,8 +50,8 @@ export interface DriverPrivatePII {
   cpf: string;
   phone: string;
   pixKey?: string;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface Client {
@@ -57,8 +65,8 @@ export interface Client {
   defaultTollRule: TollReimbursementStatus;
   status: RecordStatus;
   notes?: string;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface VehicleCategory {
@@ -70,8 +78,8 @@ export interface VehicleCategory {
   description?: string;
   isOfficial: boolean;
   active: boolean;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface PricingTableDoc {
@@ -83,8 +91,8 @@ export interface PricingTableDoc {
   aggregateBrackets: PricingBracket[];
   clientBrackets: PricingBracket[];
   updatedBy?: string;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type TripPaymentStatus = 'pendente' | 'pago' | 'cancelada';
@@ -138,8 +146,8 @@ export interface Trip {
   };
   source: TripSource;
   createdBy?: string;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type TollPaidBy = 'motorista' | 'empresa' | 'cliente';
@@ -166,8 +174,8 @@ export interface Toll {
   reimbursementStatus: TollReimbursementStatus;
   receiptRef?: string;
   notes?: string;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type SettlementMethod = 'PIX' | 'TED' | 'Dinheiro' | 'Outro';
@@ -189,8 +197,8 @@ export interface Payment {
   notes?: string;
   status: 'confirmado' | 'estornado';
   createdBy?: string;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export type ReceivablePaymentMethod = 'Boleto' | 'PIX' | 'TED' | 'Carteira' | 'Outro';
@@ -215,8 +223,8 @@ export interface ClientInvoice {
   notes?: string;
   status: 'aberta' | 'recebida' | 'cancelada';
   createdBy?: string;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface AuditLog {
@@ -240,7 +248,7 @@ export interface AuditLog {
   summary: string;
   actorEmail: string;
   actorUid: string;
-  createdAt?: Timestamp | unknown;
+  createdAt?: unknown;
 }
 
 export interface AppSettings {
@@ -251,8 +259,8 @@ export interface AppSettings {
   defaultTollRule: TollReimbursementStatus;
   requireConfirmationBeforeSave: boolean;
   nextTripSeq: number;
-  createdAt?: Timestamp | unknown;
-  updatedAt?: Timestamp | unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface ParsedTollDraft {

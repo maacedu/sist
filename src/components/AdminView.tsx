@@ -15,7 +15,6 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
 import {
   OFFICIAL_PRICING_CONFIG,
   calculateTripFinancials,
@@ -39,6 +38,8 @@ import {
   updateUserAccess,
   updateVehicleCategory,
 } from '../lib/dataService';
+import { useEscapeKey } from '../hooks/useEscapeKey';
+import { getLocalIsoDate } from '../lib/date';
 import {
   downloadCsvTemplate,
   normalizeBrazilianDate,
@@ -47,6 +48,7 @@ import {
   pickRowField,
 } from '../lib/importers';
 import type {
+  AppSessionUser,
   AppSettings,
   AuditLog,
   Client,
@@ -63,7 +65,7 @@ import type {
 } from '../types';
 
 interface AdminViewProps {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   isAdmin: boolean;
   clients: Client[];
@@ -130,6 +132,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [clientModal, setClientModal] = useState(false);
   const [editingClient, setEditingClient] = useState<Client | null>(null);
   const [confirmDeleteClientId, setConfirmDeleteClientId] = useState<string | null>(null);
+  const [savingClient, setSavingClient] = useState(false);
+  const [deletingClientId, setDeletingClientId] = useState<string | null>(null);
+  const [clientError, setClientError] = useState<string | null>(null);
   const [clientForm, setClientForm] = useState({
     name: '',
     document: '',
@@ -144,6 +149,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [catCode, setCatCode] = useState('');
   const [catLabel, setCatLabel] = useState('');
   const [catDesc, setCatDesc] = useState('');
+  const [savingCategory, setSavingCategory] = useState(false);
+  const [busyCategoryId, setBusyCategoryId] = useState<string | null>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
+
+  useEscapeKey(clientModal, () => {
+    if (!savingClient) setClientModal(false);
+  });
 
   // Editable Pricing Tables
   const [aggBrackets, setAggBrackets] = useState<PricingBracket[]>(pricingConfig.aggregateBrackets);
@@ -210,6 +223,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const openClientCreate = () => {
     setEditingClient(null);
+    setClientError(null);
     setClientForm({
       name: '',
       document: '',
@@ -224,6 +238,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const openClientEdit = (cli: Client) => {
     setEditingClient(cli);
+    setClientError(null);
     setClientForm({
       name: cli.name,
       document: cli.document || '',
@@ -238,30 +253,49 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleSaveClient = async (e: React.FormEvent) => {
     e.preventDefault();
-    await saveClient({
-      user,
-      authorizedUids,
-      existingClient: editingClient ?? undefined,
-      ...clientForm,
-    });
-    onNotify(`Cliente ${clientForm.name} salvo.`);
-    setClientModal(false);
+    if (!clientForm.name.trim()) {
+      setClientError('Informe o nome do cliente.');
+      return;
+    }
+    setSavingClient(true);
+    setClientError(null);
+    try {
+      await saveClient({
+        user,
+        authorizedUids,
+        existingClient: editingClient ?? undefined,
+        ...clientForm,
+      });
+      onNotify(`Cliente ${clientForm.name} salvo.`);
+      setClientModal(false);
+    } catch (err) {
+      setClientError(err instanceof Error ? err.message : 'Erro ao salvar cliente.');
+    } finally {
+      setSavingClient(false);
+    }
   };
 
   const handleAddCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!catCode.trim() || !catLabel.trim()) return;
-    await saveVehicleCategory({
-      user,
-      authorizedUids,
-      code: catCode,
-      label: catLabel,
-      description: catDesc,
-    });
-    onNotify(`Categoria ${catCode.toUpperCase()} cadastrada.`);
-    setCatCode('');
-    setCatLabel('');
-    setCatDesc('');
+    setSavingCategory(true);
+    try {
+      await saveVehicleCategory({
+        user,
+        authorizedUids,
+        code: catCode,
+        label: catLabel,
+        description: catDesc,
+      });
+      onNotify(`Categoria ${catCode.toUpperCase()} cadastrada.`);
+      setCatCode('');
+      setCatLabel('');
+      setCatDesc('');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao cadastrar categoria.');
+    } finally {
+      setSavingCategory(false);
+    }
   };
 
   const handleAddCustomBracket = (e: React.FormEvent) => {
@@ -332,6 +366,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
         clientBrackets: cliBrackets,
       });
       onNotify('Tabelas atualizadas. Viagens antigas mantiveram seus valores originais.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao salvar tabelas.');
     } finally {
       setSavingTables(false);
     }
@@ -354,25 +390,39 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setConfirmDeleteClientId(null);
       return;
     }
-    await deleteClientAdmin({ user, authorizedUids, client: cli });
-    onNotify(`Cliente ${cli.name} excluído.`);
-    setConfirmDeleteClientId(null);
+    setDeletingClientId(cli.id);
+    try {
+      await deleteClientAdmin({ user, authorizedUids, client: cli });
+      onNotify(`Cliente ${cli.name} excluído.`);
+      setConfirmDeleteClientId(null);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao excluir cliente.');
+    } finally {
+      setDeletingClientId(null);
+    }
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    await updateAppSettings({
-      user,
-      authorizedUids,
-      settings,
-      updates: {
-        companyName,
-        defaultTollRule,
-        requireConfirmationBeforeSave: requireConfirm,
-      },
-    });
-    onNotify('Configurações operacionais salvas.');
+    setSavingSettings(true);
+    try {
+      await updateAppSettings({
+        user,
+        authorizedUids,
+        settings,
+        updates: {
+          companyName,
+          defaultTollRule,
+          requireConfirmationBeforeSave: requireConfirm,
+        },
+      });
+      onNotify('Configurações operacionais salvas.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao salvar configurações.');
+    } finally {
+      setSavingSettings(false);
+    }
   };
 
   const handleSyncTeamAccess = async () => {
@@ -419,7 +469,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `elnathan_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `elnathan_backup_${getLocalIsoDate()}.json`;
     a.click();
     URL.revokeObjectURL(url);
     onNotify('Backup JSON gerado e baixado.');
@@ -435,7 +485,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setImportFilename(file.name);
     try {
       const parsed = await parseSpreadsheetFile(file);
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayIso = getLocalIsoDate();
       const preview: BulkPreviewRow[] = [];
 
       if (importTarget === 'drivers') {
@@ -1094,10 +1144,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
                                 <div className="inline-flex items-center gap-1">
                                   <button
                                     type="button"
+                                    disabled={deletingClientId === cli.id}
                                     onClick={() => handleDeleteClient(cli)}
-                                    className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] dark:bg-[#FF453A]"
+                                    className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
                                   >
-                                    Excluir
+                                    {deletingClientId === cli.id ? '...' : 'Excluir'}
                                   </button>
                                   <button
                                     type="button"
@@ -1165,37 +1216,57 @@ export const AdminView: React.FC<AdminViewProps> = ({
                       <>
                         <button
                           type="button"
+                          disabled={busyCategoryId === cat.id}
                           onClick={async () => {
-                            await updateVehicleCategory({
-                              user,
-                              authorizedUids,
-                              category: cat,
-                              updates: {
-                                label: cat.label,
-                                description: cat.description,
-                                active: !cat.active,
-                              },
-                            });
-                            onNotify(
-                              `Categoria ${cat.code} marcada como ${!cat.active ? 'Ativa' : 'Inativa'}.`
-                            );
+                            setBusyCategoryId(cat.id);
+                            try {
+                              await updateVehicleCategory({
+                                user,
+                                authorizedUids,
+                                category: cat,
+                                updates: {
+                                  label: cat.label,
+                                  description: cat.description,
+                                  active: !cat.active,
+                                },
+                              });
+                              onNotify(
+                                `Categoria ${cat.code} marcada como ${!cat.active ? 'Ativa' : 'Inativa'}.`
+                              );
+                            } catch (err) {
+                              onNotify(
+                                err instanceof Error ? err.message : 'Erro ao atualizar categoria.'
+                              );
+                            } finally {
+                              setBusyCategoryId(null);
+                            }
                           }}
-                          className="ios-btn-secondary px-2.5 py-1 text-[11px]"
+                          className="ios-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-50"
                         >
-                          {cat.active ? 'Desativar' : 'Ativar'}
+                          {busyCategoryId === cat.id ? '...' : cat.active ? 'Desativar' : 'Ativar'}
                         </button>
                         {!cat.isOfficial && (
                           <button
                             type="button"
+                            disabled={busyCategoryId === cat.id}
                             onClick={async () => {
-                              await deleteVehicleCategoryAdmin({
-                                user,
-                                authorizedUids,
-                                category: cat,
-                              });
-                              onNotify(`Categoria ${cat.code} removida.`);
+                              setBusyCategoryId(cat.id);
+                              try {
+                                await deleteVehicleCategoryAdmin({
+                                  user,
+                                  authorizedUids,
+                                  category: cat,
+                                });
+                                onNotify(`Categoria ${cat.code} removida.`);
+                              } catch (err) {
+                                onNotify(
+                                  err instanceof Error ? err.message : 'Erro ao excluir categoria.'
+                                );
+                              } finally {
+                                setBusyCategoryId(null);
+                              }
                             }}
-                            className="rounded-lg p-1.5 text-[#D92D20] hover:bg-red-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
+                            className="rounded-lg p-1.5 text-[#D92D20] hover:bg-red-50 disabled:opacity-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
                             title="Excluir categoria personalizada"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -1253,8 +1324,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     className="ios-input mt-1 w-full py-2"
                   />
                 </div>
-                <button type="submit" className="ios-btn-primary">
-                  Adicionar Categoria
+                <button type="submit" disabled={savingCategory} className="ios-btn-primary">
+                  {savingCategory ? 'Adicionando...' : 'Adicionar Categoria'}
                 </button>
               </div>
             </form>
@@ -1322,8 +1393,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </button>
               </div>
               {isAdmin && (
-                <button type="submit" className="ios-btn-primary">
-                  Salvar Configurações
+                <button type="submit" disabled={savingSettings} className="ios-btn-primary">
+                  {savingSettings ? 'Salvando...' : 'Salvar Configurações'}
                 </button>
               )}
             </div>
@@ -1595,17 +1666,26 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     <td className="px-3 py-3 font-mono text-xs">{u.email}</td>
                     <td className="px-3 py-3">
                       <select
-                        disabled={!isAdmin || u.uid === user.uid}
+                        disabled={!isAdmin || u.uid === user.uid || updatingUserId === u.uid}
                         value={u.role}
                         onChange={async (e) => {
-                          await updateUserAccess({
-                            actor: user,
-                            authorizedUids,
-                            targetUser: u,
-                            role: e.target.value as UserRole,
-                            status: u.status,
-                          });
-                          onNotify(`Perfil de ${u.email} atualizado.`);
+                          setUpdatingUserId(u.uid);
+                          try {
+                            await updateUserAccess({
+                              actor: user,
+                              authorizedUids,
+                              targetUser: u,
+                              role: e.target.value as UserRole,
+                              status: u.status,
+                            });
+                            onNotify(`Perfil de ${u.email} atualizado.`);
+                          } catch (err) {
+                            onNotify(
+                              err instanceof Error ? err.message : 'Erro ao atualizar perfil.'
+                            );
+                          } finally {
+                            setUpdatingUserId(null);
+                          }
                         }}
                         className="ios-input py-1.5 text-xs"
                       >
@@ -1616,17 +1696,26 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     </td>
                     <td className="px-5 py-3">
                       <select
-                        disabled={!isAdmin || u.uid === user.uid}
+                        disabled={!isAdmin || u.uid === user.uid || updatingUserId === u.uid}
                         value={u.status}
                         onChange={async (e) => {
-                          await updateUserAccess({
-                            actor: user,
-                            authorizedUids,
-                            targetUser: u,
-                            role: u.role,
-                            status: e.target.value as RecordStatus,
-                          });
-                          onNotify(`Status de ${u.email} atualizado.`);
+                          setUpdatingUserId(u.uid);
+                          try {
+                            await updateUserAccess({
+                              actor: user,
+                              authorizedUids,
+                              targetUser: u,
+                              role: u.role,
+                              status: e.target.value as RecordStatus,
+                            });
+                            onNotify(`Status de ${u.email} atualizado.`);
+                          } catch (err) {
+                            onNotify(
+                              err instanceof Error ? err.message : 'Erro ao atualizar status.'
+                            );
+                          } finally {
+                            setUpdatingUserId(null);
+                          }
                         }}
                         className="ios-input py-1.5 text-xs"
                       >
@@ -1747,7 +1836,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
       {/* Client iOS Sheet */}
       {clientModal && (
-        <div className="ios-modal-backdrop" onClick={() => setClientModal(false)}>
+        <div
+          className="ios-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => {
+            if (!savingClient) setClientModal(false);
+          }}
+        >
           <form
             onSubmit={handleSaveClient}
             onClick={(e) => e.stopPropagation()}
@@ -1760,12 +1856,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </h3>
               <button
                 type="button"
+                aria-label="Fechar"
+                disabled={savingClient}
                 onClick={() => setClientModal(false)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] disabled:opacity-50 dark:bg-white/[0.1] dark:text-[#AEAEB2]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {clientError && (
+              <div className="mt-3 flex items-center gap-2 rounded-[12px] bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                {clientError}
+              </div>
+            )}
             <div className="mt-4 space-y-3">
               <div>
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
@@ -1853,13 +1957,18 @@ export const AdminView: React.FC<AdminViewProps> = ({
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
+                disabled={savingClient}
                 onClick={() => setClientModal(false)}
-                className="ios-btn-secondary px-4 py-2.5"
+                className="ios-btn-secondary px-4 py-2.5 disabled:opacity-50"
               >
                 Cancelar
               </button>
-              <button type="submit" className="ios-btn-primary px-5 py-2.5 text-sm">
-                Salvar Cliente
+              <button
+                type="submit"
+                disabled={savingClient}
+                className="ios-btn-primary px-5 py-2.5 text-sm"
+              >
+                {savingClient ? 'Salvando...' : 'Salvar Cliente'}
               </button>
             </div>
           </form>

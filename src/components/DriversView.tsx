@@ -13,7 +13,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import { formatBRL } from '../lib/pricing';
 import {
   deleteDriverWithPIIAdmin,
@@ -25,6 +25,7 @@ import {
 } from '../lib/dataService';
 import { exportReportToPDF } from '../lib/reports';
 import type {
+  AppSessionUser,
   Driver,
   DriverPrivatePII,
   DriverVehicle,
@@ -35,7 +36,7 @@ import type {
 } from '../types';
 
 interface DriversViewProps {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   drivers: Driver[];
   trips: Trip[];
@@ -97,6 +98,13 @@ export const DriversView: React.FC<DriversViewProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openModalSignal]);
+
+  useEscapeKey(modalOpen, () => {
+    if (!saving) setModalOpen(false);
+  });
+  useEscapeKey(Boolean(selectedDriverHistory) && !modalOpen, () => {
+    setSelectedDriverHistory(null);
+  });
 
   const filteredDrivers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -201,7 +209,11 @@ export const DriversView: React.FC<DriversViewProps> = ({
       const pii = await revealDriverPII(user, authorizedUids, driver);
       if (pii) {
         setRevealedPII((prev) => ({ ...prev, [driver.id]: pii }));
+      } else {
+        onNotify(`Nenhum dado protegido cadastrado para ${driver.name}.`);
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao consultar dados protegidos.');
     } finally {
       setRevealingId(null);
     }
@@ -571,6 +583,9 @@ export const DriversView: React.FC<DriversViewProps> = ({
       {modalOpen && (
         <div className="ios-modal-backdrop" onClick={() => setModalOpen(false)}>
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingDriver ? 'Editar Motorista' : 'Cadastrar Motorista Agregado'}
             onSubmit={handleSave}
             onClick={(e) => e.stopPropagation()}
             className="ios-modal-sheet max-w-xl"
@@ -582,6 +597,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
               </h3>
               <button
                 type="button"
+                aria-label="Fechar"
                 onClick={() => setModalOpen(false)}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
               >
@@ -789,6 +805,9 @@ export const DriversView: React.FC<DriversViewProps> = ({
           onClick={() => setSelectedDriverHistory(null)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Histórico de Viagens de ${selectedDriverHistory.name}`}
             className="ios-modal-sheet max-w-2xl"
             onClick={(e) => e.stopPropagation()}
           >
@@ -808,6 +827,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  aria-label="Fechar"
                   onClick={() => setSelectedDriverHistory(null)}
                   className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
                 >

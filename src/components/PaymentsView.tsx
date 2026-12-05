@@ -9,7 +9,7 @@ import {
   Search,
   ShieldAlert,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { getLocalIsoDate } from '../lib/date';
 import { formatBRL } from '../lib/pricing';
 import {
   revealDriverPII,
@@ -22,10 +22,10 @@ import {
   buildDriverPendingClosingMessage,
   buildWhatsAppUrl,
 } from '../lib/whatsapp';
-import type { Driver, DriverPrivatePII, Payment, SettlementMethod, Trip } from '../types';
+import type { AppSessionUser, Driver, DriverPrivatePII, Payment, SettlementMethod, Trip } from '../types';
 
 interface PaymentsViewProps {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   drivers: Driver[];
   trips: Trip[];
@@ -50,7 +50,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [onlyPendingDrivers, setOnlyPendingDrivers] = useState(false);
   const [selectedTripIds, setSelectedTripIds] = useState<Set<string>>(new Set());
   const [adjustments, setAdjustments] = useState(0);
-  const [paymentDate, setPaymentDate] = useState(new Date().toISOString().slice(0, 10));
+  const [paymentDate, setPaymentDate] = useState(getLocalIsoDate());
   const [paymentMethod, setPaymentMethod] = useState<SettlementMethod>('PIX');
   const [receiptRef, setReceiptRef] = useState('');
   const [notes, setNotes] = useState('');
@@ -135,6 +135,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
 
   const handleRevealAndCopyPix = async () => {
     if (!activeDriver || !isAdmin) return;
+    setErrorMsg(null);
     let pii = driverPiiMap[activeDriver.id];
     if (!pii) {
       setLoadingPix(true);
@@ -143,7 +144,13 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         if (fetched) {
           pii = fetched;
           setDriverPiiMap((prev) => ({ ...prev, [activeDriver.id]: fetched }));
+        } else {
+          onNotify(`Nenhum dado PIX privado cadastrado para ${activeDriver.name}.`);
+          return;
         }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Erro ao buscar chave PIX.');
+        return;
       } finally {
         setLoadingPix(false);
       }

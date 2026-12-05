@@ -120,6 +120,11 @@ export function findBracketForKm(brackets: PricingBracket[], km: number): Pricin
   return brackets.find((b) => normalizedKm >= b.minKm && normalizedKm <= b.maxKm) ?? null;
 }
 
+export function roundCurrency(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
 export function calculateTripFinancials(params: {
   km: number;
   vehicleCategory: string;
@@ -131,32 +136,38 @@ export function calculateTripFinancials(params: {
   const config = params.pricingConfig ?? OFFICIAL_PRICING_CONFIG;
   const cat = normalizeCategoryKey(params.vehicleCategory);
   const km = Number(params.km);
-  const companyExpenses = Number(params.companyExpenses ?? 0);
+  const rawExpenses = Number(params.companyExpenses ?? 0);
+  const companyExpenses = Math.max(0, Number.isFinite(rawExpenses) ? roundCurrency(rawExpenses) : 0);
 
   const clientBracket = findBracketForKm(config.clientBrackets, km);
   const aggregateBracket = findBracketForKm(config.aggregateBrackets, km);
 
-  const tableClientBilling = clientBracket ? Number(clientBracket.rates[cat] ?? 0) : 0;
-  const tableAggregatePayment = aggregateBracket ? Number(aggregateBracket.rates[cat] ?? 0) : 0;
+  const tableClientBilling = clientBracket ? roundCurrency(Number(clientBracket.rates[cat] ?? 0)) : 0;
+  const tableAggregatePayment = aggregateBracket ? roundCurrency(Number(aggregateBracket.rates[cat] ?? 0)) : 0;
 
   const isMissingFromTables =
     !clientBracket || !aggregateBracket || tableClientBilling <= 0 || tableAggregatePayment <= 0;
+
+  const overrideClient = Number(params.customOverride?.clientBilling ?? 0);
+  const overrideAgg = Number(params.customOverride?.aggregatePayment ?? 0);
 
   const canUseCustomOverride =
     Number.isFinite(km) &&
     km > 0 &&
     isMissingFromTables &&
     Boolean(params.customOverride) &&
-    Number(params.customOverride?.clientBilling ?? 0) > 0 &&
-    Number(params.customOverride?.aggregatePayment ?? 0) > 0;
+    Number.isFinite(overrideClient) &&
+    Number.isFinite(overrideAgg) &&
+    overrideClient > 0 &&
+    overrideAgg > 0;
 
   const clientBilling = canUseCustomOverride
-    ? Number(params.customOverride!.clientBilling)
+    ? roundCurrency(overrideClient)
     : tableClientBilling;
   const aggregatePayment = canUseCustomOverride
-    ? Number(params.customOverride!.aggregatePayment)
+    ? roundCurrency(overrideAgg)
     : tableAggregatePayment;
-  const grossProfit = Number((clientBilling - aggregatePayment).toFixed(2));
+  const grossProfit = roundCurrency(clientBilling - aggregatePayment);
 
   const tolls = params.tolls ?? [];
   let tollsTotal = 0;
@@ -166,7 +177,9 @@ export function calculateTripFinancials(params: {
   let tollsSeparateSettlement = 0;
 
   for (const t of tolls) {
-    const amt = Number(t.amount || 0);
+    const rawAmt = Number(t.amount || 0);
+    const amt = Number.isFinite(rawAmt) && rawAmt > 0 ? roundCurrency(rawAmt) : 0;
+    if (amt <= 0) continue;
     tollsTotal += amt;
     switch (t.reimbursementStatus) {
       case 'reembolsavel_cliente':
@@ -184,16 +197,16 @@ export function calculateTripFinancials(params: {
     }
   }
 
-  tollsTotal = Number(tollsTotal.toFixed(2));
-  tollsReimbursedByClient = Number(tollsReimbursedByClient.toFixed(2));
-  tollsPaidByCompany = Number(tollsPaidByCompany.toFixed(2));
-  tollsAdvancedByDriver = Number(tollsAdvancedByDriver.toFixed(2));
-  tollsSeparateSettlement = Number(tollsSeparateSettlement.toFixed(2));
+  tollsTotal = roundCurrency(tollsTotal);
+  tollsReimbursedByClient = roundCurrency(tollsReimbursedByClient);
+  tollsPaidByCompany = roundCurrency(tollsPaidByCompany);
+  tollsAdvancedByDriver = roundCurrency(tollsAdvancedByDriver);
+  tollsSeparateSettlement = roundCurrency(tollsSeparateSettlement);
 
   // Regra Seção 7:
   // Resultado após despesas = lucro bruto - despesas que efetivamente pertencem à empresa
   // (Pedágio pago pela empresa reduz o resultado; pedágio reembolsado pelo cliente ou acerto separado não reduz duas vezes)
-  const netResult = Number((grossProfit - tollsPaidByCompany - companyExpenses).toFixed(2));
+  const netResult = roundCurrency(grossProfit - tollsPaidByCompany - companyExpenses);
 
   const maxConfiguredKm = Math.max(
     500,

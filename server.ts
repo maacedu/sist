@@ -1,26 +1,105 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { initializeApp, getApps, getApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import type { DecodedIdToken } from 'firebase-admin/auth';
 import { GoogleGenAI, Type } from '@google/genai';
-import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Initialize Firebase Admin only with projectId for verifyIdToken (needs no IAM)
-const adminApp = getApps().length
-  ? getApp()
-  : initializeApp({
-      projectId: firebaseConfig.projectId,
-    });
-const adminAuth = getAuth(adminApp);
+// Server-side session signing secret (in-memory fallback if SESSION_SECRET is unset)
+const SESSION_SIGNING_SECRET =
+  (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_SECONDS = 60 * 60 * 24;
+
+interface ClaimedPinRecord {
+  salt: string;
+  hash: string;
+}
+let claimedPinRecord: ClaimedPinRecord | null = null;
+
+function getConfiguredEnvPin(): string {
+  return (process.env.APP_ACCESS_PIN || '').trim();
+}
+
+function hashPinWithScrypt(pin: string): ClaimedPinRecord {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(pin, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyPinWithScrypt(pin: string, record: ClaimedPinRecord): boolean {
+  const derived = crypto.scryptSync(pin, record.salt, 64);
+  const stored = Buffer.from(record.hash, 'hex');
+  if (derived.length !== stored.length) return false;
+  return crypto.timingSafeEqual(derived, stored);
+}
+
+function verifyPinAgainstEnv(inputPin: string, envPin: string): boolean {
+  const a = crypto.createHash('sha256').update(inputPin, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(envPin, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function signSessionToken(uid: string): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = { sub: uid, iat: nowSec, exp: nowSec + SESSION_TTL_SECONDS };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifySessionToken(token: string): { sub: string; iat: number; exp: number } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .update(payloadB64)
+    .digest();
+  let providedSig: Buffer;
+  try {
+    providedSig = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return null;
+  }
+  if (expectedSig.length !== providedSig.length || !crypto.timingSafeEqual(expectedSig, providedSig)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      sub?: unknown;
+      iat?: unknown;
+      exp?: unknown;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      typeof parsed.sub !== 'string' ||
+      !parsed.sub ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= nowSec
+    ) {
+      return null;
+    }
+    return {
+      sub: parsed.sub,
+      iat: typeof parsed.iat === 'number' ? parsed.iat : nowSec,
+      exp: parsed.exp,
+    };
+  } catch {
+    return null;
+  }
+}
 
 // Initialize server-side Gemini SDK client
 const ai = new GoogleGenAI({
@@ -33,29 +112,24 @@ const ai = new GoogleGenAI({
 });
 
 interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+  user?: { uid: string };
 }
 
-const requireAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
+const requireAuth = (req: AuthRequest, res: Response, next: NextFunction) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Não autorizado: token ausente.' });
     return;
   }
 
-  const token = authHeader.split('Bearer ')[1];
-  try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    if (!decoded.email_verified) {
-      res.status(403).json({ error: 'E-mail não verificado.' });
-      return;
-    }
-    req.user = decoded;
-    next();
-  } catch (err) {
-    console.error('Erro ao verificar token Firebase:', err);
-    res.status(401).json({ error: 'Não autorizado: token inválido ou expirado.' });
+  const token = authHeader.slice('Bearer '.length).trim();
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente com seu PIN.' });
+    return;
   }
+  req.user = { uid: payload.sub };
+  next();
 };
 
 interface DriverContextItem {
@@ -72,95 +146,331 @@ interface ClientContextItem {
   defaultTollRule: string;
 }
 
+const getBrazilIsoDate = (): string => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+};
+
+function safeParseGeminiJson<T = Record<string, unknown>>(rawText: string): T {
+  let cleaned = (rawText || '').trim();
+  if (cleaned.startsWith('```')) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+    }
+    throw new Error('INVALID_AI_JSON');
+  }
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : 0;
+  if ([429, 500, 502, 503, 504].includes(status)) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('unavailable') ||
+    msg.includes('overloaded') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed')
+  );
+}
+
+async function callGeminiWithRetry<T>(
+  operation: () => Promise<T>,
+  options: { maxAttempts?: number; timeoutMs?: number } = {}
+): Promise<T> {
+  const maxAttempts = options.maxAttempts ?? 3;
+  const timeoutMs = options.timeoutMs ?? 35_000;
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('AI_TIMEOUT')), timeoutMs);
+      });
+      return await Promise.race([operation(), timeoutPromise]);
+    } catch (err) {
+      lastError = err;
+      const shouldRetry = attempt < maxAttempts && isTransientGeminiError(err);
+      if (!shouldRetry) break;
+      const backoffMs = 450 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  throw lastError;
+}
+
+// Per-user sliding window rate limiter for AI endpoints
+const aiRateBuckets = new Map<string, number[]>();
+const AI_RATE_WINDOW_MS = 60_000;
+const AI_RATE_MAX_REQUESTS = 30;
+
+const aiRateLimit = (req: AuthRequest, res: Response, next: NextFunction) => {
+  const key = req.user?.uid || req.ip || 'anon';
+  const now = Date.now();
+  const cutoff = now - AI_RATE_WINDOW_MS;
+  const recent = (aiRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
+
+  if (recent.length >= AI_RATE_MAX_REQUESTS) {
+    res.status(429).json({
+      error: 'Limite temporário de requisições de IA atingido. Aguarde alguns segundos e tente novamente.',
+    });
+    return;
+  }
+
+  recent.push(now);
+  aiRateBuckets.set(key, recent);
+
+  if (aiRateBuckets.size > 500) {
+    for (const [bucketKey, timestamps] of aiRateBuckets.entries()) {
+      const active = timestamps.filter((ts) => ts > cutoff);
+      if (active.length === 0) aiRateBuckets.delete(bucketKey);
+      else aiRateBuckets.set(bucketKey, active);
+    }
+  }
+
+  next();
+};
+
 const app = express();
-app.use(express.json({ limit: '12mb' }));
+app.disable('x-powered-by');
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+const smallJsonParser = express.json({ limit: '1mb' });
+const mediaJsonParser = express.json({ limit: '12mb' });
+
+const authRateBuckets = new Map<string, number[]>();
+const AUTH_RATE_WINDOW_MS = 5 * 60_000;
+const AUTH_RATE_MAX_ATTEMPTS = 15;
+
+const pinAuthRateLimit = (req: Request, res: Response, next: NextFunction) => {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const cutoff = now - AUTH_RATE_WINDOW_MS;
+  const recent = (authRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  if (recent.length >= AUTH_RATE_MAX_ATTEMPTS) {
+    res.status(429).json({
+      error: 'Muitas tentativas de PIN seguidas. Aguarde alguns minutos e tente novamente.',
+    });
+    return;
+  }
+  recent.push(now);
+  authRateBuckets.set(key, recent);
+  if (authRateBuckets.size > 500) {
+    for (const [bucketKey, timestamps] of authRateBuckets.entries()) {
+      const active = timestamps.filter((ts) => ts > cutoff);
+      if (active.length === 0) authRateBuckets.delete(bucketKey);
+      else authRateBuckets.set(bucketKey, active);
+    }
+  }
+  next();
+};
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok', service: 'el-nathan-inteligente' });
 });
 
-// Transcribe audio using Gemini 3.5 Transcribe
-app.post('/api/ai/transcribe', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
-      return;
-    }
-
-    const { audioBase64, mimeType } = req.body as { audioBase64?: string; mimeType?: string };
-    if (!audioBase64 || typeof audioBase64 !== 'string') {
-      res.status(400).json({ error: 'Áudio não enviado.' });
-      return;
-    }
-
-    const safeMime = typeof mimeType === 'string' && mimeType.startsWith('audio/')
-      ? mimeType.split(';')[0]
-      : 'audio/webm';
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-transcribe',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: safeMime,
-              data: audioBase64,
-            },
-          },
-          {
-            text: 'Transcreva fielmente este comando em português do Brasil sobre viagens de transporte, nomes de motoristas, veículos (VAN, HR, VUC, MÉDIO 3/4), quilometragem e pedágios. Retorne apenas a transcrição exata.',
-          },
-        ],
-      },
-    });
-
-    const transcript = (response.text ?? '').trim();
-    res.json({ transcript });
-  } catch (error) {
-    console.error('Erro na transcrição de áudio:', error);
-    res.status(500).json({
-      error: 'Falha ao transcrever o áudio. Você pode digitar o comando ou tentar gravar novamente.',
-    });
-  }
+app.get('/api/auth/status', (_req: Request, res: Response) => {
+  res.json({
+    pinConfigured: Boolean(getConfiguredEnvPin() || claimedPinRecord),
+  });
 });
 
+app.post('/api/auth/claim-pin', smallJsonParser, pinAuthRateLimit, (req: Request, res: Response) => {
+  if (getConfiguredEnvPin() || claimedPinRecord) {
+    res.status(409).json({
+      error: 'O PIN de acesso já está definido. Digite o PIN para entrar.',
+    });
+    return;
+  }
+  const { pin } = (req.body || {}) as { pin?: unknown };
+  const cleanPin = typeof pin === 'string' ? pin.trim() : '';
+  if (cleanPin.length < 4 || cleanPin.length > 32) {
+    res.status(400).json({ error: 'Informe um PIN entre 4 e 32 caracteres.' });
+    return;
+  }
+
+  claimedPinRecord = hashPinWithScrypt(cleanPin);
+  const token = signSessionToken('elnathan_admin');
+  res.json({ token, expiresIn: SESSION_TTL_SECONDS });
+});
+
+app.post('/api/auth/login-pin', smallJsonParser, pinAuthRateLimit, (req: Request, res: Response) => {
+  const { pin } = (req.body || {}) as { pin?: unknown };
+  const cleanPin = typeof pin === 'string' ? pin.trim() : '';
+  if (!cleanPin) {
+    res.status(400).json({ error: 'Digite seu PIN para entrar.' });
+    return;
+  }
+
+  const envPin = getConfiguredEnvPin();
+  let valid = false;
+  if (envPin) {
+    valid = verifyPinAgainstEnv(cleanPin, envPin);
+  } else if (claimedPinRecord) {
+    valid = verifyPinWithScrypt(cleanPin, claimedPinRecord);
+  } else {
+    res.status(409).json({
+      error: 'Nenhum PIN configurado ainda. Recarregue a página para definir seu PIN.',
+    });
+    return;
+  }
+
+  if (!valid) {
+    res.status(401).json({ error: 'PIN incorreto. Verifique e tente novamente.' });
+    return;
+  }
+
+  const token = signSessionToken('elnathan_admin');
+  res.json({ token, expiresIn: SESSION_TTL_SECONDS });
+});
+
+// Transcribe audio using Gemini 3.5 Transcribe
+app.post(
+  '/api/ai/transcribe',
+  mediaJsonParser,
+  requireAuth,
+  aiRateLimit,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
+        return;
+      }
+
+      const { audioBase64, mimeType } = req.body as { audioBase64?: string; mimeType?: string };
+      if (!audioBase64 || typeof audioBase64 !== 'string' || !audioBase64.trim()) {
+        res.status(400).json({ error: 'Áudio não enviado.' });
+        return;
+      }
+      if (audioBase64.length > 10_000_000) {
+        res.status(400).json({ error: 'Áudio muito longo. Grave comandos mais curtos.' });
+        return;
+      }
+
+      const safeMime =
+        typeof mimeType === 'string' && mimeType.startsWith('audio/')
+          ? mimeType.split(';')[0].trim().slice(0, 60)
+          : 'audio/webm';
+
+      const response = await callGeminiWithRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: safeMime,
+                  data: audioBase64.trim(),
+                },
+              },
+              {
+                text: 'Transcreva fielmente este comando em português do Brasil sobre viagens de transporte, nomes de motoristas, veículos (VAN, HR, VUC, MÉDIO 3/4), quilometragem e pedágios. Retorne apenas a transcrição exata.',
+              },
+            ],
+          },
+        })
+      );
+
+      const transcript = (response.text ?? '').trim();
+      res.json({ transcript });
+    } catch (error) {
+      console.error('Erro na transcrição de áudio:', error);
+      res.status(500).json({
+        error: 'Falha ao transcrever o áudio. Você pode digitar o comando ou tentar gravar novamente.',
+      });
+    }
+  }
+);
+
 // Parse single or multiple trip commands with Gemini 4 Hydrogen
-app.post('/api/ai/parse-trips', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
-      return;
-    }
+app.post(
+  '/api/ai/parse-trips',
+  smallJsonParser,
+  requireAuth,
+  aiRateLimit,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
+        return;
+      }
 
-    const {
-      command,
-      drivers = [],
-      clients = [],
-      categories = ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'],
-      defaultTollRule = 'reembolsavel_cliente',
-      todayDate,
-    } = req.body as {
-      command?: string;
-      drivers?: DriverContextItem[];
-      clients?: ClientContextItem[];
-      categories?: string[];
-      defaultTollRule?: string;
-      todayDate?: string;
-    };
+      const {
+        command,
+        drivers = [],
+        clients = [],
+        categories = ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'],
+        defaultTollRule = 'reembolsavel_cliente',
+        todayDate,
+      } = req.body as {
+        command?: string;
+        drivers?: DriverContextItem[];
+        clients?: ClientContextItem[];
+        categories?: string[];
+        defaultTollRule?: string;
+        todayDate?: string;
+      };
 
-    if (!command || typeof command !== 'string' || !command.trim()) {
-      res.status(400).json({ error: 'Informe um comando de texto ou voz para interpretar.' });
-      return;
-    }
+      if (!command || typeof command !== 'string' || !command.trim()) {
+        res.status(400).json({ error: 'Informe um comando de texto ou voz para interpretar.' });
+        return;
+      }
+      if (command.trim().length > 4000) {
+        res.status(400).json({ error: 'Comando muito longo. Limite de 4.000 caracteres por vez.' });
+        return;
+      }
 
-    const safeDrivers = Array.isArray(drivers) ? drivers.slice(0, 200) : [];
-    const safeClients = Array.isArray(clients) ? clients.slice(0, 200) : [];
-    const safeCategories = Array.isArray(categories) ? categories.slice(0, 30) : ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'];
-    const refDate = typeof todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(todayDate)
-      ? todayDate
-      : new Date().toISOString().slice(0, 10);
+      const safeDrivers = Array.isArray(drivers) ? drivers.slice(0, 200) : [];
+      const safeClients = Array.isArray(clients) ? clients.slice(0, 200) : [];
+      const safeCategories = Array.isArray(categories)
+        ? categories.slice(0, 30).map((c) => String(c).trim()).filter(Boolean)
+        : ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'];
+      const refDate =
+        typeof todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(todayDate)
+          ? todayDate
+          : getBrazilIsoDate();
 
-    const systemInstruction = `Você é o assistente administrativo e operacional inteligente da El Nathan Transportes (EL NATHAN INTELIGENTE).
+      const validRules = new Set([
+        'reembolsavel_cliente',
+        'pago_empresa',
+        'adiantado_motorista',
+        'acerto_separado',
+      ]);
+      const safeDefaultRule = validRules.has(defaultTollRule)
+        ? defaultTollRule
+        : 'reembolsavel_cliente';
+
+      const systemInstruction = `Você é o assistente administrativo e operacional inteligente da El Nathan Transportes (EL NATHAN INTELIGENTE).
 Sua função é interpretar comandos em português (voz ou texto) para lançamento de uma ou mais viagens em sequência.
 
 REGRAS CRÍTICAS (INVIOLÁVEIS):
@@ -171,198 +481,275 @@ REGRAS CRÍTICAS (INVIOLÁVEIS):
    - Se o usuário NÃO informou o veículo e o motorista tem apenas 1 veículo cadastrado, preencha automaticamente vehicleCategory e vehiclePlate do cadastro do motorista.
    - Se o motorista tem MAIS DE 1 veículo cadastrado e o usuário NÃO especificou qual veículo/categoria/placa foi usado, marque needsVehicleClarification = true e explique em ambiguityReason ("Motorista possui mais de um veículo cadastrado; confirme qual foi utilizado.").
 4. Quilometragem: extraia o número exato de km (ex: "275 quilômetros" -> 275). Se faltar km, deixe km = null e explique em ambiguityReason.
-5. Pedágios: extraia cada pedágio mencionado separadamente no array tolls (ex: "dois pedágios, 18,50 e 12,90" -> dois itens: amount 18.5 e amount 12.9). Se a operadora (Sem Parar, ConectCar, Veloe, Outras), quem pagou (motorista, empresa, cliente) ou a situação de reembolso forem mencionadas, preencha; caso contrário use null para o sistema aplicar a regra padrão do cliente (${defaultTollRule}).
+5. Pedágios: extraia cada pedágio mencionado separadamente no array tolls (ex: "dois pedágios, 18,50 e 12,90" -> dois itens: amount 18.5 e amount 12.9). Se a operadora (Sem Parar, ConectCar, Veloe, Outras), quem pagou (motorista, empresa, cliente) ou a situação de reembolso forem mencionadas, preencha; caso contrário use null para o sistema aplicar a regra padrão do cliente (${safeDefaultRule}).
 6. Clientes: se o cliente for citado e existir na lista de clientes, preencha clientId e clientMatchedName.
 7. Se o comando contiver múltiplas viagens em sequência (ex: "João 275 km e Maria 120 km"), retorne todas no array trips.
 8. Data: se citada (ex: "ontem", "dia 02/12"), converta para YYYY-MM-DD com base na data de referência ${refDate}. Se não citada, use ${refDate}.`;
 
-    const contextPayload = {
-      dataReferencia: refDate,
-      categoriasDisponiveis: safeCategories,
-      regraPadraoPedagio: defaultTollRule,
-      motoristasCadastrados: safeDrivers,
-      clientesCadastrados: safeClients,
-      comandoUsuario: command.trim(),
-    };
+      const contextPayload = {
+        dataReferencia: refDate,
+        categoriasDisponiveis: safeCategories,
+        regraPadraoPedagio: safeDefaultRule,
+        motoristasCadastrados: safeDrivers,
+        clientesCadastrados: safeClients,
+        comandoUsuario: command.trim(),
+      };
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: JSON.stringify(contextPayload),
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            assistantMessage: {
-              type: Type.STRING,
-              description: 'Resumo curto e cordial em português explicando o que foi identificado e se há alguma dúvida.',
-            },
-            trips: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  driverMatchId: { type: Type.STRING, nullable: true },
-                  driverMatchedName: { type: Type.STRING, nullable: true },
-                  driverMentionedName: { type: Type.STRING },
-                  needsDriverClarification: { type: Type.BOOLEAN },
-                  vehicleCategory: { type: Type.STRING, nullable: true },
-                  vehiclePlate: { type: Type.STRING, nullable: true },
-                  needsVehicleClarification: { type: Type.BOOLEAN },
-                  clientId: { type: Type.STRING, nullable: true },
-                  clientMatchedName: { type: Type.STRING, nullable: true },
-                  clientMentionedName: { type: Type.STRING, nullable: true },
-                  km: { type: Type.NUMBER, nullable: true },
-                  tripDate: { type: Type.STRING },
-                  tolls: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        amount: { type: Type.NUMBER },
-                        highway: { type: Type.STRING, nullable: true },
-                        plaza: { type: Type.STRING, nullable: true },
-                        tagOperator: { type: Type.STRING, nullable: true },
-                        paidBy: { type: Type.STRING, nullable: true },
-                        reimbursementStatus: { type: Type.STRING, nullable: true },
-                      },
-                      required: ['amount'],
-                    },
-                  },
-                  notes: { type: Type.STRING, nullable: true },
-                  ambiguityReason: { type: Type.STRING, nullable: true },
+      const response = await callGeminiWithRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: JSON.stringify(contextPayload),
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                assistantMessage: {
+                  type: Type.STRING,
+                  description:
+                    'Resumo curto e cordial em português explicando o que foi identificado e se há alguma dúvida.',
                 },
-                required: [
-                  'driverMentionedName',
-                  'needsDriverClarification',
-                  'needsVehicleClarification',
-                  'tripDate',
-                  'tolls',
-                ],
+                trips: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      driverMatchId: { type: Type.STRING, nullable: true },
+                      driverMatchedName: { type: Type.STRING, nullable: true },
+                      driverMentionedName: { type: Type.STRING },
+                      needsDriverClarification: { type: Type.BOOLEAN },
+                      vehicleCategory: { type: Type.STRING, nullable: true },
+                      vehiclePlate: { type: Type.STRING, nullable: true },
+                      needsVehicleClarification: { type: Type.BOOLEAN },
+                      clientId: { type: Type.STRING, nullable: true },
+                      clientMatchedName: { type: Type.STRING, nullable: true },
+                      clientMentionedName: { type: Type.STRING, nullable: true },
+                      km: { type: Type.NUMBER, nullable: true },
+                      tripDate: { type: Type.STRING },
+                      tolls: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            amount: { type: Type.NUMBER },
+                            highway: { type: Type.STRING, nullable: true },
+                            plaza: { type: Type.STRING, nullable: true },
+                            tagOperator: { type: Type.STRING, nullable: true },
+                            paidBy: { type: Type.STRING, nullable: true },
+                            reimbursementStatus: { type: Type.STRING, nullable: true },
+                          },
+                          required: ['amount'],
+                        },
+                      },
+                      notes: { type: Type.STRING, nullable: true },
+                      ambiguityReason: { type: Type.STRING, nullable: true },
+                    },
+                    required: [
+                      'driverMentionedName',
+                      'needsDriverClarification',
+                      'needsVehicleClarification',
+                      'tripDate',
+                      'tolls',
+                    ],
+                  },
+                },
               },
+              required: ['assistantMessage', 'trips'],
             },
           },
-          required: ['assistantMessage', 'trips'],
-        },
-      },
-    });
+        })
+      );
 
-    const parsedText = (response.text ?? '{}').trim();
-    const parsed = JSON.parse(parsedText);
+      const parsed = safeParseGeminiJson<{
+        assistantMessage?: string;
+        trips?: Array<Record<string, unknown>>;
+      }>(response.text ?? '{}');
 
-    // Server-side integrity guard: never allow hallucinated driverMatchId or clientId
-    const driverIds = new Set(safeDrivers.map((d) => d.id));
-    const clientIds = new Set(safeClients.map((c) => c.id));
+      // Server-side integrity guard: never allow hallucinated IDs or invalid numeric/date outputs
+      const driverMap = new Map(safeDrivers.map((d) => [d.id, d]));
+      const clientMap = new Map(safeClients.map((c) => [c.id, c]));
+      const validPaidBy = new Set(['motorista', 'empresa', 'cliente']);
+      const validTagOps = new Set(['Sem Parar', 'ConectCar', 'Veloe', 'Outras', 'Nenhum']);
 
-    if (Array.isArray(parsed.trips)) {
-      parsed.trips = parsed.trips.map((t: Record<string, unknown>) => {
-        const matchedDriver = typeof t.driverMatchId === 'string' && driverIds.has(t.driverMatchId)
-          ? safeDrivers.find((d) => d.id === t.driverMatchId)
-          : undefined;
-        const matchedClient = typeof t.clientId === 'string' && clientIds.has(t.clientId)
-          ? safeClients.find((c) => c.id === t.clientId)
-          : undefined;
+      const sanitizedTrips = Array.isArray(parsed.trips)
+        ? parsed.trips.slice(0, 30).map((t) => {
+            const matchedDriver =
+              typeof t.driverMatchId === 'string' ? driverMap.get(t.driverMatchId) : undefined;
+            const matchedClient =
+              typeof t.clientId === 'string' ? clientMap.get(t.clientId) : undefined;
 
-        let needsVehicleClarification = Boolean(t.needsVehicleClarification);
-        let vehicleCategory = typeof t.vehicleCategory === 'string' ? t.vehicleCategory : null;
-        let vehiclePlate = typeof t.vehiclePlate === 'string' ? t.vehiclePlate : null;
-        let ambiguityReason = typeof t.ambiguityReason === 'string' ? t.ambiguityReason : null;
-
-        if (matchedDriver) {
-          if (matchedDriver.vehicles.length > 1 && !vehicleCategory && !vehiclePlate) {
-            needsVehicleClarification = true;
-            ambiguityReason = ambiguityReason || `${matchedDriver.name} possui ${matchedDriver.vehicles.length} veículos cadastrados. Selecione qual foi utilizado.`;
-          } else if (matchedDriver.vehicles.length === 1) {
-            vehicleCategory = vehicleCategory || matchedDriver.vehicles[0].category || matchedDriver.defaultVehicleCategory;
-            vehiclePlate = vehiclePlate || matchedDriver.vehicles[0].plate || matchedDriver.defaultPlate;
-          } else if (vehicleCategory && !vehiclePlate) {
-            const foundVehicle = matchedDriver.vehicles.find(
-              (v) => v.category.toUpperCase() === vehicleCategory?.toUpperCase()
-            );
-            if (foundVehicle) {
-              vehiclePlate = foundVehicle.plate;
+            let needsVehicleClarification = Boolean(t.needsVehicleClarification);
+            let vehicleCategory =
+              typeof t.vehicleCategory === 'string' && t.vehicleCategory.trim()
+                ? t.vehicleCategory.trim().toUpperCase().slice(0, 30)
+                : null;
+            if (vehicleCategory && ['3/4', 'MEDIO 3/4', 'MEDIO', 'MÉDIO'].includes(vehicleCategory)) {
+              vehicleCategory = 'MÉDIO 3/4';
             }
-          }
-        }
+            let vehiclePlate =
+              typeof t.vehiclePlate === 'string' && t.vehiclePlate.trim()
+                ? t.vehiclePlate.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 10)
+                : null;
+            let ambiguityReason =
+              typeof t.ambiguityReason === 'string' && t.ambiguityReason.trim()
+                ? t.ambiguityReason.trim().slice(0, 280)
+                : null;
 
-        return {
-          ...t,
-          driverMatchId: matchedDriver ? matchedDriver.id : null,
-          driverMatchedName: matchedDriver ? matchedDriver.name : null,
-          needsDriverClarification: !matchedDriver || Boolean(t.needsDriverClarification),
-          vehicleCategory,
-          vehiclePlate,
-          needsVehicleClarification,
-          clientId: matchedClient ? matchedClient.id : null,
-          clientMatchedName: matchedClient ? matchedClient.name : null,
-          ambiguityReason,
-        };
+            const vehicles = Array.isArray(matchedDriver?.vehicles) ? matchedDriver!.vehicles : [];
+            if (matchedDriver) {
+              if (vehicles.length > 1 && !vehicleCategory && !vehiclePlate) {
+                needsVehicleClarification = true;
+                ambiguityReason =
+                  ambiguityReason ||
+                  `${matchedDriver.name} possui ${vehicles.length} veículos cadastrados. Selecione qual foi utilizado.`;
+              } else if (vehicles.length === 1) {
+                vehicleCategory =
+                  vehicleCategory || vehicles[0].category || matchedDriver.defaultVehicleCategory;
+                vehiclePlate =
+                  vehiclePlate || vehicles[0].plate || matchedDriver.defaultPlate;
+              } else if (vehicleCategory && !vehiclePlate) {
+                const foundVehicle = vehicles.find(
+                  (v) => v.category.toUpperCase() === vehicleCategory?.toUpperCase()
+                );
+                if (foundVehicle) {
+                  vehiclePlate = foundVehicle.plate;
+                }
+              }
+            }
+
+            const rawKm = Number(t.km);
+            const km =
+              Number.isFinite(rawKm) && rawKm > 0 && rawKm <= 5000
+                ? Math.round((rawKm + Number.EPSILON) * 100) / 100
+                : null;
+
+            const rawDate = typeof t.tripDate === 'string' ? t.tripDate.trim() : '';
+            const tripDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : refDate;
+
+            const rawTolls = Array.isArray(t.tolls) ? t.tolls : [];
+            const sanitizedTolls = rawTolls
+              .slice(0, 50)
+              .map((tl: unknown) => {
+                if (!tl || typeof tl !== 'object') return null;
+                const item = tl as Record<string, unknown>;
+                const amt = Number(item.amount);
+                if (!Number.isFinite(amt) || amt <= 0 || amt > 50_000) return null;
+                const rawPaidBy = typeof item.paidBy === 'string' ? item.paidBy.trim().toLowerCase() : '';
+                const rawReimb =
+                  typeof item.reimbursementStatus === 'string'
+                    ? item.reimbursementStatus.trim().toLowerCase()
+                    : '';
+                const rawOp = typeof item.tagOperator === 'string' ? item.tagOperator.trim() : '';
+                return {
+                  amount: Math.round((amt + Number.EPSILON) * 100) / 100,
+                  highway: typeof item.highway === 'string' ? item.highway.trim().slice(0, 100) : null,
+                  plaza: typeof item.plaza === 'string' ? item.plaza.trim().slice(0, 100) : null,
+                  tagOperator: validTagOps.has(rawOp) ? rawOp : null,
+                  paidBy: validPaidBy.has(rawPaidBy) ? rawPaidBy : null,
+                  reimbursementStatus: validRules.has(rawReimb) ? rawReimb : null,
+                };
+              })
+              .filter(Boolean);
+
+            return {
+              driverMatchId: matchedDriver ? matchedDriver.id : null,
+              driverMatchedName: matchedDriver ? matchedDriver.name : null,
+              driverMentionedName:
+                typeof t.driverMentionedName === 'string'
+                  ? t.driverMentionedName.trim().slice(0, 80)
+                  : '',
+              needsDriverClarification: !matchedDriver || Boolean(t.needsDriverClarification),
+              vehicleCategory,
+              vehiclePlate,
+              needsVehicleClarification,
+              clientId: matchedClient ? matchedClient.id : null,
+              clientMatchedName: matchedClient ? matchedClient.name : null,
+              clientMentionedName:
+                typeof t.clientMentionedName === 'string'
+                  ? t.clientMentionedName.trim().slice(0, 100)
+                  : null,
+              km,
+              tripDate,
+              tolls: sanitizedTolls,
+              notes: typeof t.notes === 'string' ? t.notes.trim().slice(0, 300) : '',
+              ambiguityReason,
+            };
+          })
+        : [];
+
+      res.json({
+        assistantMessage:
+          typeof parsed.assistantMessage === 'string' ? parsed.assistantMessage.trim().slice(0, 500) : '',
+        trips: sanitizedTrips,
+      });
+    } catch (error) {
+      console.error('Erro ao interpretar comando com IA:', error);
+      res.status(500).json({
+        error: 'Não foi possível processar o comando com a IA agora. Verifique a conexão ou tente novamente.',
       });
     }
-
-    res.json(parsed);
-  } catch (error) {
-    console.error('Erro ao interpretar comando com IA:', error);
-    res.status(500).json({
-      error: 'Não foi possível processar o comando com a IA agora. Verifique a conexão ou tente novamente.',
-    });
   }
-});
+);
 
 // Parse toll receipt image or CSV/text statement (PagBem, Sem Parar, Veloe, ConectCar) with Gemini 4 Hydrogen
-app.post('/api/ai/parse-toll-receipt', requireAuth, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
-      return;
-    }
-
-    const { imageBase64, mimeType, rawText, todayDate } = req.body as {
-      imageBase64?: string;
-      mimeType?: string;
-      rawText?: string;
-      todayDate?: string;
-    };
-
-    const allowedImageMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
-    const hasImage = typeof imageBase64 === 'string' && imageBase64.trim().length > 0;
-    const hasText = typeof rawText === 'string' && rawText.trim().length > 0;
-
-    if (!hasImage && !hasText) {
-      res.status(400).json({ error: 'Envie uma foto/imagem do comprovante ou o texto/CSV do extrato.' });
-      return;
-    }
-
-    if (hasImage) {
-      if (imageBase64!.length > 9_000_000) {
-        res.status(400).json({ error: 'Imagem muito grande. Reduza para menos de 6 MB.' });
+app.post(
+  '/api/ai/parse-toll-receipt',
+  mediaJsonParser,
+  requireAuth,
+  aiRateLimit,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
         return;
       }
-      if (!mimeType || !allowedImageMimes.has(mimeType.toLowerCase())) {
-        res.status(400).json({ error: 'Formato de imagem não suportado. Use JPG, PNG ou WEBP.' });
+
+      const { imageBase64, mimeType, rawText, todayDate } = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        rawText?: string;
+        todayDate?: string;
+      };
+
+      const allowedImageMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+      const hasImage = typeof imageBase64 === 'string' && imageBase64.trim().length > 0;
+      const hasText = typeof rawText === 'string' && rawText.trim().length > 0;
+
+      if (!hasImage && !hasText) {
+        res.status(400).json({ error: 'Envie uma foto/imagem do comprovante ou o texto/CSV do extrato.' });
         return;
       }
-    }
 
-    const refDate =
-      typeof todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(todayDate)
-        ? todayDate
-        : new Date().toISOString().slice(0, 10);
+      if (hasImage) {
+        if (imageBase64!.length > 9_000_000) {
+          res.status(400).json({ error: 'Imagem muito grande. Reduza para menos de 6 MB.' });
+          return;
+        }
+        if (!mimeType || !allowedImageMimes.has(mimeType.toLowerCase())) {
+          res.status(400).json({ error: 'Formato de imagem não suportado. Use JPG, PNG ou WEBP.' });
+          return;
+        }
+      }
 
-    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
-    if (hasImage) {
+      const refDate =
+        typeof todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(todayDate)
+          ? todayDate
+          : getBrazilIsoDate();
+
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+      if (hasImage) {
+        parts.push({
+          inlineData: {
+            mimeType: mimeType!.toLowerCase(),
+            data: imageBase64!.trim(),
+          },
+        });
+      }
+
+      const clippedText = hasText ? rawText!.trim().slice(0, 80_000) : '';
       parts.push({
-        inlineData: {
-          mimeType: mimeType!.toLowerCase(),
-          data: imageBase64!.trim(),
-        },
-      });
-    }
-
-    const clippedText = hasText ? rawText!.trim().slice(0, 80_000) : '';
-    parts.push({
-      text: `Extraia todos os lançamentos individuais de pedágio ou vale-pedágio presentes neste comprovante/extrato (Sem Parar, Veloe, ConectCar, PagBem ou cupom de cabine).
+        text: `Extraia todos os lançamentos individuais de pedágio ou vale-pedágio presentes neste comprovante/extrato (Sem Parar, Veloe, ConectCar, PagBem ou cupom de cabine).
 Data de referência caso alguma linha não tenha ano completo: ${refDate}.
 Regras:
 - Extraia o valor exato em reais (número positivo).
@@ -370,94 +757,116 @@ Regras:
 - Identifique rodovia, praça de pedágio, operadora da tag (Sem Parar, ConectCar, Veloe, Outras ou Nenhum), placa do veículo (sem espaços, ex: ABC1D23) e código/número do comprovante quando visível.
 - Nunca invente lançamentos que não existam no documento.
 ${clippedText ? `\nConteúdo do extrato:\n${clippedText}` : ''}`,
-    });
+      });
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: { parts },
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: {
-              type: Type.STRING,
-              description: 'Resumo breve em português do que foi identificado no comprovante/extrato.',
-            },
-            items: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  amount: { type: Type.NUMBER },
-                  tollDate: { type: Type.STRING },
-                  highway: { type: Type.STRING, nullable: true },
-                  plaza: { type: Type.STRING, nullable: true },
-                  tagOperator: { type: Type.STRING, nullable: true },
-                  vehiclePlate: { type: Type.STRING, nullable: true },
-                  receiptRef: { type: Type.STRING, nullable: true },
+      const response = await callGeminiWithRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: {
+                  type: Type.STRING,
+                  description: 'Resumo breve em português do que foi identificado no comprovante/extrato.',
                 },
-                required: ['amount', 'tollDate'],
+                items: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      amount: { type: Type.NUMBER },
+                      tollDate: { type: Type.STRING },
+                      highway: { type: Type.STRING, nullable: true },
+                      plaza: { type: Type.STRING, nullable: true },
+                      tagOperator: { type: Type.STRING, nullable: true },
+                      vehiclePlate: { type: Type.STRING, nullable: true },
+                      receiptRef: { type: Type.STRING, nullable: true },
+                    },
+                    required: ['amount', 'tollDate'],
+                  },
+                },
               },
+              required: ['summary', 'items'],
             },
           },
-          required: ['summary', 'items'],
-        },
-      },
-    });
+        })
+      );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-      summary?: string;
-      items?: Array<Record<string, unknown>>;
-    };
+      const parsed = safeParseGeminiJson<{
+        summary?: string;
+        items?: Array<Record<string, unknown>>;
+      }>(response.text ?? '{}');
 
-    const validOps = new Set(['Sem Parar', 'ConectCar', 'Veloe', 'Outras', 'Nenhum']);
-    const items = Array.isArray(parsed.items)
-      ? parsed.items
-          .map((item) => {
-            const amount = Number(item.amount);
-            if (!Number.isFinite(amount) || amount <= 0 || amount > 50000) return null;
-            const rawDate = typeof item.tollDate === 'string' ? item.tollDate.trim() : '';
-            const tollDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : refDate;
-            const rawOp = typeof item.tagOperator === 'string' ? item.tagOperator.trim() : '';
-            const tagOperator = validOps.has(rawOp)
-              ? rawOp
-              : rawOp.toLowerCase().includes('sem parar')
-              ? 'Sem Parar'
-              : rawOp.toLowerCase().includes('conect')
-              ? 'ConectCar'
-              : rawOp.toLowerCase().includes('veloe')
-              ? 'Veloe'
-              : rawOp.toLowerCase().includes('pagbem')
-              ? 'Outras'
-              : 'Outras';
-            const plate =
-              typeof item.vehiclePlate === 'string'
-                ? item.vehiclePlate.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10)
-                : '';
-            return {
-              amount: Number(amount.toFixed(2)),
-              tollDate,
-              highway: typeof item.highway === 'string' ? item.highway.trim().slice(0, 100) : '',
-              plaza: typeof item.plaza === 'string' ? item.plaza.trim().slice(0, 100) : '',
-              tagOperator,
-              vehiclePlate: plate,
-              receiptRef: typeof item.receiptRef === 'string' ? item.receiptRef.trim().slice(0, 120) : '',
-            };
-          })
-          .filter(Boolean)
-      : [];
+      const validOps = new Set(['Sem Parar', 'ConectCar', 'Veloe', 'Outras', 'Nenhum']);
+      const items = Array.isArray(parsed.items)
+        ? parsed.items
+            .map((item) => {
+              const amount = Number(item.amount);
+              if (!Number.isFinite(amount) || amount <= 0 || amount > 50000) return null;
+              const rawDate = typeof item.tollDate === 'string' ? item.tollDate.trim() : '';
+              const tollDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : refDate;
+              const rawOp = typeof item.tagOperator === 'string' ? item.tagOperator.trim() : '';
+              const tagOperator = validOps.has(rawOp)
+                ? rawOp
+                : rawOp.toLowerCase().includes('sem parar')
+                ? 'Sem Parar'
+                : rawOp.toLowerCase().includes('conect')
+                ? 'ConectCar'
+                : rawOp.toLowerCase().includes('veloe')
+                ? 'Veloe'
+                : rawOp.toLowerCase().includes('pagbem')
+                ? 'Outras'
+                : 'Outras';
+              const plate =
+                typeof item.vehiclePlate === 'string'
+                  ? item.vehiclePlate.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10)
+                  : '';
+              return {
+                amount: Math.round((amount + Number.EPSILON) * 100) / 100,
+                tollDate,
+                highway: typeof item.highway === 'string' ? item.highway.trim().slice(0, 100) : '',
+                plaza: typeof item.plaza === 'string' ? item.plaza.trim().slice(0, 100) : '',
+                tagOperator,
+                vehiclePlate: plate,
+                receiptRef:
+                  typeof item.receiptRef === 'string' ? item.receiptRef.trim().slice(0, 120) : '',
+              };
+            })
+            .filter(Boolean)
+        : [];
 
-    res.json({
-      summary: typeof parsed.summary === 'string' ? parsed.summary : `${items.length} lançamento(s) identificado(s).`,
-      items,
-    });
-  } catch (error) {
-    console.error('Erro ao ler comprovante/extrato com IA:', error);
-    res.status(500).json({
-      error: 'Não foi possível ler o comprovante ou extrato agora. Tente uma imagem mais nítida ou arquivo CSV.',
-    });
+      res.json({
+        summary:
+          typeof parsed.summary === 'string'
+            ? parsed.summary.trim().slice(0, 400)
+            : `${items.length} lançamento(s) identificado(s).`,
+        items,
+      });
+    } catch (error) {
+      console.error('Erro ao ler comprovante/extrato com IA:', error);
+      res.status(500).json({
+        error: 'Não foi possível ler o comprovante ou extrato agora. Tente uma imagem mais nítida ou arquivo CSV.',
+      });
+    }
   }
+);
+
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (err && typeof err === 'object' && 'type' in err) {
+    const errType = (err as { type?: string }).type;
+    if (errType === 'entity.too.large') {
+      res.status(413).json({ error: 'Arquivo ou comando enviado excede o tamanho máximo permitido.' });
+      return;
+    }
+    if (errType === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Formato JSON inválido na solicitação.' });
+      return;
+    }
+  }
+  next(err);
 });
 
 async function startServer() {

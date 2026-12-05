@@ -1,28 +1,13 @@
 import {
-  collection,
-  deleteDoc,
-  deleteField,
-  doc,
-  getDoc,
-  getDocs,
-  query,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import type { User } from 'firebase/auth';
-import { db, handleFirestoreError, OperationType, ROOT_ADMIN_EMAIL } from './firebase';
-import {
   INITIAL_VEHICLE_CATEGORIES,
   OFFICIAL_PRICING_CONFIG,
   calculateTripFinancials,
+  roundCurrency,
   type OfficialPricingConfig,
   type TollReimbursementStatus,
 } from './pricing';
 import type {
+  AppSessionUser,
   AppSettings,
   AuditLog,
   Client,
@@ -43,6 +28,140 @@ import type {
   UserRole,
   VehicleCategory,
 } from '../types';
+
+export const ROOT_ADMIN_EMAIL = 'elnathan.transportes@gmail.com';
+const STORAGE_KEY = 'elnathan_local_workspace_v1';
+
+export interface WorkspaceSnapshot {
+  drivers: Driver[];
+  driverPii: Record<string, DriverPrivatePII>;
+  clients: Client[];
+  categories: VehicleCategory[];
+  pricingTables: PricingTableDoc[];
+  trips: Trip[];
+  tolls: Toll[];
+  payments: Payment[];
+  clientInvoices: ClientInvoice[];
+  auditLogs: AuditLog[];
+  settingsList: AppSettings[];
+  usersList: UserProfile[];
+}
+
+function emptyWorkspace(): WorkspaceSnapshot {
+  return {
+    drivers: [],
+    driverPii: {},
+    clients: [],
+    categories: [],
+    pricingTables: [],
+    trips: [],
+    tolls: [],
+    payments: [],
+    clientInvoices: [],
+    auditLogs: [],
+    settingsList: [],
+    usersList: [],
+  };
+}
+
+let memoryStore: WorkspaceSnapshot | null = null;
+const listeners = new Set<(snap: WorkspaceSnapshot) => void>();
+
+function loadWorkspace(): WorkspaceSnapshot {
+  if (memoryStore) return memoryStore;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<WorkspaceSnapshot>;
+      memoryStore = {
+        drivers: Array.isArray(parsed.drivers) ? parsed.drivers : [],
+        driverPii:
+          parsed.driverPii && typeof parsed.driverPii === 'object' ? parsed.driverPii : {},
+        clients: Array.isArray(parsed.clients) ? parsed.clients : [],
+        categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+        pricingTables: Array.isArray(parsed.pricingTables) ? parsed.pricingTables : [],
+        trips: Array.isArray(parsed.trips) ? parsed.trips : [],
+        tolls: Array.isArray(parsed.tolls) ? parsed.tolls : [],
+        payments: Array.isArray(parsed.payments) ? parsed.payments : [],
+        clientInvoices: Array.isArray(parsed.clientInvoices) ? parsed.clientInvoices : [],
+        auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+        settingsList: Array.isArray(parsed.settingsList) ? parsed.settingsList : [],
+        usersList: Array.isArray(parsed.usersList) ? parsed.usersList : [],
+      };
+      return memoryStore;
+    }
+  } catch {
+    // Fallback to in-memory store when storage is unavailable
+  }
+  memoryStore = emptyWorkspace();
+  return memoryStore;
+}
+
+function persistWorkspace(next: WorkspaceSnapshot) {
+  memoryStore = next;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  const snapshot = getWorkspaceSnapshot();
+  listeners.forEach((cb) => {
+    try {
+      cb(snapshot);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+function sortedSnapshot(store: WorkspaceSnapshot): WorkspaceSnapshot {
+  return {
+    ...store,
+    drivers: [...store.drivers].sort((a, b) => a.name.localeCompare(b.name)),
+    clients: [...store.clients].sort((a, b) => a.name.localeCompare(b.name)),
+    trips: [...store.trips].sort(
+      (a, b) => b.tripDate.localeCompare(a.tripDate) || b.tripNumber.localeCompare(a.tripNumber)
+    ),
+    tolls: [...store.tolls].sort((a, b) => b.tollDate.localeCompare(a.tollDate)),
+    payments: [...store.payments].sort((a, b) => b.paymentDate.localeCompare(a.paymentDate)),
+    clientInvoices: [...store.clientInvoices].sort((a, b) =>
+      b.issueDate.localeCompare(a.issueDate)
+    ),
+  };
+}
+
+export function getWorkspaceSnapshot(): WorkspaceSnapshot {
+  return sortedSnapshot(loadWorkspace());
+}
+
+export function subscribeWorkspace(callback: (snap: WorkspaceSnapshot) => void): () => void {
+  listeners.add(callback);
+  callback(getWorkspaceSnapshot());
+  return () => {
+    listeners.delete(callback);
+  };
+}
+
+function cloneStore(store: WorkspaceSnapshot): WorkspaceSnapshot {
+  return {
+    drivers: [...store.drivers],
+    driverPii: { ...store.driverPii },
+    clients: [...store.clients],
+    categories: [...store.categories],
+    pricingTables: [...store.pricingTables],
+    trips: [...store.trips],
+    tolls: [...store.tolls],
+    payments: [...store.payments],
+    clientInvoices: [...store.clientInvoices],
+    auditLogs: [...store.auditLogs],
+    settingsList: [...store.settingsList],
+    usersList: [...store.usersList],
+  };
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
 
 export function makeId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 8);
@@ -95,162 +214,123 @@ export function isRootAdminEmail(email?: string | null): boolean {
   return (email ?? '').toLowerCase() === ROOT_ADMIN_EMAIL.toLowerCase();
 }
 
+function appendAuditEntry(
+  store: WorkspaceSnapshot,
+  params: {
+    user: AppSessionUser;
+    authorizedUids: string[];
+    entityType: AuditLog['entityType'];
+    entityId: string;
+    action: AuditLog['action'];
+    summary: string;
+  }
+) {
+  const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const entry: AuditLog = {
+    id: makeId('log'),
+    ownerId: params.user.uid,
+    authorizedUids: uids,
+    entityType: params.entityType,
+    entityId: params.entityId,
+    action: params.action,
+    summary: params.summary.slice(0, 400),
+    actorEmail: params.user.email || 'acesso-pin@elnathan.local',
+    actorUid: params.user.uid,
+    createdAt: nowIso(),
+  };
+  store.auditLogs = [entry, ...store.auditLogs].slice(0, 300);
+}
+
 export async function logAudit(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   entityType: AuditLog['entityType'];
   entityId: string;
   action: AuditLog['action'];
   summary: string;
 }) {
-  const logId = makeId('log');
-  const path = `auditLogs/${logId}`;
-  try {
-    const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
-    await setDoc(doc(db, 'auditLogs', logId), {
-      ownerId: params.user.uid,
-      authorizedUids: uids,
-      entityType: params.entityType,
-      entityId: params.entityId,
-      action: params.action,
-      summary: params.summary.slice(0, 400),
-      actorEmail: params.user.email || 'usuario@sistema',
-      actorUid: params.user.uid,
-      createdAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  const store = cloneStore(loadWorkspace());
+  appendAuditEntry(store, params);
+  persistWorkspace(store);
 }
 
-export async function bootstrapWorkspaceForUser(user: User): Promise<{
+export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
   profile: UserProfile;
   authorizedUids: string[];
 }> {
-  const userRef = doc(db, 'users', user.uid);
-  let profile: UserProfile | null = null;
-
-  try {
-    const snap = await getDoc(userRef);
-    if (snap.exists()) {
-      profile = snap.data() as UserProfile;
-    } else {
-      const initialRole: UserRole = isRootAdminEmail(user.email) ? 'admin' : 'visualizador';
-      const newProfile: Record<string, unknown> = {
-        uid: user.uid,
-        email: user.email || '',
-        displayName: user.displayName || user.email?.split('@')[0] || 'Usuário',
-        role: initialRole,
-        status: 'ativo',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      await setDoc(userRef, newProfile);
-      profile = {
-        uid: user.uid,
-        email: String(newProfile.email),
-        displayName: String(newProfile.displayName),
-        role: initialRole,
-        status: 'ativo',
-      };
-    }
-
-    if (isRootAdminEmail(user.email)) {
-      const adminRef = doc(db, 'admins', user.uid);
-      const adminSnap = await getDoc(adminRef);
-      if (!adminSnap.exists()) {
-        await setDoc(adminRef, {
-          uid: user.uid,
-          email: user.email || ROOT_ADMIN_EMAIL,
-          grantedBy: user.uid,
-          createdAt: serverTimestamp(),
-        });
-      }
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
-  }
-
+  const store = cloneStore(loadWorkspace());
   const authorizedUids = [user.uid];
+  const stamp = nowIso();
 
-  // Ensure initial official vehicle categories, pricing table & app settings exist
-  try {
-    const catQuery = isRootAdminEmail(user.email)
-      ? collection(db, 'vehicleCategories')
-      : query(collection(db, 'vehicleCategories'), where('authorizedUids', 'array-contains', user.uid));
-    const catSnap = await getDocs(catQuery);
-
-    if (catSnap.empty && (profile?.role === 'admin' || isRootAdminEmail(user.email))) {
-      const batch = writeBatch(db);
-      for (const cat of INITIAL_VEHICLE_CATEGORIES) {
-        const catId = `cat_${cat.code.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`;
-        batch.set(doc(db, 'vehicleCategories', catId), {
-          ownerId: user.uid,
-          authorizedUids,
-          code: cat.code,
-          label: cat.label,
-          description: cat.description,
-          isOfficial: cat.isOfficial,
-          active: cat.active,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'vehicleCategories');
+  let profile = store.usersList.find((u) => u.uid === user.uid) || null;
+  if (!profile) {
+    profile = {
+      uid: user.uid,
+      email: user.email || '',
+      displayName: user.displayName || 'El Nathan Transportes',
+      role: 'admin',
+      status: 'ativo',
+      createdAt: stamp,
+      updatedAt: stamp,
+    };
+    store.usersList.push(profile);
   }
 
-  try {
-    const ptQuery = isRootAdminEmail(user.email)
-      ? collection(db, 'pricingTables')
-      : query(collection(db, 'pricingTables'), where('authorizedUids', 'array-contains', user.uid));
-    const ptSnap = await getDocs(ptQuery);
-    if (ptSnap.empty && (profile?.role === 'admin' || isRootAdminEmail(user.email))) {
-      await setDoc(doc(db, 'pricingTables', 'official_v1'), {
+  if (store.categories.length === 0) {
+    store.categories = INITIAL_VEHICLE_CATEGORIES.map((cat) => ({
+      id: `cat_${cat.code.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`,
+      ownerId: user.uid,
+      authorizedUids,
+      code: cat.code,
+      label: cat.label,
+      description: cat.description,
+      isOfficial: cat.isOfficial,
+      active: cat.active,
+      createdAt: stamp,
+      updatedAt: stamp,
+    }));
+  }
+
+  if (store.pricingTables.length === 0) {
+    store.pricingTables = [
+      {
+        id: 'official_v1',
         ownerId: user.uid,
         authorizedUids,
         name: 'Tabelas Oficiais El Nathan Transportes',
         version: OFFICIAL_PRICING_CONFIG.version,
         aggregateBrackets: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
         clientBrackets: OFFICIAL_PRICING_CONFIG.clientBrackets,
-        updatedBy: user.email || 'Sistema',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'pricingTables');
+        updatedBy: 'Sistema',
+        createdAt: stamp,
+        updatedAt: stamp,
+      },
+    ];
   }
 
-  try {
-    const setQuery = isRootAdminEmail(user.email)
-      ? collection(db, 'appSettings')
-      : query(collection(db, 'appSettings'), where('authorizedUids', 'array-contains', user.uid));
-    const setSnap = await getDocs(setQuery);
-    if (setSnap.empty && (profile?.role === 'admin' || isRootAdminEmail(user.email))) {
-      await setDoc(doc(db, 'appSettings', 'main'), {
+  if (store.settingsList.length === 0) {
+    store.settingsList = [
+      {
+        id: 'main',
         ownerId: user.uid,
         authorizedUids,
         companyName: 'El Nathan Transportes',
         defaultTollRule: 'reembolsavel_cliente',
         requireConfirmationBeforeSave: true,
         nextTripSeq: 1,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'appSettings');
+        createdAt: stamp,
+        updatedAt: stamp,
+      },
+    ];
   }
 
-  return { profile: profile!, authorizedUids };
+  persistWorkspace(store);
+  return { profile, authorizedUids };
 }
 
 // --- Drivers & Protected PII ---
 export async function saveDriverWithPII(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   existingDriver?: Driver;
   name: string;
@@ -261,11 +341,14 @@ export async function saveDriverWithPII(params: {
   status: RecordStatus;
   notes?: string;
 }): Promise<string> {
+  const store = cloneStore(loadWorkspace());
   const driverId = params.existingDriver?.id ?? makeId('drv');
   const primaryVehicle = params.vehicles[0];
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const stamp = nowIso();
 
-  const driverData = cleanObj({
+  const driverRecord = cleanObj({
+    id: driverId,
     ownerId: params.existingDriver?.ownerId ?? params.user.uid,
     authorizedUids: uids,
     name: params.name.trim(),
@@ -281,85 +364,61 @@ export async function saveDriverWithPII(params: {
     })),
     status: params.status,
     notes: params.notes?.trim() || undefined,
-    updatedAt: serverTimestamp(),
-  });
+    createdAt: params.existingDriver?.createdAt ?? stamp,
+    updatedAt: stamp,
+  }) as unknown as Driver;
 
-  const piiData = cleanObj({
+  const existingPii = store.driverPii[driverId];
+  const piiRecord = cleanObj({
     ownerId: params.existingDriver?.ownerId ?? params.user.uid,
     cpf: params.cpf.trim() || 'Não informado',
     phone: params.phone.trim() || 'Não informado',
     pixKey: params.pixKey?.trim() || undefined,
-    updatedAt: serverTimestamp(),
+    createdAt: existingPii?.createdAt ?? stamp,
+    updatedAt: stamp,
+  }) as unknown as DriverPrivatePII;
+
+  const idx = store.drivers.findIndex((d) => d.id === driverId);
+  if (idx >= 0) store.drivers[idx] = driverRecord;
+  else store.drivers.push(driverRecord);
+
+  store.driverPii[driverId] = piiRecord;
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'driver',
+    entityId: driverId,
+    action: params.existingDriver ? 'update' : 'create',
+    summary: `${params.existingDriver ? 'Atualizou' : 'Cadastrou'} motorista ${params.name.trim()} (${primaryVehicle.category} - ${primaryVehicle.plate.toUpperCase()})`,
   });
 
-  try {
-    const batch = writeBatch(db);
-    const driverRef = doc(db, 'drivers', driverId);
-    const piiRef = doc(db, 'drivers', driverId, 'private', 'pii');
-
-    if (params.existingDriver) {
-      batch.update(driverRef, {
-        ...driverData,
-        notes: params.notes?.trim() ? params.notes.trim() : deleteField(),
-      });
-      const piiSnap = await getDoc(piiRef);
-      if (piiSnap.exists()) {
-        batch.update(piiRef, {
-          cpf: piiData.cpf,
-          phone: piiData.phone,
-          pixKey: params.pixKey?.trim() ? params.pixKey.trim() : deleteField(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(piiRef, { ...piiData, createdAt: serverTimestamp() });
-      }
-    } else {
-      batch.set(driverRef, { ...driverData, createdAt: serverTimestamp() });
-      batch.set(piiRef, { ...piiData, createdAt: serverTimestamp() });
-    }
-
-    await batch.commit();
-
-    await logAudit({
-      user: params.user,
-      authorizedUids: uids,
-      entityType: 'driver',
-      entityId: driverId,
-      action: params.existingDriver ? 'update' : 'create',
-      summary: `${params.existingDriver ? 'Atualizou' : 'Cadastrou'} motorista ${params.name.trim()} (${primaryVehicle.category} - ${primaryVehicle.plate.toUpperCase()})`,
-    });
-
-    return driverId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `drivers/${driverId}`);
-  }
+  persistWorkspace(store);
+  return driverId;
 }
 
 export async function revealDriverPII(
-  user: User,
+  user: AppSessionUser,
   authorizedUids: string[],
   driver: Driver
 ): Promise<DriverPrivatePII | null> {
-  const path = `drivers/${driver.id}/private/pii`;
-  try {
-    const snap = await getDoc(doc(db, 'drivers', driver.id, 'private', 'pii'));
-    await logAudit({
-      user,
-      authorizedUids,
-      entityType: 'driver_pii',
-      entityId: driver.id,
-      action: 'reveal_pii',
-      summary: `Visualizou CPF/dados protegidos do motorista ${driver.name}`,
-    });
-    return snap.exists() ? (snap.data() as DriverPrivatePII) : null;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
+  const store = cloneStore(loadWorkspace());
+  const pii = store.driverPii[driver.id] ?? null;
+  appendAuditEntry(store, {
+    user,
+    authorizedUids,
+    entityType: 'driver_pii',
+    entityId: driver.id,
+    action: 'reveal_pii',
+    summary: `Visualizou CPF/dados protegidos do motorista ${driver.name}`,
+  });
+  persistWorkspace(store);
+  return pii;
 }
 
 // --- Clients ---
 export async function saveClient(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   existingClient?: Client;
   name: string;
@@ -370,9 +429,13 @@ export async function saveClient(params: {
   status: RecordStatus;
   notes?: string;
 }): Promise<string> {
+  const store = cloneStore(loadWorkspace());
   const clientId = params.existingClient?.id ?? makeId('cli');
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
-  const payload = cleanObj({
+  const stamp = nowIso();
+
+  const clientRecord = cleanObj({
+    id: clientId,
     ownerId: params.existingClient?.ownerId ?? params.user.uid,
     authorizedUids: uids,
     name: params.name.trim(),
@@ -382,38 +445,30 @@ export async function saveClient(params: {
     defaultTollRule: params.defaultTollRule,
     status: params.status,
     notes: params.notes?.trim() || undefined,
-    updatedAt: serverTimestamp(),
+    createdAt: params.existingClient?.createdAt ?? stamp,
+    updatedAt: stamp,
+  }) as unknown as Client;
+
+  const idx = store.clients.findIndex((c) => c.id === clientId);
+  if (idx >= 0) store.clients[idx] = clientRecord;
+  else store.clients.push(clientRecord);
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'client',
+    entityId: clientId,
+    action: params.existingClient ? 'update' : 'create',
+    summary: `${params.existingClient ? 'Atualizou' : 'Cadastrou'} cliente ${params.name.trim()}`,
   });
 
-  try {
-    if (params.existingClient) {
-      await updateDoc(doc(db, 'clients', clientId), {
-        ...payload,
-        document: params.document?.trim() ? params.document.trim() : deleteField(),
-        contactName: params.contactName?.trim() ? params.contactName.trim() : deleteField(),
-        phone: params.phone?.trim() ? params.phone.trim() : deleteField(),
-        notes: params.notes?.trim() ? params.notes.trim() : deleteField(),
-      });
-    } else {
-      await setDoc(doc(db, 'clients', clientId), { ...payload, createdAt: serverTimestamp() });
-    }
-    await logAudit({
-      user: params.user,
-      authorizedUids: uids,
-      entityType: 'client',
-      entityId: clientId,
-      action: params.existingClient ? 'update' : 'create',
-      summary: `${params.existingClient ? 'Atualizou' : 'Cadastrou'} cliente ${params.name.trim()}`,
-    });
-    return clientId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `clients/${clientId}`);
-  }
+  persistWorkspace(store);
+  return clientId;
 }
 
 // --- Trips & Tolls Creation / Update ---
 export async function createTripWithTolls(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   settings: AppSettings | null;
   pricingConfig: OfficialPricingConfig;
@@ -430,6 +485,13 @@ export async function createTripWithTolls(params: {
   notes?: string;
   source: TripSource;
 }): Promise<{ tripId: string; tripNumber: string }> {
+  if (!Number.isFinite(params.km) || params.km <= 0 || params.km > 5000) {
+    throw new Error('A quilometragem deve estar entre 1 e 5000 km.');
+  }
+  if (params.tolls.length > 450) {
+    throw new Error('Quantidade de pedágios excede o limite de uma única transação (450).');
+  }
+
   const tripId = makeId('trp');
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
 
@@ -437,7 +499,7 @@ export async function createTripWithTolls(params: {
     km: params.km,
     vehicleCategory: params.vehicleCategory,
     tolls: params.tolls.map((t) => ({
-      amount: t.amount,
+      amount: roundCurrency(Number(t.amount || 0)),
       reimbursementStatus: t.reimbursementStatus,
     })),
     companyExpenses: params.companyExpenses,
@@ -449,108 +511,107 @@ export async function createTripWithTolls(params: {
     throw new Error(calc.errorMessage || 'Quilometragem ou categoria fora da tabela.');
   }
 
-  try {
-    const tripNumber = await runTransaction(db, async (tx) => {
-      const settingsRef = params.settings ? doc(db, 'appSettings', params.settings.id) : null;
-      const settingsSnap = settingsRef ? await tx.get(settingsRef) : null;
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  const settingsIdx = params.settings
+    ? store.settingsList.findIndex((s) => s.id === params.settings!.id)
+    : 0;
+  const currentSettings = settingsIdx >= 0 ? store.settingsList[settingsIdx] : null;
+  const seq = currentSettings ? Number(currentSettings.nextTripSeq || 1) : store.trips.length + 1;
+  const tripNumber = `ELN-${String(seq).padStart(4, '0')}`;
 
-      const seq = settingsSnap?.exists()
-        ? Number(settingsSnap.data().nextTripSeq || 1)
-        : params.settings?.nextTripSeq ?? Math.floor(Date.now() % 100000);
-      const nextNumber = `ELN-${String(seq).padStart(4, '0')}`;
+  const tripRecord = cleanObj({
+    id: tripId,
+    ownerId: params.user.uid,
+    authorizedUids: uids,
+    tripNumber,
+    tripDate: params.tripDate,
+    driverId: params.driver.id,
+    driverName: params.driver.name,
+    vehicleCategory: calc.vehicleCategory,
+    vehiclePlate: params.vehiclePlate.toUpperCase(),
+    clientId: params.client?.id || undefined,
+    clientName: params.client?.name || undefined,
+    km: calc.km,
+    clientBracketLabel: calc.clientBracketLabel,
+    aggregateBracketLabel: calc.aggregateBracketLabel,
+    clientBilling: calc.clientBilling,
+    aggregatePayment: calc.aggregatePayment,
+    grossProfit: calc.grossProfit,
+    tollsTotal: calc.tollsTotal,
+    tollsReimbursedByClient: calc.tollsReimbursedByClient,
+    tollsPaidByCompany: calc.tollsPaidByCompany,
+    tollsAdvancedByDriver: calc.tollsAdvancedByDriver,
+    tollsSeparateSettlement: calc.tollsSeparateSettlement,
+    tollsCount: params.tolls.length,
+    companyExpenses: calc.companyExpenses,
+    netResult: calc.netResult,
+    paymentStatus: 'pendente',
+    clientBillingStatus: 'a_faturar',
+    customNegotiatedPricing: calc.customNegotiatedPricing ? true : undefined,
+    receiptRef: params.receiptRef?.trim() || undefined,
+    notes: params.notes?.trim() || undefined,
+    pricingSnapshot: calc.pricingSnapshot,
+    source: params.source,
+    createdBy: params.user.displayName || 'Operador',
+    createdAt: stamp,
+    updatedAt: stamp,
+  }) as unknown as Trip;
 
-      const tripDoc = cleanObj({
-        ownerId: params.user.uid,
-        authorizedUids: uids,
-        tripNumber: nextNumber,
-        tripDate: params.tripDate,
-        driverId: params.driver.id,
-        driverName: params.driver.name,
-        vehicleCategory: calc.vehicleCategory,
-        vehiclePlate: params.vehiclePlate.toUpperCase(),
-        clientId: params.client?.id || undefined,
-        clientName: params.client?.name || undefined,
-        km: calc.km,
-        clientBracketLabel: calc.clientBracketLabel,
-        aggregateBracketLabel: calc.aggregateBracketLabel,
-        clientBilling: calc.clientBilling,
-        aggregatePayment: calc.aggregatePayment,
-        grossProfit: calc.grossProfit,
-        tollsTotal: calc.tollsTotal,
-        tollsReimbursedByClient: calc.tollsReimbursedByClient,
-        tollsPaidByCompany: calc.tollsPaidByCompany,
-        tollsAdvancedByDriver: calc.tollsAdvancedByDriver,
-        tollsSeparateSettlement: calc.tollsSeparateSettlement,
-        tollsCount: params.tolls.length,
-        companyExpenses: calc.companyExpenses,
-        netResult: calc.netResult,
-        paymentStatus: 'pendente',
-        clientBillingStatus: 'a_faturar',
-        customNegotiatedPricing: calc.customNegotiatedPricing ? true : undefined,
-        receiptRef: params.receiptRef?.trim() || undefined,
-        notes: params.notes?.trim() || undefined,
-        pricingSnapshot: calc.pricingSnapshot,
-        source: params.source,
-        createdBy: params.user.email || 'Operador',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+  store.trips.push(tripRecord);
 
-      tx.set(doc(db, 'trips', tripId), tripDoc);
-
-      for (const t of params.tolls) {
-        const tollId = makeId('tol');
-        const tollDoc = cleanObj({
-          ownerId: params.user.uid,
-          authorizedUids: uids,
-          tripId,
-          tripNumber: nextNumber,
-          driverId: params.driver.id,
-          driverName: params.driver.name,
-          clientId: params.client?.id || undefined,
-          clientName: params.client?.name || undefined,
-          amount: Number(t.amount),
-          highway: t.highway?.trim() || undefined,
-          plaza: t.plaza?.trim() || undefined,
-          tollDate: params.tripDate,
-          paidBy: t.paidBy,
-          paymentMethod: t.paymentMethod,
-          tagOperator: t.tagOperator,
-          reimbursementStatus: t.reimbursementStatus,
-          receiptRef: t.receiptRef?.trim() || undefined,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(doc(db, 'tolls', tollId), tollDoc);
-      }
-
-      if (settingsRef && settingsSnap?.exists()) {
-        tx.update(settingsRef, {
-          nextTripSeq: seq + 1,
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      return nextNumber;
-    });
-
-    await logAudit({
-      user: params.user,
+  for (const t of params.tolls) {
+    const tollAmount = roundCurrency(Number(t.amount));
+    if (tollAmount <= 0) continue;
+    const tollId = makeId('tol');
+    const tollRecord = cleanObj({
+      id: tollId,
+      ownerId: params.user.uid,
       authorizedUids: uids,
-      entityType: 'trip',
-      entityId: tripId,
-      action: 'create',
-      summary: `Lançou viagem ${tripNumber}: ${params.driver.name}, ${calc.vehicleCategory}, ${calc.km} km, Fat. R$ ${calc.clientBilling}, Agreg. R$ ${calc.aggregatePayment}, Pedágios R$ ${calc.tollsTotal}`,
-    });
-
-    return { tripId, tripNumber };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `trips/${tripId}`);
+      tripId,
+      tripNumber,
+      driverId: params.driver.id,
+      driverName: params.driver.name,
+      clientId: params.client?.id || undefined,
+      clientName: params.client?.name || undefined,
+      amount: tollAmount,
+      highway: t.highway?.trim() || undefined,
+      plaza: t.plaza?.trim() || undefined,
+      tollDate: params.tripDate,
+      paidBy: t.paidBy,
+      paymentMethod: t.paymentMethod,
+      tagOperator: t.tagOperator,
+      reimbursementStatus: t.reimbursementStatus,
+      receiptRef: t.receiptRef?.trim() || undefined,
+      createdAt: stamp,
+      updatedAt: stamp,
+    }) as unknown as Toll;
+    store.tolls.push(tollRecord);
   }
+
+  if (settingsIdx >= 0 && currentSettings) {
+    store.settingsList[settingsIdx] = {
+      ...currentSettings,
+      nextTripSeq: seq + 1,
+      updatedAt: stamp,
+    };
+  }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'trip',
+    entityId: tripId,
+    action: 'create',
+    summary: `Lançou viagem ${tripNumber}: ${params.driver.name}, ${calc.vehicleCategory}, ${calc.km} km, Fat. R$ ${calc.clientBilling}, Agreg. R$ ${calc.aggregatePayment}, Pedágios R$ ${calc.tollsTotal}`,
+  });
+
+  persistWorkspace(store);
+  return { tripId, tripNumber };
 }
 
 export async function updateTripFinancialsAndRecalcTolls(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   trip: Trip;
   allTolls: Toll[];
@@ -569,7 +630,12 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     recalculateFromTable: boolean;
   };
 }): Promise<void> {
+  if (!Number.isFinite(params.updates.km) || params.updates.km <= 0 || params.updates.km > 5000) {
+    throw new Error('A quilometragem deve estar entre 1 e 5000 km.');
+  }
+
   const tripTolls = params.allTolls.filter((t) => t.tripId === params.trip.id);
+  const sanitizedExpenses = Math.max(0, roundCurrency(Number(params.updates.companyExpenses || 0)));
 
   let clientBilling = params.trip.clientBilling;
   let aggregatePayment = params.trip.aggregatePayment;
@@ -585,7 +651,7 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
       amount: t.amount,
       reimbursementStatus: t.reimbursementStatus,
     })),
-    companyExpenses: params.updates.companyExpenses,
+    companyExpenses: sanitizedExpenses,
     pricingConfig: params.pricingConfig,
     customOverride: params.updates.customOverride,
   });
@@ -602,55 +668,89 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     customNegotiated = calc.customNegotiatedPricing;
   }
 
-  const grossProfit = Number((clientBilling - aggregatePayment).toFixed(2));
-  const netResult = Number((grossProfit - calc.tollsPaidByCompany - params.updates.companyExpenses).toFixed(2));
+  const grossProfit = roundCurrency(clientBilling - aggregatePayment);
+  const netResult = roundCurrency(grossProfit - calc.tollsPaidByCompany - sanitizedExpenses);
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
 
-  const updatePayload: Record<string, unknown> = {
-    tripDate: params.updates.tripDate,
-    driverId: params.updates.driver.id,
-    driverName: params.updates.driver.name,
-    vehicleCategory: params.updates.vehicleCategory,
-    vehiclePlate: params.updates.vehiclePlate.toUpperCase(),
-    clientId: params.updates.client?.id ? params.updates.client.id : deleteField(),
-    clientName: params.updates.client?.name ? params.updates.client.name : deleteField(),
-    km: params.updates.km,
-    clientBracketLabel,
-    aggregateBracketLabel,
-    clientBilling,
-    aggregatePayment,
-    grossProfit,
-    tollsTotal: calc.tollsTotal,
-    tollsReimbursedByClient: calc.tollsReimbursedByClient,
-    tollsPaidByCompany: calc.tollsPaidByCompany,
-    tollsAdvancedByDriver: calc.tollsAdvancedByDriver,
-    tollsSeparateSettlement: calc.tollsSeparateSettlement,
-    tollsCount: tripTolls.length,
-    companyExpenses: params.updates.companyExpenses,
-    netResult,
-    customNegotiatedPricing: customNegotiated ? true : deleteField(),
-    receiptRef: params.updates.receiptRef?.trim() ? params.updates.receiptRef.trim() : deleteField(),
-    notes: params.updates.notes?.trim() ? params.updates.notes.trim() : deleteField(),
-    pricingSnapshot,
-    updatedAt: serverTimestamp(),
-  };
+  const tripIdx = store.trips.findIndex((t) => t.id === params.trip.id);
+  if (tripIdx >= 0) {
+    const existingTrip = store.trips[tripIdx];
+    const nextTrip: Trip = {
+      ...existingTrip,
+      tripDate: params.updates.tripDate,
+      driverId: params.updates.driver.id,
+      driverName: params.updates.driver.name,
+      vehicleCategory: calc.vehicleCategory,
+      vehiclePlate: params.updates.vehiclePlate.toUpperCase(),
+      km: params.updates.km,
+      clientBracketLabel,
+      aggregateBracketLabel,
+      clientBilling,
+      aggregatePayment,
+      grossProfit,
+      tollsTotal: calc.tollsTotal,
+      tollsReimbursedByClient: calc.tollsReimbursedByClient,
+      tollsPaidByCompany: calc.tollsPaidByCompany,
+      tollsAdvancedByDriver: calc.tollsAdvancedByDriver,
+      tollsSeparateSettlement: calc.tollsSeparateSettlement,
+      tollsCount: tripTolls.length,
+      companyExpenses: sanitizedExpenses,
+      netResult,
+      pricingSnapshot,
+      updatedAt: stamp,
+    };
+    if (params.updates.client?.id) {
+      nextTrip.clientId = params.updates.client.id;
+      nextTrip.clientName = params.updates.client.name;
+    } else {
+      delete nextTrip.clientId;
+      delete nextTrip.clientName;
+    }
+    if (customNegotiated) nextTrip.customNegotiatedPricing = true;
+    else delete nextTrip.customNegotiatedPricing;
 
-  try {
-    await updateDoc(doc(db, 'trips', params.trip.id), updatePayload);
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'trip',
-      entityId: params.trip.id,
-      action: 'update',
-      summary: `Corrigiu viagem ${params.trip.tripNumber} (${params.updates.driver.name}, ${params.updates.km} km, Lucro Bruto R$ ${grossProfit})`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `trips/${params.trip.id}`);
+    if (params.updates.receiptRef?.trim()) nextTrip.receiptRef = params.updates.receiptRef.trim();
+    else delete nextTrip.receiptRef;
+
+    if (params.updates.notes?.trim()) nextTrip.notes = params.updates.notes.trim();
+    else delete nextTrip.notes;
+
+    store.trips[tripIdx] = nextTrip;
   }
+
+  store.tolls = store.tolls.map((toll) => {
+    if (toll.tripId !== params.trip.id) return toll;
+    const nextToll: Toll = {
+      ...toll,
+      driverId: params.updates.driver.id,
+      driverName: params.updates.driver.name,
+      updatedAt: stamp,
+    };
+    if (params.updates.client?.id) {
+      nextToll.clientId = params.updates.client.id;
+      nextToll.clientName = params.updates.client.name;
+    } else {
+      delete nextToll.clientId;
+      delete nextToll.clientName;
+    }
+    return nextToll;
+  });
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'trip',
+    entityId: params.trip.id,
+    action: 'update',
+    summary: `Corrigiu viagem ${params.trip.tripNumber} (${params.updates.driver.name}, ${params.updates.km} km, Lucro Bruto R$ ${grossProfit.toFixed(2)})`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function cancelTrip(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   trip: Trip;
   reason?: string;
@@ -658,28 +758,41 @@ export async function cancelTrip(params: {
   if (params.trip.paymentStatus === 'pago') {
     throw new Error('Esta viagem já foi paga. Estorne o pagamento primeiro antes de cancelá-la.');
   }
+  if (
+    params.trip.clientBillingStatus === 'faturado' ||
+    params.trip.clientBillingStatus === 'recebido' ||
+    Boolean(params.trip.clientInvoiceId)
+  ) {
+    throw new Error(
+      'Esta viagem está vinculada a uma fatura de cliente. Cancele ou estorne a fatura primeiro em Contas a Receber.'
+    );
+  }
   if (params.trip.paymentStatus === 'cancelada') return;
 
-  try {
-    await updateDoc(doc(db, 'trips', params.trip.id), {
+  const store = cloneStore(loadWorkspace());
+  const idx = store.trips.findIndex((t) => t.id === params.trip.id);
+  if (idx >= 0) {
+    store.trips[idx] = {
+      ...store.trips[idx],
       paymentStatus: 'cancelada',
-      updatedAt: serverTimestamp(),
-    });
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'trip',
-      entityId: params.trip.id,
-      action: 'update',
-      summary: `Cancelou viagem ${params.trip.tripNumber}${params.reason ? ` (${params.reason})` : ''}`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `trips/${params.trip.id}`);
+      updatedAt: nowIso(),
+    };
   }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'trip',
+    entityId: params.trip.id,
+    action: 'update',
+    summary: `Cancelou viagem ${params.trip.tripNumber}${params.reason ? ` (${params.reason})` : ''}`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function deleteTripWithTollsAdmin(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   trip: Trip;
   tripTolls: Toll[];
@@ -687,29 +800,69 @@ export async function deleteTripWithTollsAdmin(params: {
   if (params.trip.paymentStatus === 'pago') {
     throw new Error('Não é possível excluir uma viagem já liquidada. Estorne o pagamento primeiro.');
   }
-  try {
-    const batch = writeBatch(db);
-    for (const toll of params.tripTolls) {
-      batch.delete(doc(db, 'tolls', toll.id));
-    }
-    batch.delete(doc(db, 'trips', params.trip.id));
-    await batch.commit();
-
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'trip',
-      entityId: params.trip.id,
-      action: 'delete',
-      summary: `Excluiu viagem ${params.trip.tripNumber} (${params.trip.driverName}, ${params.trip.km} km) e ${params.tripTolls.length} pedágio(s)`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `trips/${params.trip.id}`);
+  if (
+    params.trip.clientBillingStatus === 'faturado' ||
+    params.trip.clientBillingStatus === 'recebido' ||
+    Boolean(params.trip.clientInvoiceId)
+  ) {
+    throw new Error(
+      'Esta viagem está vinculada a uma fatura de cliente. Cancele ou estorne a fatura primeiro em Contas a Receber.'
+    );
   }
+
+  const store = cloneStore(loadWorkspace());
+  const tollIds = new Set(params.tripTolls.map((t) => t.id));
+  store.tolls = store.tolls.filter((t) => t.tripId !== params.trip.id && !tollIds.has(t.id));
+  store.trips = store.trips.filter((t) => t.id !== params.trip.id);
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'trip',
+    entityId: params.trip.id,
+    action: 'delete',
+    summary: `Excluiu viagem ${params.trip.tripNumber} (${params.trip.driverName}, ${params.trip.km} km) e ${params.tripTolls.length} pedágio(s)`,
+  });
+
+  persistWorkspace(store);
+}
+
+function summarizeTollsForTrip(
+  trip: Trip,
+  tollsList: Array<{ amount: number; reimbursementStatus: TollReimbursementStatus }>
+) {
+  let tollsTotal = 0;
+  let tollsReimbursedByClient = 0;
+  let tollsPaidByCompany = 0;
+  let tollsAdvancedByDriver = 0;
+  let tollsSeparateSettlement = 0;
+
+  for (const item of tollsList) {
+    const amt = roundCurrency(Number(item.amount || 0));
+    if (amt <= 0) continue;
+    tollsTotal += amt;
+    if (item.reimbursementStatus === 'reembolsavel_cliente') tollsReimbursedByClient += amt;
+    if (item.reimbursementStatus === 'pago_empresa') tollsPaidByCompany += amt;
+    if (item.reimbursementStatus === 'adiantado_motorista') tollsAdvancedByDriver += amt;
+    if (item.reimbursementStatus === 'acerto_separado') tollsSeparateSettlement += amt;
+  }
+
+  const paidByCompanyRounded = roundCurrency(tollsPaidByCompany);
+  const netResult = roundCurrency(trip.grossProfit - paidByCompanyRounded - trip.companyExpenses);
+
+  return {
+    tollsTotal: roundCurrency(tollsTotal),
+    tollsReimbursedByClient: roundCurrency(tollsReimbursedByClient),
+    tollsPaidByCompany: paidByCompanyRounded,
+    tollsAdvancedByDriver: roundCurrency(tollsAdvancedByDriver),
+    tollsSeparateSettlement: roundCurrency(tollsSeparateSettlement),
+    tollsCount: tollsList.length,
+    netResult,
+  };
 }
 
 export async function addOrUpdateTollAndSyncTrip(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   trip: Trip;
   existingToll?: Toll;
@@ -727,6 +880,11 @@ export async function addOrUpdateTollAndSyncTrip(params: {
     notes?: string;
   };
 }): Promise<string> {
+  const sanitizedAmount = roundCurrency(Number(params.tollInput.amount));
+  if (!Number.isFinite(sanitizedAmount) || sanitizedAmount <= 0) {
+    throw new Error('O valor do pedágio deve ser maior que zero.');
+  }
+
   const tollId = params.existingToll?.id ?? makeId('tol');
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
 
@@ -737,30 +895,17 @@ export async function addOrUpdateTollAndSyncTrip(params: {
       reimbursementStatus: t.reimbursementStatus,
     })),
     {
-      amount: Number(params.tollInput.amount),
+      amount: sanitizedAmount,
       reimbursementStatus: params.tollInput.reimbursementStatus,
     },
   ];
 
-  let tollsTotal = 0;
-  let tollsReimbursedByClient = 0;
-  let tollsPaidByCompany = 0;
-  let tollsAdvancedByDriver = 0;
-  let tollsSeparateSettlement = 0;
+  const tripTollSummary = summarizeTollsForTrip(params.trip, nextTollsList);
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
 
-  for (const item of nextTollsList) {
-    tollsTotal += item.amount;
-    if (item.reimbursementStatus === 'reembolsavel_cliente') tollsReimbursedByClient += item.amount;
-    if (item.reimbursementStatus === 'pago_empresa') tollsPaidByCompany += item.amount;
-    if (item.reimbursementStatus === 'adiantado_motorista') tollsAdvancedByDriver += item.amount;
-    if (item.reimbursementStatus === 'acerto_separado') tollsSeparateSettlement += item.amount;
-  }
-
-  const netResult = Number(
-    (params.trip.grossProfit - tollsPaidByCompany - params.trip.companyExpenses).toFixed(2)
-  );
-
-  const tollPayload = cleanObj({
+  const tollRecord = cleanObj({
+    id: tollId,
     ownerId: params.existingToll?.ownerId ?? params.user.uid,
     authorizedUids: uids,
     tripId: params.trip.id,
@@ -769,7 +914,7 @@ export async function addOrUpdateTollAndSyncTrip(params: {
     driverName: params.trip.driverName,
     clientId: params.trip.clientId || undefined,
     clientName: params.trip.clientName || undefined,
-    amount: Number(params.tollInput.amount),
+    amount: sanitizedAmount,
     highway: params.tollInput.highway?.trim() || undefined,
     plaza: params.tollInput.plaza?.trim() || undefined,
     tollDate: params.tollInput.tollDate,
@@ -779,115 +924,191 @@ export async function addOrUpdateTollAndSyncTrip(params: {
     reimbursementStatus: params.tollInput.reimbursementStatus,
     receiptRef: params.tollInput.receiptRef?.trim() || undefined,
     notes: params.tollInput.notes?.trim() || undefined,
-    updatedAt: serverTimestamp(),
+    createdAt: params.existingToll?.createdAt ?? stamp,
+    updatedAt: stamp,
+  }) as unknown as Toll;
+
+  const tollIdx = store.tolls.findIndex((t) => t.id === tollId);
+  if (tollIdx >= 0) store.tolls[tollIdx] = tollRecord;
+  else store.tolls.push(tollRecord);
+
+  const tripIdx = store.trips.findIndex((t) => t.id === params.trip.id);
+  if (tripIdx >= 0) {
+    store.trips[tripIdx] = {
+      ...store.trips[tripIdx],
+      ...tripTollSummary,
+      updatedAt: stamp,
+    };
+  }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'toll',
+    entityId: tollId,
+    action: params.existingToll ? 'update' : 'create',
+    summary: `${params.existingToll ? 'Atualizou' : 'Lançou'} pedágio R$ ${sanitizedAmount.toFixed(2)} na viagem ${params.trip.tripNumber}`,
   });
 
-  try {
-    const batch = writeBatch(db);
-    const tollRef = doc(db, 'tolls', tollId);
-    if (params.existingToll) {
-      batch.update(tollRef, {
-        amount: tollPayload.amount,
-        highway: tollPayload.highway ?? '',
-        plaza: tollPayload.plaza ?? '',
-        tollDate: tollPayload.tollDate,
-        paidBy: tollPayload.paidBy,
-        paymentMethod: tollPayload.paymentMethod,
-        tagOperator: tollPayload.tagOperator,
-        reimbursementStatus: tollPayload.reimbursementStatus,
-        receiptRef: tollPayload.receiptRef ?? '',
-        notes: tollPayload.notes ?? '',
-        updatedAt: serverTimestamp(),
+  persistWorkspace(store);
+  return tollId;
+}
+
+export async function batchAddTollsAndSyncTrips(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  trips: Trip[];
+  existingTolls: Toll[];
+  items: Array<{
+    tripId: string;
+    amount: number;
+    highway?: string;
+    plaza?: string;
+    tollDate: string;
+    paidBy: Toll['paidBy'];
+    paymentMethod: Toll['paymentMethod'];
+    tagOperator: Toll['tagOperator'];
+    reimbursementStatus: TollReimbursementStatus;
+    receiptRef?: string;
+    notes?: string;
+  }>;
+}): Promise<{ importedCount: number; updatedTripsCount: number }> {
+  const validItems = params.items.filter((it) => {
+    const amt = roundCurrency(Number(it.amount));
+    return Number.isFinite(amt) && amt > 0;
+  });
+  if (validItems.length === 0) {
+    throw new Error('Nenhum pedágio válido para importar.');
+  }
+
+  const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const tripMap = new Map(params.trips.map((t) => [t.id, t]));
+  const itemsByTrip = new Map<string, typeof validItems>();
+
+  for (const item of validItems) {
+    if (!tripMap.has(item.tripId)) continue;
+    const list = itemsByTrip.get(item.tripId) ?? [];
+    list.push(item);
+    itemsByTrip.set(item.tripId, list);
+  }
+
+  if (itemsByTrip.size === 0) {
+    throw new Error('Nenhuma viagem válida vinculada aos pedágios selecionados.');
+  }
+
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  let importedCount = 0;
+
+  for (const [tripId, tripItems] of itemsByTrip.entries()) {
+    const trip = tripMap.get(tripId)!;
+    const existingForTrip = store.tolls.filter((t) => t.tripId === tripId);
+    const combinedList: Array<{ amount: number; reimbursementStatus: TollReimbursementStatus }> = [
+      ...existingForTrip.map((t) => ({
+        amount: t.amount,
+        reimbursementStatus: t.reimbursementStatus,
+      })),
+    ];
+
+    for (const item of tripItems) {
+      const sanitizedAmount = roundCurrency(Number(item.amount));
+      const tollId = makeId('tol');
+      const tollRecord = cleanObj({
+        id: tollId,
+        ownerId: params.user.uid,
+        authorizedUids: uids,
+        tripId: trip.id,
+        tripNumber: trip.tripNumber,
+        driverId: trip.driverId,
+        driverName: trip.driverName,
+        clientId: trip.clientId || undefined,
+        clientName: trip.clientName || undefined,
+        amount: sanitizedAmount,
+        highway: item.highway?.trim() || undefined,
+        plaza: item.plaza?.trim() || undefined,
+        tollDate: item.tollDate,
+        paidBy: item.paidBy,
+        paymentMethod: item.paymentMethod,
+        tagOperator: item.tagOperator,
+        reimbursementStatus: item.reimbursementStatus,
+        receiptRef: item.receiptRef?.trim() || undefined,
+        notes: item.notes?.trim() || undefined,
+        createdAt: stamp,
+        updatedAt: stamp,
+      }) as unknown as Toll;
+      store.tolls.push(tollRecord);
+      combinedList.push({
+        amount: sanitizedAmount,
+        reimbursementStatus: item.reimbursementStatus,
       });
-    } else {
-      batch.set(tollRef, { ...tollPayload, createdAt: serverTimestamp() });
+      importedCount++;
     }
 
-    batch.update(doc(db, 'trips', params.trip.id), {
-      tollsTotal: Number(tollsTotal.toFixed(2)),
-      tollsReimbursedByClient: Number(tollsReimbursedByClient.toFixed(2)),
-      tollsPaidByCompany: Number(tollsPaidByCompany.toFixed(2)),
-      tollsAdvancedByDriver: Number(tollsAdvancedByDriver.toFixed(2)),
-      tollsSeparateSettlement: Number(tollsSeparateSettlement.toFixed(2)),
-      tollsCount: nextTollsList.length,
-      netResult,
-      updatedAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-
-    await logAudit({
-      user: params.user,
-      authorizedUids: uids,
-      entityType: 'toll',
-      entityId: tollId,
-      action: params.existingToll ? 'update' : 'create',
-      summary: `${params.existingToll ? 'Atualizou' : 'Lançou'} pedágio R$ ${Number(params.tollInput.amount).toFixed(2)} na viagem ${params.trip.tripNumber}`,
-    });
-
-    return tollId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `tolls/${tollId}`);
+    const summary = summarizeTollsForTrip(trip, combinedList);
+    const tripIdx = store.trips.findIndex((t) => t.id === trip.id);
+    if (tripIdx >= 0) {
+      store.trips[tripIdx] = {
+        ...store.trips[tripIdx],
+        ...summary,
+        updatedAt: stamp,
+      };
+    }
   }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'toll',
+    entityId: 'bulk_import',
+    action: 'create',
+    summary: `Importou em lote ${importedCount} pedágio(s) em ${itemsByTrip.size} viagem(ns)`,
+  });
+
+  persistWorkspace(store);
+  return { importedCount, updatedTripsCount: itemsByTrip.size };
 }
 
 export async function deleteTollAndSyncTrip(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   toll: Toll;
   trip: Trip;
   allTollsForTrip: Toll[];
 }): Promise<void> {
   const remaining = params.allTollsForTrip.filter((t) => t.id !== params.toll.id);
-  let tollsTotal = 0;
-  let tollsReimbursedByClient = 0;
-  let tollsPaidByCompany = 0;
-  let tollsAdvancedByDriver = 0;
-  let tollsSeparateSettlement = 0;
-
-  for (const item of remaining) {
-    tollsTotal += item.amount;
-    if (item.reimbursementStatus === 'reembolsavel_cliente') tollsReimbursedByClient += item.amount;
-    if (item.reimbursementStatus === 'pago_empresa') tollsPaidByCompany += item.amount;
-    if (item.reimbursementStatus === 'adiantado_motorista') tollsAdvancedByDriver += item.amount;
-    if (item.reimbursementStatus === 'acerto_separado') tollsSeparateSettlement += item.amount;
-  }
-
-  const netResult = Number(
-    (params.trip.grossProfit - tollsPaidByCompany - params.trip.companyExpenses).toFixed(2)
+  const summary = summarizeTollsForTrip(
+    params.trip,
+    remaining.map((t) => ({ amount: t.amount, reimbursementStatus: t.reimbursementStatus }))
   );
 
-  try {
-    const batch = writeBatch(db);
-    batch.delete(doc(db, 'tolls', params.toll.id));
-    batch.update(doc(db, 'trips', params.trip.id), {
-      tollsTotal: Number(tollsTotal.toFixed(2)),
-      tollsReimbursedByClient: Number(tollsReimbursedByClient.toFixed(2)),
-      tollsPaidByCompany: Number(tollsPaidByCompany.toFixed(2)),
-      tollsAdvancedByDriver: Number(tollsAdvancedByDriver.toFixed(2)),
-      tollsSeparateSettlement: Number(tollsSeparateSettlement.toFixed(2)),
-      tollsCount: remaining.length,
-      netResult,
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  store.tolls = store.tolls.filter((t) => t.id !== params.toll.id);
 
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'toll',
-      entityId: params.toll.id,
-      action: 'delete',
-      summary: `Removeu pedágio R$ ${params.toll.amount.toFixed(2)} da viagem ${params.trip.tripNumber}`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `tolls/${params.toll.id}`);
+  const tripIdx = store.trips.findIndex((t) => t.id === params.trip.id);
+  if (tripIdx >= 0) {
+    store.trips[tripIdx] = {
+      ...store.trips[tripIdx],
+      ...summary,
+      updatedAt: stamp,
+    };
   }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'toll',
+    entityId: params.toll.id,
+    action: 'delete',
+    summary: `Removeu pedágio R$ ${params.toll.amount.toFixed(2)} da viagem ${params.trip.tripNumber}`,
+  });
+
+  persistWorkspace(store);
 }
 
-// --- Payments Settlement (Prevents Duplicate Payments) ---
+// --- Payments Settlement ---
 export async function settleDriverPayments(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   driver: Driver;
   selectedTrips: Trip[];
@@ -897,7 +1118,6 @@ export async function settleDriverPayments(params: {
   receiptRef?: string;
   notes?: string;
 }): Promise<string> {
-  // Double check no selected trip is already paid
   const alreadyPaid = params.selectedTrips.find((t) => t.paymentStatus === 'pago' || t.paymentId);
   if (alreadyPaid) {
     throw new Error(`A viagem ${alreadyPaid.tripNumber} já foi paga e não pode ser liquidada novamente.`);
@@ -908,17 +1128,19 @@ export async function settleDriverPayments(params: {
 
   const paymentId = makeId('pay');
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const stamp = nowIso();
 
-  const tripsAmount = Number(
-    params.selectedTrips.reduce((sum, t) => sum + t.aggregatePayment, 0).toFixed(2)
+  const tripsAmount = roundCurrency(
+    params.selectedTrips.reduce((sum, t) => sum + t.aggregatePayment, 0)
   );
-  const tollReimbursementAmount = Number(
-    params.selectedTrips.reduce((sum, t) => sum + t.tollsAdvancedByDriver, 0).toFixed(2)
+  const tollReimbursementAmount = roundCurrency(
+    params.selectedTrips.reduce((sum, t) => sum + t.tollsAdvancedByDriver, 0)
   );
-  const adjustmentsAmount = Number(params.adjustmentsAmount || 0);
-  const totalPaid = Number((tripsAmount + tollReimbursementAmount + adjustmentsAmount).toFixed(2));
+  const adjustmentsAmount = roundCurrency(Number(params.adjustmentsAmount || 0));
+  const totalPaid = roundCurrency(tripsAmount + tollReimbursementAmount + adjustmentsAmount);
 
-  const paymentDoc = cleanObj({
+  const paymentRecord = cleanObj({
+    id: paymentId,
     ownerId: params.user.uid,
     authorizedUids: uids,
     driverId: params.driver.id,
@@ -933,40 +1155,36 @@ export async function settleDriverPayments(params: {
     receiptRef: params.receiptRef?.trim() || undefined,
     notes: params.notes?.trim() || undefined,
     status: 'confirmado',
-    createdBy: params.user.email || 'Financeiro',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdBy: params.user.displayName || 'Financeiro',
+    createdAt: stamp,
+    updatedAt: stamp,
+  }) as unknown as Payment;
+
+  const store = cloneStore(loadWorkspace());
+  store.payments.push(paymentRecord);
+
+  const selectedIds = new Set(params.selectedTrips.map((t) => t.id));
+  store.trips = store.trips.map((trip) =>
+    selectedIds.has(trip.id)
+      ? { ...trip, paymentStatus: 'pago', paymentId, updatedAt: stamp }
+      : trip
+  );
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'payment',
+    entityId: paymentId,
+    action: 'payment_settle',
+    summary: `Registrou pagamento R$ ${totalPaid.toFixed(2)} para ${params.driver.name} (${params.selectedTrips.length} viagens via ${params.paymentMethod})`,
   });
 
-  try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'payments', paymentId), paymentDoc);
-    for (const trip of params.selectedTrips) {
-      batch.update(doc(db, 'trips', trip.id), {
-        paymentStatus: 'pago',
-        paymentId,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-
-    await logAudit({
-      user: params.user,
-      authorizedUids: uids,
-      entityType: 'payment',
-      entityId: paymentId,
-      action: 'payment_settle',
-      summary: `Registrou pagamento R$ ${totalPaid.toFixed(2)} para ${params.driver.name} (${params.selectedTrips.length} viagens via ${params.paymentMethod})`,
-    });
-
-    return paymentId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `payments/${paymentId}`);
-  }
+  persistWorkspace(store);
+  return paymentId;
 }
 
 export async function reverseDriverPayment(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   payment: Payment;
 }): Promise<void> {
@@ -974,37 +1192,40 @@ export async function reverseDriverPayment(params: {
     throw new Error('Este pagamento já foi estornado.');
   }
 
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'payments', params.payment.id), {
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  const payIdx = store.payments.findIndex((p) => p.id === params.payment.id);
+  if (payIdx >= 0) {
+    store.payments[payIdx] = {
+      ...store.payments[payIdx],
       status: 'estornado',
-      updatedAt: serverTimestamp(),
-    });
-    for (const tripId of params.payment.tripIds) {
-      batch.update(doc(db, 'trips', tripId), {
-        paymentStatus: 'pendente',
-        paymentId: deleteField(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'payment',
-      entityId: params.payment.id,
-      action: 'update',
-      summary: `Estornou pagamento R$ ${params.payment.totalPaid.toFixed(2)} de ${params.payment.driverName} (${params.payment.tripIds.length} viagens retornaram para Pendente)`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `payments/${params.payment.id}`);
+      updatedAt: stamp,
+    };
   }
+
+  const tripIds = new Set(params.payment.tripIds);
+  store.trips = store.trips.map((trip) => {
+    if (!tripIds.has(trip.id)) return trip;
+    const next = { ...trip, paymentStatus: 'pendente' as const, updatedAt: stamp };
+    delete next.paymentId;
+    return next;
+  });
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'payment',
+    entityId: params.payment.id,
+    action: 'update',
+    summary: `Estornou pagamento R$ ${params.payment.totalPaid.toFixed(2)} de ${params.payment.driverName} (${params.payment.tripIds.length} viagens retornaram para Pendente)`,
+  });
+
+  persistWorkspace(store);
 }
 
 // --- Client Receivables / Invoices ---
 export async function createClientInvoice(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   invoiceNumber: string;
   client?: Client | null;
@@ -1036,19 +1257,21 @@ export async function createClientInvoice(params: {
 
   const invoiceId = makeId('inv');
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const stamp = nowIso();
 
-  const freightAmount = Number(
-    params.selectedTrips.reduce((sum, t) => sum + t.clientBilling, 0).toFixed(2)
+  const freightAmount = roundCurrency(
+    params.selectedTrips.reduce((sum, t) => sum + t.clientBilling, 0)
   );
-  const reimbursableTollsAmount = Number(
-    params.selectedTrips.reduce((sum, t) => sum + t.tollsReimbursedByClient, 0).toFixed(2)
+  const reimbursableTollsAmount = roundCurrency(
+    params.selectedTrips.reduce((sum, t) => sum + t.tollsReimbursedByClient, 0)
   );
-  const adjustmentsAmount = Number(params.adjustmentsAmount || 0);
-  const totalBilled = Number(
-    Math.max(0, freightAmount + reimbursableTollsAmount + adjustmentsAmount).toFixed(2)
+  const adjustmentsAmount = roundCurrency(Number(params.adjustmentsAmount || 0));
+  const totalBilled = roundCurrency(
+    Math.max(0, freightAmount + reimbursableTollsAmount + adjustmentsAmount)
   );
 
-  const invoiceDoc = cleanObj({
+  const invoiceRecord = cleanObj({
+    id: invoiceId,
     ownerId: params.user.uid,
     authorizedUids: uids,
     invoiceNumber: cleanNumber,
@@ -1063,41 +1286,42 @@ export async function createClientInvoice(params: {
     dueDate: params.dueDate,
     notes: params.notes?.trim() || undefined,
     status: 'aberta',
-    createdBy: params.user.email || 'Financeiro',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdBy: params.user.displayName || 'Financeiro',
+    createdAt: stamp,
+    updatedAt: stamp,
+  }) as unknown as ClientInvoice;
+
+  const store = cloneStore(loadWorkspace());
+  store.clientInvoices.push(invoiceRecord);
+
+  const selectedIds = new Set(params.selectedTrips.map((t) => t.id));
+  store.trips = store.trips.map((trip) =>
+    selectedIds.has(trip.id)
+      ? {
+          ...trip,
+          clientBillingStatus: 'faturado',
+          clientInvoiceId: invoiceId,
+          clientInvoiceNumber: cleanNumber,
+          updatedAt: stamp,
+        }
+      : trip
+  );
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'client_invoice',
+    entityId: invoiceId,
+    action: 'create',
+    summary: `Emitiu fatura ${cleanNumber} para ${params.clientName.trim()} no valor de R$ ${totalBilled.toFixed(2)} (${params.selectedTrips.length} viagens)`,
   });
 
-  try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'clientInvoices', invoiceId), invoiceDoc);
-    for (const trip of params.selectedTrips) {
-      batch.update(doc(db, 'trips', trip.id), {
-        clientBillingStatus: 'faturado',
-        clientInvoiceId: invoiceId,
-        clientInvoiceNumber: cleanNumber,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-
-    await logAudit({
-      user: params.user,
-      authorizedUids: uids,
-      entityType: 'client_invoice',
-      entityId: invoiceId,
-      action: 'create',
-      summary: `Emitiu fatura ${cleanNumber} para ${params.clientName.trim()} no valor de R$ ${totalBilled.toFixed(2)} (${params.selectedTrips.length} viagens)`,
-    });
-
-    return invoiceId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `clientInvoices/${invoiceId}`);
-  }
+  persistWorkspace(store);
+  return invoiceId;
 }
 
 export async function markClientInvoiceReceived(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   invoice: ClientInvoice;
   paidDate: string;
@@ -1109,39 +1333,45 @@ export async function markClientInvoiceReceived(params: {
     throw new Error('Somente faturas em aberto podem ser baixadas como recebidas.');
   }
 
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'clientInvoices', params.invoice.id), {
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  const invIdx = store.clientInvoices.findIndex((inv) => inv.id === params.invoice.id);
+  if (invIdx >= 0) {
+    const nextInv: ClientInvoice = {
+      ...store.clientInvoices[invIdx],
       status: 'recebida',
       paidDate: params.paidDate,
       paymentMethod: params.paymentMethod,
-      receiptRef: params.receiptRef?.trim() ? params.receiptRef.trim() : deleteField(),
-      notes: params.notes?.trim() ? params.notes.trim() : deleteField(),
-      updatedAt: serverTimestamp(),
-    });
-    for (const tripId of params.invoice.tripIds) {
-      batch.update(doc(db, 'trips', tripId), {
-        clientBillingStatus: 'recebido',
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'client_invoice',
-      entityId: params.invoice.id,
-      action: 'payment_settle',
-      summary: `Recebeu fatura ${params.invoice.invoiceNumber} de ${params.invoice.clientName} (R$ ${params.invoice.totalBilled.toFixed(2)} via ${params.paymentMethod})`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `clientInvoices/${params.invoice.id}`);
+      updatedAt: stamp,
+    };
+    if (params.receiptRef?.trim()) nextInv.receiptRef = params.receiptRef.trim();
+    else delete nextInv.receiptRef;
+    if (params.notes?.trim()) nextInv.notes = params.notes.trim();
+    else delete nextInv.notes;
+    store.clientInvoices[invIdx] = nextInv;
   }
+
+  const tripIds = new Set(params.invoice.tripIds);
+  store.trips = store.trips.map((trip) =>
+    tripIds.has(trip.id)
+      ? { ...trip, clientBillingStatus: 'recebido', updatedAt: stamp }
+      : trip
+  );
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'client_invoice',
+    entityId: params.invoice.id,
+    action: 'payment_settle',
+    summary: `Recebeu fatura ${params.invoice.invoiceNumber} de ${params.invoice.clientName} (R$ ${params.invoice.totalBilled.toFixed(2)} via ${params.paymentMethod})`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function cancelClientInvoice(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   invoice: ClientInvoice;
 }): Promise<void> {
@@ -1149,38 +1379,41 @@ export async function cancelClientInvoice(params: {
     throw new Error('Esta fatura já foi cancelada.');
   }
 
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'clientInvoices', params.invoice.id), {
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  const invIdx = store.clientInvoices.findIndex((inv) => inv.id === params.invoice.id);
+  if (invIdx >= 0) {
+    store.clientInvoices[invIdx] = {
+      ...store.clientInvoices[invIdx],
       status: 'cancelada',
-      updatedAt: serverTimestamp(),
-    });
-    for (const tripId of params.invoice.tripIds) {
-      batch.update(doc(db, 'trips', tripId), {
-        clientBillingStatus: 'a_faturar',
-        clientInvoiceId: deleteField(),
-        clientInvoiceNumber: deleteField(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'client_invoice',
-      entityId: params.invoice.id,
-      action: 'update',
-      summary: `Cancelou/estornou fatura ${params.invoice.invoiceNumber} (${params.invoice.clientName}) e retornou ${params.invoice.tripIds.length} viagem(ns) para A Faturar`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `clientInvoices/${params.invoice.id}`);
+      updatedAt: stamp,
+    };
   }
+
+  const tripIds = new Set(params.invoice.tripIds);
+  store.trips = store.trips.map((trip) => {
+    if (!tripIds.has(trip.id)) return trip;
+    const next = { ...trip, clientBillingStatus: 'a_faturar' as const, updatedAt: stamp };
+    delete next.clientInvoiceId;
+    delete next.clientInvoiceNumber;
+    return next;
+  });
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'client_invoice',
+    entityId: params.invoice.id,
+    action: 'update',
+    summary: `Cancelou/estornou fatura ${params.invoice.invoiceNumber} (${params.invoice.clientName}) e retornou ${params.invoice.tripIds.length} viagem(ns) para A Faturar`,
+  });
+
+  persistWorkspace(store);
 }
 
 // --- Admin: Vehicle Categories, Clients, Drivers, Pricing Tables, Users, Settings ---
 export async function saveVehicleCategory(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   code: string;
   label: string;
@@ -1189,38 +1422,38 @@ export async function saveVehicleCategory(params: {
   const cleanCode = params.code.trim().toUpperCase();
   const catId = `cat_${cleanCode.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}_${Date.now().toString(36)}`;
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const stamp = nowIso();
 
-  try {
-    await setDoc(
-      doc(db, 'vehicleCategories', catId),
-      cleanObj({
-        ownerId: params.user.uid,
-        authorizedUids: uids,
-        code: cleanCode,
-        label: params.label.trim(),
-        description: params.description?.trim() || undefined,
-        isOfficial: false,
-        active: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-    await logAudit({
-      user: params.user,
-      authorizedUids: uids,
-      entityType: 'vehicle_category',
-      entityId: catId,
-      action: 'create',
-      summary: `Cadastrou nova categoria de veículo: ${cleanCode}`,
-    });
-    return catId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `vehicleCategories/${catId}`);
-  }
+  const store = cloneStore(loadWorkspace());
+  const catRecord = cleanObj({
+    id: catId,
+    ownerId: params.user.uid,
+    authorizedUids: uids,
+    code: cleanCode,
+    label: params.label.trim(),
+    description: params.description?.trim() || undefined,
+    isOfficial: false,
+    active: true,
+    createdAt: stamp,
+    updatedAt: stamp,
+  }) as unknown as VehicleCategory;
+  store.categories.push(catRecord);
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'vehicle_category',
+    entityId: catId,
+    action: 'create',
+    summary: `Cadastrou nova categoria de veículo: ${cleanCode}`,
+  });
+
+  persistWorkspace(store);
+  return catId;
 }
 
 export async function updateVehicleCategory(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   category: VehicleCategory;
   updates: {
@@ -1229,127 +1462,132 @@ export async function updateVehicleCategory(params: {
     active: boolean;
   };
 }): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'vehicleCategories', params.category.id), {
+  const store = cloneStore(loadWorkspace());
+  const idx = store.categories.findIndex((c) => c.id === params.category.id);
+  if (idx >= 0) {
+    const nextCat: VehicleCategory = {
+      ...store.categories[idx],
       label: params.updates.label.trim(),
-      description: params.updates.description?.trim()
-        ? params.updates.description.trim()
-        : deleteField(),
       active: params.updates.active,
-      updatedAt: serverTimestamp(),
-    });
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'vehicle_category',
-      entityId: params.category.id,
-      action: 'update',
-      summary: `Atualizou categoria ${params.category.code} (${params.updates.active ? 'Ativa' : 'Inativa'})`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `vehicleCategories/${params.category.id}`);
+      updatedAt: nowIso(),
+    };
+    if (params.updates.description?.trim()) nextCat.description = params.updates.description.trim();
+    else delete nextCat.description;
+    store.categories[idx] = nextCat;
   }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'vehicle_category',
+    entityId: params.category.id,
+    action: 'update',
+    summary: `Atualizou categoria ${params.category.code} (${params.updates.active ? 'Ativa' : 'Inativa'})`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function deleteVehicleCategoryAdmin(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   category: VehicleCategory;
 }): Promise<void> {
   if (params.category.isOfficial) {
     throw new Error('Categorias oficiais não podem ser excluídas.');
   }
-  try {
-    await deleteDoc(doc(db, 'vehicleCategories', params.category.id));
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'vehicle_category',
-      entityId: params.category.id,
-      action: 'delete',
-      summary: `Excluiu categoria personalizada ${params.category.code}`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `vehicleCategories/${params.category.id}`);
-  }
+  const store = cloneStore(loadWorkspace());
+  store.categories = store.categories.filter((c) => c.id !== params.category.id);
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'vehicle_category',
+    entityId: params.category.id,
+    action: 'delete',
+    summary: `Excluiu categoria personalizada ${params.category.code}`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function deleteClientAdmin(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   client: Client;
 }): Promise<void> {
-  try {
-    await deleteDoc(doc(db, 'clients', params.client.id));
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'client',
-      entityId: params.client.id,
-      action: 'delete',
-      summary: `Excluiu cliente ${params.client.name}`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `clients/${params.client.id}`);
-  }
+  const store = cloneStore(loadWorkspace());
+  store.clients = store.clients.filter((c) => c.id !== params.client.id);
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'client',
+    entityId: params.client.id,
+    action: 'delete',
+    summary: `Excluiu cliente ${params.client.name}`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function deleteDriverWithPIIAdmin(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   driver: Driver;
 }): Promise<void> {
-  try {
-    const batch = writeBatch(db);
-    batch.delete(doc(db, 'drivers', params.driver.id, 'private', 'pii'));
-    batch.delete(doc(db, 'drivers', params.driver.id));
-    await batch.commit();
+  const store = cloneStore(loadWorkspace());
+  store.drivers = store.drivers.filter((d) => d.id !== params.driver.id);
+  delete store.driverPii[params.driver.id];
 
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'driver',
-      entityId: params.driver.id,
-      action: 'delete',
-      summary: `Excluiu cadastro do motorista ${params.driver.name}`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `drivers/${params.driver.id}`);
-  }
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'driver',
+    entityId: params.driver.id,
+    action: 'delete',
+    summary: `Excluiu cadastro do motorista ${params.driver.name}`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function savePricingTable(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   tableDoc: PricingTableDoc;
   aggregateBrackets: PricingTableDoc['aggregateBrackets'];
   clientBrackets: PricingTableDoc['clientBrackets'];
 }): Promise<void> {
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
-  try {
-    await updateDoc(doc(db, 'pricingTables', params.tableDoc.id), {
+  const store = cloneStore(loadWorkspace());
+  const idx = store.pricingTables.findIndex((p) => p.id === params.tableDoc.id);
+  if (idx >= 0) {
+    store.pricingTables[idx] = {
+      ...store.pricingTables[idx],
       version: params.tableDoc.version + 1,
       aggregateBrackets: params.aggregateBrackets,
       clientBrackets: params.clientBrackets,
-      updatedBy: params.user.email || 'Admin',
+      updatedBy: params.user.displayName || 'Admin',
       authorizedUids: uids,
-      updatedAt: serverTimestamp(),
-    });
-    await logAudit({
-      user: params.user,
-      authorizedUids: uids,
-      entityType: 'pricing_table',
-      entityId: params.tableDoc.id,
-      action: 'update',
-      summary: `Atualizou tabelas de preços para versão ${params.tableDoc.version + 1} (viagens antigas preservam snapshot)`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `pricingTables/${params.tableDoc.id}`);
+      updatedAt: nowIso(),
+    };
   }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'pricing_table',
+    entityId: params.tableDoc.id,
+    action: 'update',
+    summary: `Atualizou tabelas de preços para versão ${params.tableDoc.version + 1} (viagens antigas preservam snapshot)`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function updateAppSettings(params: {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   settings: AppSettings;
   updates: {
@@ -1358,70 +1596,62 @@ export async function updateAppSettings(params: {
     requireConfirmationBeforeSave: boolean;
   };
 }): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'appSettings', params.settings.id), {
+  const store = cloneStore(loadWorkspace());
+  const idx = store.settingsList.findIndex((s) => s.id === params.settings.id);
+  if (idx >= 0) {
+    store.settingsList[idx] = {
+      ...store.settingsList[idx],
       companyName: params.updates.companyName.trim(),
       defaultTollRule: params.updates.defaultTollRule,
       requireConfirmationBeforeSave: params.updates.requireConfirmationBeforeSave,
-      updatedAt: serverTimestamp(),
-    });
-    await logAudit({
-      user: params.user,
-      authorizedUids: params.authorizedUids,
-      entityType: 'settings',
-      entityId: params.settings.id,
-      action: 'update',
-      summary: `Atualizou configurações operacionais (regra padrão de pedágio: ${params.updates.defaultTollRule})`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `appSettings/${params.settings.id}`);
+      updatedAt: nowIso(),
+    };
   }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'settings',
+    entityId: params.settings.id,
+    action: 'update',
+    summary: `Atualizou configurações operacionais (regra padrão de pedágio: ${params.updates.defaultTollRule})`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function updateUserAccess(params: {
-  actor: User;
+  actor: AppSessionUser;
   authorizedUids: string[];
   targetUser: UserProfile;
   role: UserRole;
   status: RecordStatus;
 }): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'users', params.targetUser.uid), {
+  const store = cloneStore(loadWorkspace());
+  const idx = store.usersList.findIndex((u) => u.uid === params.targetUser.uid);
+  if (idx >= 0) {
+    store.usersList[idx] = {
+      ...store.usersList[idx],
       role: params.role,
       status: params.status,
-      updatedAt: serverTimestamp(),
-    });
-    if (params.role === 'admin' && params.status === 'ativo') {
-      const adminSnap = await getDoc(doc(db, 'admins', params.targetUser.uid));
-      if (!adminSnap.exists()) {
-        await setDoc(doc(db, 'admins', params.targetUser.uid), {
-          uid: params.targetUser.uid,
-          email: params.targetUser.email,
-          grantedBy: params.actor.uid,
-          createdAt: serverTimestamp(),
-        });
-      }
-    } else if (!isRootAdminEmail(params.targetUser.email)) {
-      const adminSnap = await getDoc(doc(db, 'admins', params.targetUser.uid));
-      if (adminSnap.exists()) {
-        await deleteDoc(doc(db, 'admins', params.targetUser.uid));
-      }
-    }
-    await logAudit({
-      user: params.actor,
-      authorizedUids: params.authorizedUids,
-      entityType: 'user',
-      entityId: params.targetUser.uid,
-      action: 'update',
-      summary: `Alterou acesso de ${params.targetUser.email} para ${params.role} (${params.status})`,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${params.targetUser.uid}`);
+      updatedAt: nowIso(),
+    };
   }
+
+  appendAuditEntry(store, {
+    user: params.actor,
+    authorizedUids: params.authorizedUids,
+    entityType: 'user',
+    entityId: params.targetUser.uid,
+    action: 'update',
+    summary: `Alterou acesso de ${params.targetUser.displayName || params.targetUser.uid} para ${params.role} (${params.status})`,
+  });
+
+  persistWorkspace(store);
 }
 
 export async function syncTeamAuthorizedUids(params: {
-  user: User;
+  user: AppSessionUser;
   teamUids: string[];
   drivers: Driver[];
   clients: Client[];
@@ -1434,40 +1664,35 @@ export async function syncTeamAuthorizedUids(params: {
   clientInvoices: ClientInvoice[];
 }): Promise<number> {
   const uids = Array.from(new Set([params.user.uid, ...params.teamUids])).slice(0, 25);
-  const targets: Array<{ col: string; id: string }> = [
-    ...params.drivers.map((d) => ({ col: 'drivers', id: d.id })),
-    ...params.clients.map((c) => ({ col: 'clients', id: c.id })),
-    ...params.categories.map((c) => ({ col: 'vehicleCategories', id: c.id })),
-    ...params.pricingTables.map((p) => ({ col: 'pricingTables', id: p.id })),
-    ...params.settingsList.map((s) => ({ col: 'appSettings', id: s.id })),
-    ...params.trips.map((t) => ({ col: 'trips', id: t.id })),
-    ...params.tolls.map((tl) => ({ col: 'tolls', id: tl.id })),
-    ...params.payments.map((py) => ({ col: 'payments', id: py.id })),
-    ...params.clientInvoices.map((inv) => ({ col: 'clientInvoices', id: inv.id })),
-  ];
-
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
   let updated = 0;
-  for (let i = 0; i < targets.length; i += 400) {
-    const slice = targets.slice(i, i + 400);
-    const batch = writeBatch(db);
-    for (const item of slice) {
-      batch.update(doc(db, item.col, item.id), {
-        authorizedUids: uids,
-        updatedAt: serverTimestamp(),
-      });
-      updated++;
-    }
-    await batch.commit();
-  }
 
-  await logAudit({
+  const stampList = <T extends { authorizedUids: string[]; updatedAt?: unknown }>(items: T[]) =>
+    items.map((item) => {
+      updated++;
+      return { ...item, authorizedUids: uids, updatedAt: stamp };
+    });
+
+  store.drivers = stampList(store.drivers);
+  store.clients = stampList(store.clients);
+  store.categories = stampList(store.categories);
+  store.pricingTables = stampList(store.pricingTables);
+  store.settingsList = stampList(store.settingsList);
+  store.trips = stampList(store.trips);
+  store.tolls = stampList(store.tolls);
+  store.payments = stampList(store.payments);
+  store.clientInvoices = stampList(store.clientInvoices);
+
+  appendAuditEntry(store, {
     user: params.user,
     authorizedUids: uids,
     entityType: 'settings',
     entityId: 'team_sync',
     action: 'update',
-    summary: `Sincronizou permissões de equipe para ${uids.length} usuário(s) em ${updated} registro(s)`,
+    summary: `Sincronizou permissões para ${uids.length} usuário(s) em ${updated} registro(s)`,
   });
 
+  persistWorkspace(store);
   return updated;
 }

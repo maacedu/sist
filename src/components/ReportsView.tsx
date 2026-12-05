@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { FileSpreadsheet, FileText } from 'lucide-react';
+import { FileSpreadsheet, FileText, RotateCcw } from 'lucide-react';
 import {
   buildReportData,
   exportReportToExcel,
@@ -46,13 +46,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     });
   }, [trips, dateFrom, dateTo]);
 
+  const canceledTripIds = useMemo(() => {
+    return new Set(trips.filter((t) => t.paymentStatus === 'cancelada').map((t) => t.id));
+  }, [trips]);
+
   const filteredTolls = useMemo(() => {
     return tolls.filter((t) => {
+      if (canceledTripIds.has(t.tripId)) return false;
       if (dateFrom && t.tollDate < dateFrom) return false;
       if (dateTo && t.tollDate > dateTo) return false;
       return true;
     });
-  }, [tolls, dateFrom, dateTo]);
+  }, [tolls, canceledTripIds, dateFrom, dateTo]);
 
   const filteredPayments = useMemo(() => {
     return payments.filter((p) => {
@@ -116,6 +121,19 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 className="ios-input mt-1 py-2 font-mono text-xs"
               />
             </div>
+            {(dateFrom || dateTo) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFrom('');
+                  setDateTo('');
+                }}
+                className="ios-btn-secondary py-2"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Limpar
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2">

@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { Download, Share2, WifiOff, X } from 'lucide-react';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
 export const PWAInstallButton: React.FC = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  useEscapeKey(showIOSGuide, () => setShowIOSGuide(false));
 
   if (isInstalled) {
     return null;
@@ -34,6 +36,9 @@ export const PWAInstallButton: React.FC = () => {
         {showIOSGuide && (
           <div className="ios-modal-backdrop" onClick={() => setShowIOSGuide(false)}>
             <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Instalar no iPhone ou iPad"
               className="ios-modal-sheet max-w-sm"
               onClick={(e) => e.stopPropagation()}
             >

@@ -14,15 +14,16 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
 import {
   calculateTripFinancials,
   formatBRL,
   type OfficialPricingConfig,
   type TollReimbursementStatus,
 } from '../lib/pricing';
+import { getLocalIsoDate } from '../lib/date';
 import { createTripWithTolls, makeId } from '../lib/dataService';
 import type {
+  AppSessionUser,
   AppSettings,
   Client,
   Driver,
@@ -36,7 +37,7 @@ import type {
 } from '../types';
 
 interface AIAssistantViewProps {
-  user: User;
+  user: AppSessionUser;
   authorizedUids: string[];
   drivers: Driver[];
   clients: Client[];
@@ -158,7 +159,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   );
 
   const todaySummary = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalIsoDate();
     const todayTrips = trips.filter((t) => t.tripDate === today && t.paymentStatus !== 'cancelada');
     return {
       count: todayTrips.length,
@@ -180,7 +181,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
 
     try {
       const token = await user.getIdToken();
-      const todayDate = new Date().toISOString().slice(0, 10);
+      const todayDate = getLocalIsoDate();
 
       const response = await fetch('/api/ai/parse-trips', {
         method: 'POST',
@@ -436,7 +437,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   };
 
   const openManualDraft = (driver: Driver | null, kmValue = 100, categoryOverride?: string) => {
-    const todayDate = new Date().toISOString().slice(0, 10);
+    const todayDate = getLocalIsoDate();
     const chosenCat = categoryOverride || driver?.defaultVehicleCategory || 'VAN';
     const matchingVehicle = driver?.vehicles.find(
       (v) => v.category.toUpperCase() === chosenCat.toUpperCase()
