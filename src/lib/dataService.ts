@@ -30,7 +30,8 @@ import type {
 } from '../types';
 
 export const ROOT_ADMIN_EMAIL = 'elnathan.transportes@gmail.com';
-const STORAGE_KEY = 'elnathan_local_workspace_v1';
+const LEGACY_STORAGE_KEY = 'elnathan_local_workspace_v1';
+const STORAGE_KEY = 'elnathan_local_workspace_v2';
 
 export interface WorkspaceSnapshot {
   drivers: Driver[];
@@ -70,6 +71,10 @@ const listeners = new Set<(snap: WorkspaceSnapshot) => void>();
 function loadWorkspace(): WorkspaceSnapshot {
   if (memoryStore) return memoryStore;
   try {
+    // Clear legacy pre-reset test workspace once when initializing fresh v2 storage
+    if (localStorage.getItem(LEGACY_STORAGE_KEY) !== null) {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    }
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<WorkspaceSnapshot>;
@@ -1696,3 +1701,71 @@ export async function syncTeamAuthorizedUids(params: {
   persistWorkspace(store);
   return updated;
 }
+
+export async function resetWorkspaceForFreshStart(user: AppSessionUser): Promise<void> {
+  const stamp = nowIso();
+  const authorizedUids = [user.uid];
+  const fresh: WorkspaceSnapshot = {
+    drivers: [],
+    driverPii: {},
+    clients: [],
+    categories: INITIAL_VEHICLE_CATEGORIES.map((cat) => ({
+      id: `cat_${cat.code.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`,
+      ownerId: user.uid,
+      authorizedUids,
+      code: cat.code,
+      label: cat.label,
+      description: cat.description,
+      isOfficial: cat.isOfficial,
+      active: cat.active,
+      createdAt: stamp,
+      updatedAt: stamp,
+    })),
+    pricingTables: [
+      {
+        id: 'official_v1',
+        ownerId: user.uid,
+        authorizedUids,
+        name: 'Tabelas Oficiais El Nathan Transportes',
+        version: OFFICIAL_PRICING_CONFIG.version,
+        aggregateBrackets: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
+        clientBrackets: OFFICIAL_PRICING_CONFIG.clientBrackets,
+        updatedBy: 'Sistema',
+        createdAt: stamp,
+        updatedAt: stamp,
+      },
+    ],
+    trips: [],
+    tolls: [],
+    payments: [],
+    clientInvoices: [],
+    auditLogs: [],
+    settingsList: [
+      {
+        id: 'main',
+        ownerId: user.uid,
+        authorizedUids,
+        companyName: 'El Nathan Transportes',
+        defaultTollRule: 'reembolsavel_cliente',
+        requireConfirmationBeforeSave: true,
+        nextTripSeq: 1,
+        createdAt: stamp,
+        updatedAt: stamp,
+      },
+    ],
+    usersList: [
+      {
+        uid: user.uid,
+        email: user.email || '',
+        displayName: user.displayName || 'El Nathan Transportes',
+        role: 'admin',
+        status: 'ativo',
+        createdAt: stamp,
+        updatedAt: stamp,
+      },
+    ],
+  };
+
+  persistWorkspace(fresh);
+}
+

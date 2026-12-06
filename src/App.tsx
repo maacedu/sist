@@ -192,9 +192,10 @@ function MainApp() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/auth/status');
+        const res = await fetch('/api/auth/status', { cache: 'no-store' });
         if (res.ok) {
-          const data = (await res.json()) as { pinConfigured?: boolean };
+          const text = await res.text();
+          const data = text ? (JSON.parse(text) as { pinConfigured?: boolean }) : {};
           if (!cancelled && typeof data.pinConfigured === 'boolean') {
             setPinConfigured(data.pinConfigured);
           }
@@ -262,33 +263,36 @@ function MainApp() {
 
     setAuthBusy(true);
     try {
-      const endpoint = pinConfigured ? '/api/auth/login-pin' : '/api/auth/claim-pin';
-      let res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: cleanPin }),
-      });
+      const postPin = (url: string) =>
+        fetch(url, {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: cleanPin }),
+        });
 
-      // Handle case where PIN became configured concurrently
+      const endpoint = pinConfigured ? '/api/auth/login-pin' : '/api/auth/claim-pin';
+      let res = await postPin(endpoint);
+
+      // Handle case where PIN state changed between status check and submit
       if (res.status === 409 && !pinConfigured) {
         setPinConfigured(true);
-        res = await fetch('/api/auth/login-pin', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin: cleanPin }),
-        });
+        res = await postPin('/api/auth/login-pin');
       } else if (res.status === 409 && pinConfigured) {
         setPinConfigured(false);
-        res = await fetch('/api/auth/claim-pin', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin: cleanPin }),
-        });
+        res = await postPin('/api/auth/claim-pin');
       }
 
-      const data = (await res.json()) as { token?: string; error?: string };
+      const rawText = await res.text();
+      let data: { token?: string; error?: string } = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as { token?: string; error?: string }) : {};
+      } catch {
+        data = {};
+      }
+
       if (!res.ok || !data.token) {
-        setAuthError(data.error || 'PIN incorreto. Tente novamente.');
+        setAuthError(data.error || `Não foi possível entrar (status ${res.status}). Tente novamente.`);
         return;
       }
 

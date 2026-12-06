@@ -257,6 +257,7 @@ const aiRateLimit = (req: AuthRequest, res: Response, next: NextFunction) => {
 };
 
 const app = express();
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use((_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -272,17 +273,28 @@ const authRateBuckets = new Map<string, number[]>();
 const AUTH_RATE_WINDOW_MS = 5 * 60_000;
 const AUTH_RATE_MAX_ATTEMPTS = 15;
 
+const getAuthRateKey = (req: Request): string => req.ip || 'unknown';
+
 const pinAuthRateLimit = (req: Request, res: Response, next: NextFunction) => {
-  const key = req.ip || 'unknown';
+  const key = getAuthRateKey(req);
   const now = Date.now();
   const cutoff = now - AUTH_RATE_WINDOW_MS;
   const recent = (authRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
   if (recent.length >= AUTH_RATE_MAX_ATTEMPTS) {
     res.status(429).json({
-      error: 'Muitas tentativas de PIN seguidas. Aguarde alguns minutos e tente novamente.',
+      error: 'Muitas tentativas incorretas de PIN. Aguarde alguns minutos e tente novamente.',
     });
     return;
   }
+  authRateBuckets.set(key, recent);
+  next();
+};
+
+const recordFailedPinAttempt = (req: Request) => {
+  const key = getAuthRateKey(req);
+  const now = Date.now();
+  const cutoff = now - AUTH_RATE_WINDOW_MS;
+  const recent = (authRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
   recent.push(now);
   authRateBuckets.set(key, recent);
   if (authRateBuckets.size > 500) {
@@ -292,20 +304,26 @@ const pinAuthRateLimit = (req: Request, res: Response, next: NextFunction) => {
       else authRateBuckets.set(bucketKey, active);
     }
   }
-  next();
+};
+
+const clearPinAttempts = (req: Request) => {
+  authRateBuckets.delete(getAuthRateKey(req));
 };
 
 app.get('/api/health', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ status: 'ok', service: 'el-nathan-inteligente' });
 });
 
 app.get('/api/auth/status', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     pinConfigured: Boolean(getConfiguredEnvPin() || claimedPinRecord),
   });
 });
 
 app.post('/api/auth/claim-pin', smallJsonParser, pinAuthRateLimit, (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   if (getConfiguredEnvPin() || claimedPinRecord) {
     res.status(409).json({
       error: 'O PIN de acesso já está definido. Digite o PIN para entrar.',
@@ -315,16 +333,19 @@ app.post('/api/auth/claim-pin', smallJsonParser, pinAuthRateLimit, (req: Request
   const { pin } = (req.body || {}) as { pin?: unknown };
   const cleanPin = typeof pin === 'string' ? pin.trim() : '';
   if (cleanPin.length < 4 || cleanPin.length > 32) {
+    recordFailedPinAttempt(req);
     res.status(400).json({ error: 'Informe um PIN entre 4 e 32 caracteres.' });
     return;
   }
 
   claimedPinRecord = hashPinWithScrypt(cleanPin);
+  clearPinAttempts(req);
   const token = signSessionToken('elnathan_admin');
   res.json({ token, expiresIn: SESSION_TTL_SECONDS });
 });
 
 app.post('/api/auth/login-pin', smallJsonParser, pinAuthRateLimit, (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   const { pin } = (req.body || {}) as { pin?: unknown };
   const cleanPin = typeof pin === 'string' ? pin.trim() : '';
   if (!cleanPin) {
@@ -346,10 +367,12 @@ app.post('/api/auth/login-pin', smallJsonParser, pinAuthRateLimit, (req: Request
   }
 
   if (!valid) {
+    recordFailedPinAttempt(req);
     res.status(401).json({ error: 'PIN incorreto. Verifique e tente novamente.' });
     return;
   }
 
+  clearPinAttempts(req);
   const token = signSessionToken('elnathan_admin');
   res.json({ token, expiresIn: SESSION_TTL_SECONDS });
 });
