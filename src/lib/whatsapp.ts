@@ -31,8 +31,8 @@ export function buildDriverPendingClosingMessage(params: {
     ...params.trips.slice(0, 20).map(
       (t) =>
         `• ${t.tripNumber} (${t.tripDate}) · ${t.km} km · Frete ${formatBRL(t.aggregatePayment)}${
-          t.tollsAdvancedByDriver > 0 ? ` + Pedágio ${formatBRL(t.tollsAdvancedByDriver)}` : ''
-        }`
+          (t.driverExtraPayment ?? 0) > 0 ? ` (incl. adic. ${formatBRL(t.driverExtraPayment ?? 0)})` : ''
+        }${t.tollsAdvancedByDriver > 0 ? ` + Pedágio ${formatBRL(t.tollsAdvancedByDriver)}` : ''}`
     ),
   ];
   if (params.trips.length > 20) {
@@ -65,7 +65,7 @@ export function buildDriverPaymentReceiptMessage(params: {
       (t) =>
         `• ${t.tripNumber} (${t.tripDate}) · ${t.km} km · ${formatBRL(
           t.aggregatePayment + t.tollsAdvancedByDriver
-        )}`
+        )}${(t.driverExtraPayment ?? 0) > 0 ? ` (incl. adic. ${formatBRL(t.driverExtraPayment ?? 0)})` : ''}`
     ),
     params.linkedTrips.length > 20 ? `... e mais ${params.linkedTrips.length - 20} viagem(ns).` : '',
     ``,

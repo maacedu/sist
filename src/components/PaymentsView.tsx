@@ -522,7 +522,12 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                         <td className="px-3 py-2.5 font-mono">{t.tripDate}</td>
                         <td className="px-3 py-2.5 text-right font-mono">{t.km} km</td>
                         <td className="px-3 py-2.5 text-right font-mono">
-                          {formatBRL(t.aggregatePayment)}
+                          <span>{formatBRL(t.aggregatePayment)}</span>
+                          {(t.driverExtraPayment ?? 0) > 0 && (
+                            <span className="block text-[10px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                              +{formatBRL(t.driverExtraPayment ?? 0)} adic.
+                            </span>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono">
                           {formatBRL(t.tollsAdvancedByDriver)}

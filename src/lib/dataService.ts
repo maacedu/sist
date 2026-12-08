@@ -930,6 +930,7 @@ export async function createTripWithTolls(params: {
   tripDate: string;
   tolls: ParsedTollDraft[];
   companyExpenses: number;
+  driverExtraPayment?: number;
   customOverride?: { clientBilling: number; aggregatePayment: number } | null;
   receiptRef?: string;
   notes?: string;
@@ -953,6 +954,7 @@ export async function createTripWithTolls(params: {
       reimbursementStatus: t.reimbursementStatus,
     })),
     companyExpenses: params.companyExpenses,
+    driverExtraPayment: params.driverExtraPayment,
     pricingConfig: params.pricingConfig,
     customOverride: params.customOverride,
   });
@@ -986,6 +988,7 @@ export async function createTripWithTolls(params: {
     clientBracketLabel: calc.clientBracketLabel,
     aggregateBracketLabel: calc.aggregateBracketLabel,
     clientBilling: calc.clientBilling,
+    driverExtraPayment: calc.driverExtraPayment > 0 ? calc.driverExtraPayment : undefined,
     aggregatePayment: calc.aggregatePayment,
     grossProfit: calc.grossProfit,
     tollsTotal: calc.tollsTotal,
@@ -1053,7 +1056,7 @@ export async function createTripWithTolls(params: {
     entityType: 'trip',
     entityId: tripId,
     action: 'create',
-    summary: `Lançou viagem ${tripNumber}: ${params.driver.name}, ${calc.vehicleCategory}, ${calc.km} km, Fat. R$ ${calc.clientBilling}, Agreg. R$ ${calc.aggregatePayment}, Pedágios R$ ${calc.tollsTotal}`,
+    summary: `Lançou viagem ${tripNumber}: ${params.driver.name}, ${calc.vehicleCategory}, ${calc.km} km, Fat. R$ ${calc.clientBilling}, Agreg. R$ ${calc.aggregatePayment}${calc.driverExtraPayment > 0 ? ` (Adic. R$ ${calc.driverExtraPayment})` : ''}, Pedágios R$ ${calc.tollsTotal}`,
   });
 
   persistWorkspace(store);
@@ -1074,6 +1077,7 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     client?: Client | null;
     km: number;
     companyExpenses: number;
+    driverExtraPayment?: number;
     customOverride?: { clientBilling: number; aggregatePayment: number } | null;
     receiptRef?: string;
     notes?: string;
@@ -1086,9 +1090,18 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
 
   const tripTolls = params.allTolls.filter((t) => t.tripId === params.trip.id);
   const sanitizedExpenses = Math.max(0, roundCurrency(Number(params.updates.companyExpenses || 0)));
+  const sanitizedExtraPay = Math.max(
+    0,
+    roundCurrency(Number(params.updates.driverExtraPayment ?? params.trip.driverExtraPayment ?? 0))
+  );
 
   let clientBilling = params.trip.clientBilling;
-  let aggregatePayment = params.trip.aggregatePayment;
+  const existingBaseAggregate =
+    typeof params.trip.pricingSnapshot?.aggregatePayment === 'number' &&
+    params.trip.pricingSnapshot.aggregatePayment > 0
+      ? params.trip.pricingSnapshot.aggregatePayment
+      : Math.max(0, roundCurrency(params.trip.aggregatePayment - (params.trip.driverExtraPayment ?? 0)));
+  let aggregatePayment = roundCurrency(existingBaseAggregate + sanitizedExtraPay);
   let clientBracketLabel = params.trip.clientBracketLabel;
   let aggregateBracketLabel = params.trip.aggregateBracketLabel;
   let pricingSnapshot = params.trip.pricingSnapshot;
@@ -1102,6 +1115,7 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
       reimbursementStatus: t.reimbursementStatus,
     })),
     companyExpenses: sanitizedExpenses,
+    driverExtraPayment: sanitizedExtraPay,
     pricingConfig: params.pricingConfig,
     customOverride: params.updates.customOverride,
   });
@@ -1150,6 +1164,11 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
       pricingSnapshot,
       updatedAt: stamp,
     };
+    if (sanitizedExtraPay > 0) {
+      nextTrip.driverExtraPayment = sanitizedExtraPay;
+    } else {
+      delete nextTrip.driverExtraPayment;
+    }
     if (params.updates.client?.id) {
       nextTrip.clientId = params.updates.client.id;
       nextTrip.clientName = params.updates.client.name;
@@ -1193,7 +1212,7 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     entityType: 'trip',
     entityId: params.trip.id,
     action: 'update',
-    summary: `Corrigiu viagem ${params.trip.tripNumber} (${params.updates.driver.name}, ${params.updates.km} km, Lucro Bruto R$ ${grossProfit.toFixed(2)})`,
+    summary: `Corrigiu viagem ${params.trip.tripNumber} (${params.updates.driver.name}, ${params.updates.km} km${sanitizedExtraPay > 0 ? `, Adic. R$ ${sanitizedExtraPay.toFixed(2)}` : ''}, Lucro Bruto R$ ${grossProfit.toFixed(2)})`,
   });
 
   persistWorkspace(store);

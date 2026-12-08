@@ -78,6 +78,8 @@ export interface TripCalculationResult {
   clientBracketLabel: string;
   aggregateBracketLabel: string;
   clientBilling: number;
+  baseAggregatePayment: number;
+  driverExtraPayment: number;
   aggregatePayment: number;
   grossProfit: number;
   tollsTotal: number;
@@ -130,6 +132,7 @@ export function calculateTripFinancials(params: {
   vehicleCategory: string;
   tolls?: TollSummaryItem[];
   companyExpenses?: number;
+  driverExtraPayment?: number;
   pricingConfig?: OfficialPricingConfig;
   customOverride?: { clientBilling: number; aggregatePayment: number } | null;
 }): TripCalculationResult {
@@ -138,6 +141,8 @@ export function calculateTripFinancials(params: {
   const km = Number(params.km);
   const rawExpenses = Number(params.companyExpenses ?? 0);
   const companyExpenses = Math.max(0, Number.isFinite(rawExpenses) ? roundCurrency(rawExpenses) : 0);
+  const rawExtraPay = Number(params.driverExtraPayment ?? 0);
+  const driverExtraPayment = Math.max(0, Number.isFinite(rawExtraPay) ? roundCurrency(rawExtraPay) : 0);
 
   const clientBracket = findBracketForKm(config.clientBrackets, km);
   const aggregateBracket = findBracketForKm(config.aggregateBrackets, km);
@@ -164,9 +169,10 @@ export function calculateTripFinancials(params: {
   const clientBilling = canUseCustomOverride
     ? roundCurrency(overrideClient)
     : tableClientBilling;
-  const aggregatePayment = canUseCustomOverride
+  const baseAggregatePayment = canUseCustomOverride
     ? roundCurrency(overrideAgg)
     : tableAggregatePayment;
+  const aggregatePayment = roundCurrency(baseAggregatePayment + driverExtraPayment);
   const grossProfit = roundCurrency(clientBilling - aggregatePayment);
 
   const tolls = params.tolls ?? [];
@@ -241,6 +247,8 @@ export function calculateTripFinancials(params: {
     clientBracketLabel: clientLabel,
     aggregateBracketLabel: aggLabel,
     clientBilling,
+    baseAggregatePayment,
+    driverExtraPayment,
     aggregatePayment,
     grossProfit,
     tollsTotal,
@@ -257,7 +265,7 @@ export function calculateTripFinancials(params: {
       clientBilling,
       aggregateBracketId: canUseCustomOverride ? 'custom_negotiated' : aggregateBracket?.id ?? 'custom',
       aggregateBracketLabel: aggLabel,
-      aggregatePayment,
+      aggregatePayment: baseAggregatePayment,
       vehicleCategory: cat,
       calculatedAtIso: new Date().toISOString(),
     },

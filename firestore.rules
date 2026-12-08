@@ -183,10 +183,10 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'authorizedUids', 'tripNumber', 'tripDate', 'driverId', 'driverName',
           'vehicleCategory', 'vehiclePlate', 'clientId', 'clientName', 'km',
-          'clientBracketLabel', 'aggregateBracketLabel', 'clientBilling', 'aggregatePayment',
-          'grossProfit', 'tollsTotal', 'tollsReimbursedByClient', 'tollsPaidByCompany',
-          'tollsAdvancedByDriver', 'tollsSeparateSettlement', 'tollsCount', 'companyExpenses',
-          'netResult', 'paymentStatus', 'paymentId',
+          'clientBracketLabel', 'aggregateBracketLabel', 'clientBilling', 'driverExtraPayment',
+          'aggregatePayment', 'grossProfit', 'tollsTotal', 'tollsReimbursedByClient',
+          'tollsPaidByCompany', 'tollsAdvancedByDriver', 'tollsSeparateSettlement', 'tollsCount',
+          'companyExpenses', 'netResult', 'paymentStatus', 'paymentId',
           'clientBillingStatus', 'clientInvoiceId', 'clientInvoiceNumber', 'customNegotiatedPricing',
           'receiptRef', 'notes', 'pricingSnapshot', 'source', 'createdBy', 'createdAt', 'updatedAt'
         ])
@@ -204,6 +204,7 @@ service cloud.firestore {
         && data.clientBracketLabel is string && data.clientBracketLabel.size() >= 1 && data.clientBracketLabel.size() <= 40
         && data.aggregateBracketLabel is string && data.aggregateBracketLabel.size() >= 1 && data.aggregateBracketLabel.size() <= 40
         && data.clientBilling is number && data.clientBilling >= 0
+        && (!('driverExtraPayment' in data) || (data.driverExtraPayment is number && data.driverExtraPayment >= 0))
         && data.aggregatePayment is number && data.aggregatePayment >= 0
         && data.grossProfit is number
         && data.tollsTotal is number && data.tollsTotal >= 0
@@ -532,7 +533,7 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'tripDate', 'driverId', 'driverName', 'vehicleCategory', 'vehiclePlate',
                 'clientId', 'clientName', 'km', 'clientBracketLabel', 'aggregateBracketLabel',
-                'clientBilling', 'aggregatePayment', 'grossProfit', 'tollsTotal',
+                'clientBilling', 'driverExtraPayment', 'aggregatePayment', 'grossProfit', 'tollsTotal',
                 'tollsReimbursedByClient', 'tollsPaidByCompany', 'tollsAdvancedByDriver',
                 'tollsSeparateSettlement', 'tollsCount', 'companyExpenses', 'netResult',
                 'customNegotiatedPricing', 'receiptRef', 'notes', 'pricingSnapshot', 'updatedAt'

@@ -106,6 +106,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   // Quick Simulator state
   const [simCategory, setSimCategory] = useState('VAN');
   const [simKm, setSimKm] = useState<number>(275);
+  const [simExtraPay, setSimExtraPay] = useState<number>(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<unknown>(null);
@@ -161,9 +162,10 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
       calculateTripFinancials({
         km: simKm,
         vehicleCategory: simCategory,
+        driverExtraPayment: simExtraPay,
         pricingConfig,
       }),
-    [simKm, simCategory, pricingConfig]
+    [simKm, simCategory, simExtraPay, pricingConfig]
   );
 
   const todaySummary = useMemo(() => {
@@ -283,6 +285,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                 : todayDate,
             tolls,
             companyExpenses: 0,
+            driverExtraPayment: 0,
             notes: typeof t.notes === 'string' ? t.notes : '',
             ambiguityReason: typeof t.ambiguityReason === 'string' ? t.ambiguityReason : null,
             source: sourceMode,
@@ -458,7 +461,12 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     setDrafts((prev) => prev.map((d) => (d.draftId === draftId ? updater(d) : d)));
   };
 
-  const openManualDraft = (driver: Driver | null, kmValue = 100, categoryOverride?: string) => {
+  const openManualDraft = (
+    driver: Driver | null,
+    kmValue = 100,
+    categoryOverride?: string,
+    extraPayOverride = 0
+  ) => {
     const todayDate = getLocalIsoDate();
     const chosenCat = categoryOverride || driver?.defaultVehicleCategory || 'VAN';
     const matchingVehicle = driver?.vehicles.find(
@@ -481,6 +489,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         tripDate: todayDate,
         tolls: [],
         companyExpenses: 0,
+        driverExtraPayment: Math.max(0, Number(extraPayOverride || 0)),
         notes: '',
         ambiguityReason:
           driver && driver.vehicles.length > 1 && !categoryOverride
@@ -535,6 +544,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         tripDate: draft.tripDate,
         tolls: draft.tolls,
         companyExpenses: draft.companyExpenses,
+        driverExtraPayment: draft.driverExtraPayment ?? 0,
         customOverride,
         notes: draft.notes,
         source: draft.source,
@@ -604,6 +614,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
           tripDate: draft.tripDate,
           tolls: draft.tolls,
           companyExpenses: draft.companyExpenses,
+          driverExtraPayment: draft.driverExtraPayment ?? 0,
           customOverride,
           notes: draft.notes,
           source: draft.source,
@@ -737,6 +748,20 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     className="ios-input mt-1 w-28 bg-white py-2 font-mono text-xs font-semibold dark:bg-[#1C1C1E]"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Adicional Agregado (R$)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={simExtraPay || ''}
+                    placeholder="0,00"
+                    onChange={(e) => setSimExtraPay(Math.max(0, Number(e.target.value) || 0))}
+                    className="ios-input mt-1 w-32 bg-white py-2 font-mono text-xs font-semibold dark:bg-[#1C1C1E]"
+                  />
+                </div>
               </div>
 
               {simCalc.outOfRange ? (
@@ -760,17 +785,32 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <p className="font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
                       {formatBRL(simCalc.aggregatePayment)}
                     </p>
+                    {simExtraPay > 0 && (
+                      <p className="font-mono text-[10px] text-[#636366] dark:text-[#AEAEB2]">
+                        {formatBRL(simCalc.baseAggregatePayment)} + {formatBRL(simExtraPay)} adic.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <span className="text-[#636366] dark:text-[#AEAEB2]">Lucro Bruto</span>
-                    <p className="font-mono text-sm font-bold text-[#15803D] dark:text-[#30D158]">
+                    <p
+                      className={`font-mono text-sm font-bold ${
+                        simCalc.grossProfit > 0
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : simCalc.grossProfit < 0
+                          ? 'text-[#D92D20] dark:text-[#FF453A]'
+                          : 'text-[#B45309] dark:text-[#FF9F0A]'
+                      }`}
+                    >
                       {formatBRL(simCalc.grossProfit)}
                     </p>
                   </div>
                   {canEdit && (
                     <button
                       type="button"
-                      onClick={() => openManualDraft(activeDrivers[0] ?? null, simKm, simCategory)}
+                      onClick={() =>
+                        openManualDraft(activeDrivers[0] ?? null, simKm, simCategory, simExtraPay)
+                      }
                       className="ios-btn-primary"
                     >
                       Usar no Lançamento
@@ -976,6 +1016,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                 reimbursementStatus: t.reimbursementStatus,
               })),
               companyExpenses: draft.companyExpenses,
+              driverExtraPayment: draft.driverExtraPayment ?? 0,
               pricingConfig,
               customOverride,
             });
@@ -1257,7 +1298,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                 </div>
 
                 {/* Official Cross-Table Financial Breakdown */}
-                <div className="mt-5 grid grid-cols-2 gap-4 rounded-[16px] bg-[#F2F2F7]/85 p-4 sm:grid-cols-3 lg:grid-cols-6 dark:bg-[#2C2C2E]/80">
+                <div className="mt-5 grid grid-cols-2 gap-4 rounded-[16px] bg-[#F2F2F7]/85 p-4 sm:grid-cols-3 lg:grid-cols-7 dark:bg-[#2C2C2E]/80">
                   <div>
                     <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
                       Faixa Cliente ({calc.clientBracketLabel})
@@ -1273,12 +1314,46 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <p className="mt-1 font-mono text-base font-bold text-[#1D1D1F] dark:text-white">
                       {formatBRL(calc.aggregatePayment)}
                     </p>
+                    {calc.driverExtraPayment > 0 && (
+                      <p className="font-mono text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
+                        Tab. {formatBRL(calc.baseAggregatePayment)} + {formatBRL(calc.driverExtraPayment)} adic.
+                      </p>
+                    )}
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
+                      Adicional Fechar Rota
+                    </p>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={draft.driverExtraPayment ?? 0}
+                      onChange={(e) =>
+                        updateDraft(draft.draftId, (cur) => ({
+                          ...cur,
+                          driverExtraPayment: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      className="ios-input mt-0.5 w-28 bg-white py-1 font-mono text-sm font-semibold dark:bg-[#1C1C1E]"
+                    />
+                    <p className="mt-0.5 text-[10px] text-[#636366] dark:text-[#AEAEB2]">
+                      Abate do lucro
+                    </p>
                   </div>
                   <div>
                     <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
                       Lucro Bruto
                     </p>
-                    <p className="mt-1 font-mono text-base font-bold text-[#15803D] dark:text-[#30D158]">
+                    <p
+                      className={`mt-1 font-mono text-base font-bold ${
+                        calc.grossProfit > 0
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : calc.grossProfit < 0
+                          ? 'text-[#D92D20] dark:text-[#FF453A]'
+                          : 'text-[#B45309] dark:text-[#FF9F0A]'
+                      }`}
+                    >
                       {formatBRL(calc.grossProfit)}
                     </p>
                   </div>
@@ -1302,7 +1377,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                       onChange={(e) =>
                         updateDraft(draft.draftId, (cur) => ({
                           ...cur,
-                          companyExpenses: Math.max(0, Number(e.target.value)),
+                          companyExpenses: Math.max(0, Number(e.target.value) || 0),
                         }))
                       }
                       className="ios-input mt-0.5 w-28 bg-white py-1 font-mono text-sm font-semibold dark:bg-[#1C1C1E]"
@@ -1615,9 +1690,20 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                       {formatBRL(trip.clientBilling)}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {formatBRL(trip.aggregatePayment)}
+                      <span>{formatBRL(trip.aggregatePayment)}</span>
+                      {(trip.driverExtraPayment ?? 0) > 0 && (
+                        <span className="block text-[10px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                          +{formatBRL(trip.driverExtraPayment ?? 0)} adic.
+                        </span>
+                      )}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs font-semibold text-[#15803D] dark:text-[#30D158]">
+                    <td
+                      className={`px-4 py-3 text-right font-mono text-xs font-semibold ${
+                        trip.grossProfit >= 0
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : 'text-[#D92D20] dark:text-[#FF453A]'
+                      }`}
+                    >
                       {formatBRL(trip.grossProfit)}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">

@@ -74,6 +74,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
     clientId: '',
     km: 0,
     companyExpenses: 0,
+    driverExtraPayment: 0,
     useCustomNegotiated: false,
     customClientBilling: 0,
     customAggregatePayment: 0,
@@ -140,6 +141,11 @@ export const TripsView: React.FC<TripsViewProps> = ({
   const openEdit = (trip: Trip) => {
     setErrorMsg(null);
     setEditingTrip(trip);
+    const baseAgg =
+      typeof trip.pricingSnapshot?.aggregatePayment === 'number' &&
+      trip.pricingSnapshot.aggregatePayment > 0
+        ? trip.pricingSnapshot.aggregatePayment
+        : Math.max(0, trip.aggregatePayment - (trip.driverExtraPayment ?? 0));
     setEditForm({
       tripDate: trip.tripDate,
       driverId: trip.driverId,
@@ -148,9 +154,10 @@ export const TripsView: React.FC<TripsViewProps> = ({
       clientId: trip.clientId || '',
       km: trip.km,
       companyExpenses: trip.companyExpenses,
+      driverExtraPayment: trip.driverExtraPayment ?? 0,
       useCustomNegotiated: Boolean(trip.customNegotiatedPricing),
       customClientBilling: trip.clientBilling,
-      customAggregatePayment: trip.aggregatePayment,
+      customAggregatePayment: baseAgg,
       receiptRef: trip.receiptRef || '',
       notes: trip.notes || '',
       recalculateFromTable: true,
@@ -159,12 +166,24 @@ export const TripsView: React.FC<TripsViewProps> = ({
 
   const editBaseCalc = useMemo(() => {
     if (!editingTrip) return null;
+    const customOverride = editForm.useCustomNegotiated
+      ? {
+          clientBilling: Number(editForm.customClientBilling || 0),
+          aggregatePayment: Number(editForm.customAggregatePayment || 0),
+        }
+      : null;
     return calculateTripFinancials({
       km: Number(editForm.km || 0),
       vehicleCategory: editForm.vehicleCategory,
+      tolls: tolls
+        .filter((t) => t.tripId === editingTrip.id)
+        .map((t) => ({ amount: t.amount, reimbursementStatus: t.reimbursementStatus })),
+      companyExpenses: Number(editForm.companyExpenses || 0),
+      driverExtraPayment: Number(editForm.driverExtraPayment || 0),
       pricingConfig,
+      customOverride,
     });
-  }, [editingTrip, editForm.km, editForm.vehicleCategory, pricingConfig]);
+  }, [editingTrip, editForm, tolls, pricingConfig]);
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -216,6 +235,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
           client,
           km: Number(editForm.km),
           companyExpenses: Number(editForm.companyExpenses),
+          driverExtraPayment: Math.max(0, Number(editForm.driverExtraPayment || 0)),
           customOverride,
           receiptRef: editForm.receiptRef,
           notes: editForm.notes,
@@ -240,7 +260,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
       `Veículo: ${trip.vehicleCategory} (${trip.vehiclePlate})`,
       trip.clientName ? `Cliente: ${trip.clientName}` : null,
       `Quilometragem: ${trip.km} km`,
-      `Valor Agregado: ${formatBRL(trip.aggregatePayment)}`,
+      `Valor Agregado: ${formatBRL(trip.aggregatePayment)}${(trip.driverExtraPayment ?? 0) > 0 ? ` (incl. adicional ${formatBRL(trip.driverExtraPayment ?? 0)})` : ''}`,
       trip.tollsTotal > 0 ? `Pedágios: ${formatBRL(trip.tollsTotal)}` : null,
       `Status: ${STATUS_LABEL[trip.paymentStatus] || trip.paymentStatus}`,
     ]
@@ -464,9 +484,20 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       {formatBRL(trip.clientBilling)}
                     </td>
                     <td className="px-3 py-3 text-right font-mono text-xs">
-                      {formatBRL(trip.aggregatePayment)}
+                      <span>{formatBRL(trip.aggregatePayment)}</span>
+                      {(trip.driverExtraPayment ?? 0) > 0 && (
+                        <span className="block text-[10px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                          +{formatBRL(trip.driverExtraPayment ?? 0)} adic.
+                        </span>
+                      )}
                     </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs font-semibold text-[#15803D] dark:text-[#30D158]">
+                    <td
+                      className={`px-3 py-3 text-right font-mono text-xs font-semibold ${
+                        trip.grossProfit >= 0
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : 'text-[#D92D20] dark:text-[#FF453A]'
+                      }`}
+                    >
                       {formatBRL(trip.grossProfit)}
                     </td>
                     <td className="px-3 py-3 text-right font-mono text-xs">
@@ -634,10 +665,21 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 <p className="mt-0.5 font-mono font-semibold">
                   {formatBRL(selectedTrip.aggregatePayment)}
                 </p>
+                {(selectedTrip.driverExtraPayment ?? 0) > 0 && (
+                  <p className="font-mono text-[11px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
+                    Tab. {formatBRL(selectedTrip.aggregatePayment - (selectedTrip.driverExtraPayment ?? 0))} + {formatBRL(selectedTrip.driverExtraPayment ?? 0)} adic.
+                  </p>
+                )}
               </div>
               <div>
                 <span className="text-[#636366] dark:text-[#AEAEB2]">Lucro Bruto</span>
-                <p className="mt-0.5 font-mono font-semibold text-[#15803D] dark:text-[#30D158]">
+                <p
+                  className={`mt-0.5 font-mono font-semibold ${
+                    selectedTrip.grossProfit >= 0
+                      ? 'text-[#15803D] dark:text-[#30D158]'
+                      : 'text-[#D92D20] dark:text-[#FF453A]'
+                  }`}
+                >
                   {formatBRL(selectedTrip.grossProfit)}
                 </p>
               </div>
@@ -933,6 +975,27 @@ export const TripsView: React.FC<TripsViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Adicional p/ Fechar Rota (R$)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={editForm.driverExtraPayment}
+                  onChange={(e) =>
+                    setEditForm((f) => ({
+                      ...f,
+                      driverExtraPayment: Math.max(0, Number(e.target.value) || 0),
+                    }))
+                  }
+                  className="ios-input mt-1 w-full py-2 font-mono"
+                />
+                <p className="mt-0.5 text-[10px] text-[#636366] dark:text-[#AEAEB2]">
+                  Soma no pagamento do agregado e abate do lucro
+                </p>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
                   Despesas Empresa (R$)
                 </label>
                 <input
@@ -941,7 +1004,10 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   step="0.01"
                   value={editForm.companyExpenses}
                   onChange={(e) =>
-                    setEditForm((f) => ({ ...f, companyExpenses: Number(e.target.value) }))
+                    setEditForm((f) => ({
+                      ...f,
+                      companyExpenses: Math.max(0, Number(e.target.value) || 0),
+                    }))
                   }
                   className="ios-input mt-1 w-full py-2 font-mono"
                 />
@@ -1069,6 +1135,68 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   )}
                 </div>
               )}
+
+              {editingTrip && (() => {
+                const extraPay = Math.max(0, Number(editForm.driverExtraPayment || 0));
+                const expPay = Math.max(0, Number(editForm.companyExpenses || 0));
+                const previewClient =
+                  editForm.recalculateFromTable && editBaseCalc && !editBaseCalc.outOfRange
+                    ? editBaseCalc.clientBilling
+                    : editingTrip.clientBilling;
+                const baseAgg =
+                  editForm.recalculateFromTable && editBaseCalc && !editBaseCalc.outOfRange
+                    ? editBaseCalc.baseAggregatePayment
+                    : typeof editingTrip.pricingSnapshot?.aggregatePayment === 'number' &&
+                      editingTrip.pricingSnapshot.aggregatePayment > 0
+                    ? editingTrip.pricingSnapshot.aggregatePayment
+                    : Math.max(0, editingTrip.aggregatePayment - (editingTrip.driverExtraPayment ?? 0));
+                const previewAgg = baseAgg + extraPay;
+                const previewGross = previewClient - previewAgg;
+                const previewNet =
+                  previewGross -
+                  (editBaseCalc?.tollsPaidByCompany ?? editingTrip.tollsPaidByCompany) -
+                  expPay;
+                return (
+                  <div className="grid grid-cols-2 gap-3 rounded-[12px] bg-[#F2F2F7] p-3 text-xs sm:col-span-2 sm:grid-cols-4 dark:bg-[#2C2C2E]">
+                    <div>
+                      <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Cliente</span>
+                      <p className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                        {formatBRL(previewClient)}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Agregado Total</span>
+                      <p className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                        {formatBRL(previewAgg)}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Lucro Bruto</span>
+                      <p
+                        className={`font-mono font-bold ${
+                          previewGross >= 0
+                            ? 'text-[#15803D] dark:text-[#30D158]'
+                            : 'text-[#D92D20] dark:text-[#FF453A]'
+                        }`}
+                      >
+                        {formatBRL(previewGross)}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Resultado Final</span>
+                      <p
+                        className={`font-mono font-bold ${
+                          previewNet >= 0
+                            ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                            : 'text-[#D92D20] dark:text-[#FF453A]'
+                        }`}
+                      >
+                        {formatBRL(previewNet)}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-2">

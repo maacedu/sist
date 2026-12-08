@@ -115,6 +115,7 @@ export interface Trip {
   clientBracketLabel: string;
   aggregateBracketLabel: string;
   clientBilling: number;
+  driverExtraPayment?: number;
   aggregatePayment: number;
   grossProfit: number;
   tollsTotal: number;
@@ -290,6 +291,7 @@ export interface ParsedTripDraft {
   tripDate: string;
   tolls: ParsedTollDraft[];
   companyExpenses: number;
+  driverExtraPayment?: number;
   customClientBilling?: number;
   customAggregatePayment?: number;
   useCustomNegotiated?: boolean;

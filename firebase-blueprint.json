@@ -133,6 +133,7 @@
         "clientBracketLabel": { "type": "string", "maxLength": 40 },
         "aggregateBracketLabel": { "type": "string", "maxLength": 40 },
         "clientBilling": { "type": "number" },
+        "driverExtraPayment": { "type": "number" },
         "aggregatePayment": { "type": "number" },
         "grossProfit": { "type": "number" },
         "tollsTotal": { "type": "number" },
