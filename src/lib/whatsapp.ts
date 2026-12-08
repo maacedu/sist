@@ -28,12 +28,17 @@ export function buildDriverPendingClosingMessage(params: {
     `Motorista: *${params.driverName}*`,
     ``,
     `*Viagens selecionadas (${params.trips.length}):*`,
-    ...params.trips.slice(0, 20).map(
-      (t) =>
-        `• ${t.tripNumber} (${t.tripDate}) · ${t.km} km · Frete ${formatBRL(t.aggregatePayment)}${
-          (t.driverExtraPayment ?? 0) > 0 ? ` (incl. adic. ${formatBRL(t.driverExtraPayment ?? 0)})` : ''
-        }${t.tollsAdvancedByDriver > 0 ? ` + Pedágio ${formatBRL(t.tollsAdvancedByDriver)}` : ''}`
-    ),
+    ...params.trips.slice(0, 20).map((t) => {
+      const notes = [
+        (t.driverBonusAmount ?? 0) > 0 ? `bonif. ${formatBRL(t.driverBonusAmount ?? 0)}` : null,
+        (t.driverExtraPayment ?? 0) > 0 ? `adic. ${formatBRL(t.driverExtraPayment ?? 0)}` : null,
+      ].filter(Boolean);
+      return `• ${t.tripNumber} (${t.tripDate}) · ${t.km} km · Frete ${formatBRL(
+        t.aggregatePayment
+      )}${notes.length > 0 ? ` (incl. ${notes.join(' + ')})` : ''}${
+        t.tollsAdvancedByDriver > 0 ? ` + Pedágio ${formatBRL(t.tollsAdvancedByDriver)}` : ''
+      }`;
+    }),
   ];
   if (params.trips.length > 20) {
     lines.push(`... e mais ${params.trips.length - 20} viagem(ns).`);
@@ -61,12 +66,15 @@ export function buildDriverPaymentReceiptMessage(params: {
     p.receiptRef ? `Referência: ${p.receiptRef}` : '',
     ``,
     `*Viagens quitadas (${p.tripIds.length}):*`,
-    ...params.linkedTrips.slice(0, 20).map(
-      (t) =>
-        `• ${t.tripNumber} (${t.tripDate}) · ${t.km} km · ${formatBRL(
-          t.aggregatePayment + t.tollsAdvancedByDriver
-        )}${(t.driverExtraPayment ?? 0) > 0 ? ` (incl. adic. ${formatBRL(t.driverExtraPayment ?? 0)})` : ''}`
-    ),
+    ...params.linkedTrips.slice(0, 20).map((t) => {
+      const notes = [
+        (t.driverBonusAmount ?? 0) > 0 ? `bonif. ${formatBRL(t.driverBonusAmount ?? 0)}` : null,
+        (t.driverExtraPayment ?? 0) > 0 ? `adic. ${formatBRL(t.driverExtraPayment ?? 0)}` : null,
+      ].filter(Boolean);
+      return `• ${t.tripNumber} (${t.tripDate}) · ${t.km} km · ${formatBRL(
+        t.aggregatePayment + t.tollsAdvancedByDriver
+      )}${notes.length > 0 ? ` (incl. ${notes.join(' + ')})` : ''}`;
+    }),
     params.linkedTrips.length > 20 ? `... e mais ${params.linkedTrips.length - 20} viagem(ns).` : '',
     ``,
     `Frete: ${formatBRL(p.tripsAmount)}`,
@@ -105,7 +113,7 @@ export function buildClientInvoiceWhatsAppMessage(params: {
       (t) =>
         `• ${t.tripNumber} (${t.tripDate}) · ${t.vehicleCategory} (${t.vehiclePlate}) · ${t.km} km · ${formatBRL(
           t.clientBilling + t.tollsReimbursedByClient
-        )}`
+        )}${(t.clientBonusAmount ?? 0) > 0 ? ` (incl. bonif. ${formatBRL(t.clientBonusAmount ?? 0)})` : ''}`
     ),
     params.linkedTrips.length > 15 ? `... e mais ${params.linkedTrips.length - 15} viagem(ns).` : '',
     ``,

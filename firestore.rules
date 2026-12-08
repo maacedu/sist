@@ -159,13 +159,14 @@ service cloud.firestore {
 
     function isValidPricingTable(data) {
       return data.keys().hasAll(['ownerId', 'authorizedUids', 'name', 'version', 'aggregateBrackets', 'clientBrackets', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'name', 'version', 'aggregateBrackets', 'clientBrackets', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'name', 'version', 'aggregateBrackets', 'clientBrackets', 'bonusCampaigns', 'updatedBy', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && hasValidAuthorizedUids(data)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
         && data.version is number && data.version >= 1
         && data.aggregateBrackets is list && data.aggregateBrackets.size() >= 1 && data.aggregateBrackets.size() <= 50 && data.aggregateBrackets[0] is map
         && data.clientBrackets is list && data.clientBrackets.size() >= 1 && data.clientBrackets.size() <= 50 && data.clientBrackets[0] is map
+        && (!('bonusCampaigns' in data) || (data.bonusCampaigns is list && data.bonusCampaigns.size() <= 50))
         && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -183,7 +184,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'authorizedUids', 'tripNumber', 'tripDate', 'driverId', 'driverName',
           'vehicleCategory', 'vehiclePlate', 'clientId', 'clientName', 'km',
-          'clientBracketLabel', 'aggregateBracketLabel', 'clientBilling', 'driverExtraPayment',
+          'clientBracketLabel', 'aggregateBracketLabel', 'clientBilling', 'clientBonusAmount',
+          'driverBonusAmount', 'bonusCampaignLabel', 'driverExtraPayment',
           'aggregatePayment', 'grossProfit', 'tollsTotal', 'tollsReimbursedByClient',
           'tollsPaidByCompany', 'tollsAdvancedByDriver', 'tollsSeparateSettlement', 'tollsCount',
           'companyExpenses', 'netResult', 'paymentStatus', 'paymentId',
@@ -204,6 +206,9 @@ service cloud.firestore {
         && data.clientBracketLabel is string && data.clientBracketLabel.size() >= 1 && data.clientBracketLabel.size() <= 40
         && data.aggregateBracketLabel is string && data.aggregateBracketLabel.size() >= 1 && data.aggregateBracketLabel.size() <= 40
         && data.clientBilling is number && data.clientBilling >= 0
+        && (!('clientBonusAmount' in data) || (data.clientBonusAmount is number && data.clientBonusAmount >= 0))
+        && (!('driverBonusAmount' in data) || (data.driverBonusAmount is number && data.driverBonusAmount >= 0))
+        && (!('bonusCampaignLabel' in data) || (data.bonusCampaignLabel is string && data.bonusCampaignLabel.size() <= 200))
         && (!('driverExtraPayment' in data) || (data.driverExtraPayment is number && data.driverExtraPayment >= 0))
         && data.aggregatePayment is number && data.aggregatePayment >= 0
         && data.grossProfit is number
@@ -287,7 +292,7 @@ service cloud.firestore {
           'ownerId', 'authorizedUids', 'invoiceNumber', 'clientId', 'clientName', 'tripIds',
           'freightAmount', 'reimbursableTollsAmount', 'adjustmentsAmount', 'totalBilled',
           'issueDate', 'dueDate', 'paidDate', 'paymentMethod', 'receiptRef', 'notes',
-          'status', 'createdBy', 'createdAt', 'updatedAt'
+          'status', 'autoSettledPaymentId', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && hasValidAuthorizedUids(data)
@@ -306,6 +311,7 @@ service cloud.firestore {
         && (!('receiptRef' in data) || (data.receiptRef is string && data.receiptRef.size() <= 300))
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
         && data.status in ['aberta', 'recebida', 'cancelada']
+        && (!('autoSettledPaymentId' in data) || (data.autoSettledPaymentId is string && data.autoSettledPaymentId.size() <= 128))
         && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -327,12 +333,14 @@ service cloud.firestore {
 
     function isValidAppSettings(data) {
       return data.keys().hasAll(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'nextTripSeq', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'nextTripSeq', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'autoReceiveClientOnDriverPay', 'defaultClientName', 'nextTripSeq', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && hasValidAuthorizedUids(data)
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 140
         && isValidTollRule(data.defaultTollRule)
         && data.requireConfirmationBeforeSave is bool
+        && (!('autoReceiveClientOnDriverPay' in data) || data.autoReceiveClientOnDriverPay is bool)
+        && (!('defaultClientName' in data) || (data.defaultClientName is string && data.defaultClientName.size() >= 1 && data.defaultClientName.size() <= 140))
         && data.nextTripSeq is number && data.nextTripSeq >= 1
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -494,7 +502,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'version', 'aggregateBrackets', 'clientBrackets', 'updatedBy', 'authorizedUids', 'updatedAt'
+          'name', 'version', 'aggregateBrackets', 'clientBrackets', 'bonusCampaigns', 'updatedBy', 'authorizedUids', 'updatedAt'
         ]);
       allow delete: if isAuthenticatedAccess() && isValidId(tableId) && (isAdmin() || isWorkspaceOwner(existing()));
     }
@@ -533,12 +541,16 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'tripDate', 'driverId', 'driverName', 'vehicleCategory', 'vehiclePlate',
                 'clientId', 'clientName', 'km', 'clientBracketLabel', 'aggregateBracketLabel',
-                'clientBilling', 'driverExtraPayment', 'aggregatePayment', 'grossProfit', 'tollsTotal',
+                'clientBilling', 'clientBonusAmount', 'driverBonusAmount', 'bonusCampaignLabel',
+                'driverExtraPayment', 'aggregatePayment', 'grossProfit', 'tollsTotal',
                 'tollsReimbursedByClient', 'tollsPaidByCompany', 'tollsAdvancedByDriver',
                 'tollsSeparateSettlement', 'tollsCount', 'companyExpenses', 'netResult',
                 'customNegotiatedPricing', 'receiptRef', 'notes', 'pricingSnapshot', 'updatedAt'
               ]) ||
-              incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentId', 'updatedAt'])
+              incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentId', 'updatedAt']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'paymentStatus', 'paymentId', 'clientBillingStatus', 'clientInvoiceId', 'clientInvoiceNumber', 'updatedAt'
+              ])
             )
           )
         );

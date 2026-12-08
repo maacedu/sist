@@ -16,10 +16,35 @@ export interface PricingBracket {
   rates: Record<string, number>;
 }
 
+export interface BonusCampaign {
+  id: string;
+  name: string;
+  startDate: string; // YYYY-MM-DD inclusive
+  endDate: string; // YYYY-MM-DD inclusive
+  clientBonusAmount: number; // Bonificação paga pelo cliente por rota
+  driverBonusAmount: number; // Valor repassado ao motorista por rota
+  clientId?: string; // Opcional: vazio = todas as rotas / todos os clientes
+  clientName?: string;
+  active: boolean;
+}
+
+export const DEFAULT_BONUS_CAMPAIGNS: BonusCampaign[] = [
+  {
+    id: 'bonus_natal_2026_2027',
+    name: 'Bonificação Fim de Ano (Cliente → Motorista)',
+    startDate: '2026-12-09',
+    endDate: '2027-01-02',
+    clientBonusAmount: 100,
+    driverBonusAmount: 100,
+    active: true,
+  },
+];
+
 export interface OfficialPricingConfig {
   version: number;
   aggregateBrackets: PricingBracket[];
   clientBrackets: PricingBracket[];
+  bonusCampaigns?: BonusCampaign[];
 }
 
 export const INITIAL_VEHICLE_CATEGORIES = [
@@ -77,10 +102,14 @@ export interface TripCalculationResult {
   aggregateBracket: PricingBracket | null;
   clientBracketLabel: string;
   aggregateBracketLabel: string;
+  baseClientBilling: number;
+  clientBonusAmount: number;
   clientBilling: number;
   baseAggregatePayment: number;
+  driverBonusAmount: number;
   driverExtraPayment: number;
   aggregatePayment: number;
+  appliedBonusLabel?: string;
   grossProfit: number;
   tollsTotal: number;
   tollsReimbursedByClient: number;
@@ -127,12 +156,54 @@ export function roundCurrency(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+export function resolveTripBonus(params: {
+  tripDate?: string;
+  clientId?: string;
+  pricingConfig?: OfficialPricingConfig;
+}): {
+  clientBonusAmount: number;
+  driverBonusAmount: number;
+  matchedCampaigns: BonusCampaign[];
+  label?: string;
+} {
+  const date = (params.tripDate ?? '').trim();
+  const campaigns = params.pricingConfig?.bonusCampaigns ?? [];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || campaigns.length === 0) {
+    return { clientBonusAmount: 0, driverBonusAmount: 0, matchedCampaigns: [] };
+  }
+
+  const matched = campaigns.filter((c) => {
+    if (!c.active) return false;
+    if (!c.startDate || !c.endDate) return false;
+    if (date < c.startDate || date > c.endDate) return false;
+    if (c.clientId && c.clientId !== (params.clientId ?? '')) return false;
+    return true;
+  });
+
+  if (matched.length === 0) {
+    return { clientBonusAmount: 0, driverBonusAmount: 0, matchedCampaigns: [] };
+  }
+
+  const clientBonusAmount = roundCurrency(
+    matched.reduce((s, c) => s + Math.max(0, Number(c.clientBonusAmount || 0)), 0)
+  );
+  const driverBonusAmount = roundCurrency(
+    matched.reduce((s, c) => s + Math.max(0, Number(c.driverBonusAmount || 0)), 0)
+  );
+  const label = matched.map((c) => c.name).join(' + ');
+
+  return { clientBonusAmount, driverBonusAmount, matchedCampaigns: matched, label };
+}
+
 export function calculateTripFinancials(params: {
   km: number;
   vehicleCategory: string;
+  tripDate?: string;
+  clientId?: string;
   tolls?: TollSummaryItem[];
   companyExpenses?: number;
   driverExtraPayment?: number;
+  bonusOverride?: { clientBonusAmount: number; driverBonusAmount: number; label?: string } | null;
   pricingConfig?: OfficialPricingConfig;
   customOverride?: { clientBilling: number; aggregatePayment: number } | null;
 }): TripCalculationResult {
@@ -166,13 +237,34 @@ export function calculateTripFinancials(params: {
     overrideClient > 0 &&
     overrideAgg > 0;
 
-  const clientBilling = canUseCustomOverride
+  const resolvedBonus =
+    params.bonusOverride === null
+      ? { clientBonusAmount: 0, driverBonusAmount: 0, label: undefined }
+      : params.bonusOverride !== undefined
+      ? {
+          clientBonusAmount: Math.max(0, roundCurrency(Number(params.bonusOverride.clientBonusAmount || 0))),
+          driverBonusAmount: Math.max(0, roundCurrency(Number(params.bonusOverride.driverBonusAmount || 0))),
+          label: params.bonusOverride.label,
+        }
+      : resolveTripBonus({
+          tripDate: params.tripDate,
+          clientId: params.clientId,
+          pricingConfig: config,
+        });
+
+  const baseClientBilling = canUseCustomOverride
     ? roundCurrency(overrideClient)
     : tableClientBilling;
+  const clientBonusAmount = resolvedBonus.clientBonusAmount;
+  const clientBilling = roundCurrency(baseClientBilling + clientBonusAmount);
+
   const baseAggregatePayment = canUseCustomOverride
     ? roundCurrency(overrideAgg)
     : tableAggregatePayment;
-  const aggregatePayment = roundCurrency(baseAggregatePayment + driverExtraPayment);
+  const driverBonusAmount = resolvedBonus.driverBonusAmount;
+  const aggregatePayment = roundCurrency(
+    baseAggregatePayment + driverBonusAmount + driverExtraPayment
+  );
   const grossProfit = roundCurrency(clientBilling - aggregatePayment);
 
   const tolls = params.tolls ?? [];
@@ -246,10 +338,14 @@ export function calculateTripFinancials(params: {
     aggregateBracket,
     clientBracketLabel: clientLabel,
     aggregateBracketLabel: aggLabel,
+    baseClientBilling,
+    clientBonusAmount,
     clientBilling,
     baseAggregatePayment,
+    driverBonusAmount,
     driverExtraPayment,
     aggregatePayment,
+    appliedBonusLabel: resolvedBonus.label,
     grossProfit,
     tollsTotal,
     tollsReimbursedByClient,
@@ -262,7 +358,7 @@ export function calculateTripFinancials(params: {
       tableVersion: config.version,
       clientBracketId: canUseCustomOverride ? 'custom_negotiated' : clientBracket?.id ?? 'custom',
       clientBracketLabel: clientLabel,
-      clientBilling,
+      clientBilling: baseClientBilling,
       aggregateBracketId: canUseCustomOverride ? 'custom_negotiated' : aggregateBracket?.id ?? 'custom',
       aggregateBracketLabel: aggLabel,
       aggregatePayment: baseAggregatePayment,

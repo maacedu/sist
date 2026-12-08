@@ -28,7 +28,12 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { formatBRL, OFFICIAL_PRICING_CONFIG, type OfficialPricingConfig } from './lib/pricing';
+import {
+  DEFAULT_BONUS_CAMPAIGNS,
+  formatBRL,
+  OFFICIAL_PRICING_CONFIG,
+  type OfficialPricingConfig,
+} from './lib/pricing';
 import {
   bootstrapWorkspaceForUser,
   resolveActivePricingTable,
@@ -434,11 +439,19 @@ function MainApp() {
     [pricingTables]
   );
   const activePricingConfig: OfficialPricingConfig = useMemo(() => {
-    if (!activePricingDoc) return OFFICIAL_PRICING_CONFIG;
+    if (!activePricingDoc) {
+      return {
+        ...OFFICIAL_PRICING_CONFIG,
+        bonusCampaigns: DEFAULT_BONUS_CAMPAIGNS,
+      };
+    }
     return {
       version: activePricingDoc.version,
       aggregateBrackets: activePricingDoc.aggregateBrackets,
       clientBrackets: activePricingDoc.clientBrackets,
+      bonusCampaigns: Array.isArray(activePricingDoc.bonusCampaigns)
+        ? activePricingDoc.bonusCampaigns
+        : DEFAULT_BONUS_CAMPAIGNS,
     };
   }, [activePricingDoc]);
 
@@ -1039,6 +1052,7 @@ function MainApp() {
                 drivers={drivers}
                 trips={trips}
                 payments={payments}
+                settings={activeSettings}
                 canEdit={canEdit}
                 isAdmin={isAdmin}
                 onNotify={notify}
@@ -1052,6 +1066,7 @@ function MainApp() {
                 clients={clients}
                 trips={trips}
                 invoices={clientInvoices}
+                settings={activeSettings}
                 canEdit={canEdit}
                 isAdmin={isAdmin}
                 onNotify={notify}

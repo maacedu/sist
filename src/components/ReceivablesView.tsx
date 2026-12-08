@@ -16,11 +16,13 @@ import {
   cancelClientInvoice,
   createClientInvoice,
   markClientInvoiceReceived,
+  syncPaidDriverTripsToClientReceived,
 } from '../lib/dataService';
 import { exportReportToPDF } from '../lib/reports';
 import { buildClientInvoiceWhatsAppMessage, buildWhatsAppUrl } from '../lib/whatsapp';
 import type {
   AppSessionUser,
+  AppSettings,
   Client,
   ClientInvoice,
   ReceivablePaymentMethod,
@@ -33,6 +35,7 @@ interface ReceivablesViewProps {
   clients: Client[];
   trips: Trip[];
   invoices: ClientInvoice[];
+  settings?: AppSettings | null;
   canEdit: boolean;
   isAdmin: boolean;
   onNotify: (msg: string) => void;
@@ -47,11 +50,13 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   clients,
   trips,
   invoices,
+  settings,
   canEdit,
   isAdmin,
   onNotify,
 }) => {
   const todayIso = getLocalIsoDate();
+  const defaultClientLabel = settings?.defaultClientName?.trim() || 'DHL';
 
   const [tab, setTab] = useState<ReceivablesTab>('a_faturar');
   const [clientFilter, setClientFilter] = useState<string>('ALL');
@@ -77,6 +82,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   const [savingSettle, setSavingSettle] = useState(false);
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
+  const [syncingPaidTrips, setSyncingPaidTrips] = useState(false);
 
   useEscapeKey(Boolean(settlingInvoice), () => {
     if (!savingSettle) setSettlingInvoice(null);
@@ -88,6 +94,14 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
         t.paymentStatus !== 'cancelada' &&
         (!t.clientBillingStatus || t.clientBillingStatus === 'a_faturar') &&
         !t.clientInvoiceId
+    );
+  }, [trips]);
+
+  const paidDriverPendingClientTrips = useMemo(() => {
+    return trips.filter(
+      (t) =>
+        t.paymentStatus === 'pago' &&
+        (!t.clientBillingStatus || t.clientBillingStatus !== 'recebido')
     );
   }, [trips]);
 
@@ -137,10 +151,10 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   useEffect(() => {
     if (selectedTrips.length === 0) return;
     const named = selectedTrips.find((t) => t.clientName)?.clientName;
-    if (named && !customClientName) {
-      setCustomClientName(named);
+    if (!customClientName) {
+      setCustomClientName(named || defaultClientLabel);
     }
-  }, [selectedTrips, customClientName]);
+  }, [selectedTrips, customClientName, defaultClientLabel]);
 
   const billingCalc = useMemo(() => {
     const freight = selectedTrips.reduce((s, t) => s + t.clientBilling, 0);
@@ -277,6 +291,31 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
     }
   };
 
+  const handleSyncPaidTripsToReceived = async () => {
+    if (!canEdit || paidDriverPendingClientTrips.length === 0) return;
+    setSyncingPaidTrips(true);
+    setErrorMsg(null);
+    try {
+      const result = await syncPaidDriverTripsToClientReceived({
+        user,
+        authorizedUids,
+        defaultClientName: defaultClientLabel,
+        paymentMethod: 'TED',
+        receivedDate: todayIso,
+      });
+      onNotify(
+        `${result.syncedTripsCount} rota(s) já pagas ao motorista foram baixadas automaticamente como recebidas (${defaultClientLabel}).`
+      );
+      setTab('faturas');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Erro ao baixar rotas pagas ao motorista.'
+      );
+    } finally {
+      setSyncingPaidTrips(false);
+    }
+  };
+
   const handleExportInvoicePDF = (inv: ClientInvoice) => {
     const linkedTrips = trips.filter((t) => inv.tripIds.includes(t.id));
     exportReportToPDF({
@@ -364,6 +403,36 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
           </p>
         </div>
       </section>
+
+      {/* Retroactive Sync Banner for Paid Driver Trips */}
+      {canEdit && paidDriverPendingClientTrips.length > 0 && (
+        <div className="ios-card flex flex-wrap items-center justify-between gap-3 border border-[#15803D]/25 bg-[#15803D]/[0.06] px-5 py-3.5 dark:border-[#30D158]/30 dark:bg-[#30D158]/[0.1]">
+          <div className="text-xs">
+            <p className="font-semibold text-[#1D1D1F] dark:text-white">
+              {paidDriverPendingClientTrips.length} rota(s) já paga(s) ao motorista ainda aguardando baixa de {defaultClientLabel}
+            </p>
+            <p className="text-[#636366] dark:text-[#AEAEB2]">
+              Total de {formatBRL(
+                paidDriverPendingClientTrips.reduce(
+                  (s, t) => s + t.clientBilling + t.tollsReimbursedByClient,
+                  0
+                )
+              )}. Se você já recebeu do cliente para liberar os motoristas, dê baixa em 1 clique.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={syncingPaidTrips}
+            onClick={handleSyncPaidTripsToReceived}
+            className="inline-flex items-center gap-1.5 rounded-[12px] bg-[#15803D] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#166534] disabled:opacity-50 dark:bg-[#248A3D]"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            {syncingPaidTrips
+              ? 'Baixando...'
+              : `Dar Baixa Automática (${paidDriverPendingClientTrips.length})`}
+          </button>
+        </div>
+      )}
 
       {/* Segmented Switch */}
       <div className="ios-card flex flex-wrap items-center justify-between gap-3 p-3.5">

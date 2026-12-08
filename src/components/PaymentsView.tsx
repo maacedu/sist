@@ -22,7 +22,16 @@ import {
   buildDriverPendingClosingMessage,
   buildWhatsAppUrl,
 } from '../lib/whatsapp';
-import type { AppSessionUser, Driver, DriverPrivatePII, Payment, SettlementMethod, Trip } from '../types';
+import type {
+  AppSessionUser,
+  AppSettings,
+  Driver,
+  DriverPrivatePII,
+  Payment,
+  ReceivablePaymentMethod,
+  SettlementMethod,
+  Trip,
+} from '../types';
 
 interface PaymentsViewProps {
   user: AppSessionUser;
@@ -30,6 +39,7 @@ interface PaymentsViewProps {
   drivers: Driver[];
   trips: Trip[];
   payments: Payment[];
+  settings?: AppSettings | null;
   canEdit: boolean;
   isAdmin: boolean;
   onNotify: (msg: string) => void;
@@ -41,6 +51,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   drivers,
   trips,
   payments,
+  settings,
   canEdit,
   isAdmin,
   onNotify,
@@ -60,6 +71,15 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [driverPiiMap, setDriverPiiMap] = useState<Record<string, DriverPrivatePII>>({});
   const [loadingPix, setLoadingPix] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const defaultAutoReceive = settings?.autoReceiveClientOnDriverPay ?? true;
+  const defaultClientLabel = settings?.defaultClientName?.trim() || 'DHL';
+  const [autoReceiveClient, setAutoReceiveClient] = useState<boolean>(defaultAutoReceive);
+  const [clientReceiveMethod, setClientReceiveMethod] = useState<ReceivablePaymentMethod>('TED');
+
+  useEffect(() => {
+    setAutoReceiveClient(defaultAutoReceive);
+  }, [defaultAutoReceive]);
 
   const driverSummaries = useMemo(() => {
     const q = driverSearch.trim().toLowerCase();
@@ -183,9 +203,14 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         paymentMethod,
         receiptRef,
         notes,
+        autoReceiveClient,
+        clientReceiveMethod,
+        defaultClientName: defaultClientLabel,
       });
       onNotify(
-        `Pagamento de ${formatBRL(settlementCalc.total)} registrado para ${activeDriver.name}.`
+        autoReceiveClient
+          ? `Pagamento de ${formatBRL(settlementCalc.total)} registrado para ${activeDriver.name} e recebimento do cliente (${defaultClientLabel}) baixado automaticamente.`
+          : `Pagamento de ${formatBRL(settlementCalc.total)} registrado para ${activeDriver.name}.`
       );
       setSelectedTripIds(new Set());
       setAdjustments(0);
@@ -523,6 +548,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                         <td className="px-3 py-2.5 text-right font-mono">{t.km} km</td>
                         <td className="px-3 py-2.5 text-right font-mono">
                           <span>{formatBRL(t.aggregatePayment)}</span>
+                          {(t.driverBonusAmount ?? 0) > 0 && (
+                            <span className="block text-[10px] font-semibold text-[#15803D] dark:text-[#30D158]">
+                              +{formatBRL(t.driverBonusAmount ?? 0)} bonif.
+                            </span>
+                          )}
                           {(t.driverExtraPayment ?? 0) > 0 && (
                             <span className="block text-[10px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
                               +{formatBRL(t.driverExtraPayment ?? 0)} adic.
@@ -593,6 +623,56 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                     className="ios-input mt-1 w-full py-2"
                   />
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[#007AFF]/15 bg-[#007AFF]/[0.05] px-4 py-3 dark:border-[#0A84FF]/25 dark:bg-[#0A84FF]/[0.08]">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoReceiveClient}
+                    onClick={() => setAutoReceiveClient((v) => !v)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      autoReceiveClient
+                        ? 'bg-[#34C759] dark:bg-[#30D158]'
+                        : 'bg-black/15 dark:bg-white/20'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                        autoReceiveClient ? 'translate-x-5.5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                  <div className="text-xs">
+                    <p className="font-semibold text-[#1D1D1F] dark:text-white">
+                      Baixar recebimento do cliente ({defaultClientLabel}) automaticamente
+                    </p>
+                    <p className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                      Ao pagar o motorista, as rotas selecionadas já são marcadas como Recebidas em Contas a Receber.
+                    </p>
+                  </div>
+                </div>
+                {autoReceiveClient && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Receb. {defaultClientLabel}:
+                    </span>
+                    <select
+                      value={clientReceiveMethod}
+                      onChange={(e) =>
+                        setClientReceiveMethod(e.target.value as ReceivablePaymentMethod)
+                      }
+                      className="ios-input py-1.5 text-xs"
+                    >
+                      <option value="TED">TED</option>
+                      <option value="PIX">PIX</option>
+                      <option value="Boleto">Boleto</option>
+                      <option value="Carteira">Carteira</option>
+                      <option value="Outro">Outro</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-4 border-t border-black/[0.06] pt-4 dark:border-white/[0.08]">

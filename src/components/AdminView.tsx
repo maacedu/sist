@@ -16,20 +16,25 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_BONUS_CAMPAIGNS,
   OFFICIAL_PRICING_CONFIG,
   calculateTripFinancials,
   formatBRL,
   normalizeCategoryKey,
   runMandatoryFinancialTests,
+  type BonusCampaign,
   type OfficialPricingConfig,
   type PricingBracket,
   type TollReimbursementStatus,
 } from '../lib/pricing';
 import {
+  applyBonusCampaignsToPendingTrips,
   createTripWithTolls,
   deleteClientAdmin,
   deleteVehicleCategoryAdmin,
+  makeId,
   resetWorkspaceForFreshStart,
+  saveBonusCampaigns,
   saveClient,
   saveDriverWithPII,
   savePricingTable,
@@ -86,7 +91,15 @@ interface AdminViewProps {
   onNotify: (msg: string) => void;
 }
 
-type AdminTab = 'clientes' | 'tabelas' | 'veiculos' | 'config' | 'importar' | 'usuarios' | 'auditoria';
+type AdminTab =
+  | 'clientes'
+  | 'tabelas'
+  | 'bonificacoes'
+  | 'veiculos'
+  | 'config'
+  | 'importar'
+  | 'usuarios'
+  | 'auditoria';
 
 export const AdminView: React.FC<AdminViewProps> = ({
   user,
@@ -170,6 +183,29 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [newBracketMax, setNewBracketMax] = useState<number>(550);
   const [newBracketTarget, setNewBracketTarget] = useState<'both' | 'aggregate' | 'client'>('both');
 
+  // Bonus Campaigns state
+  const bonusCampaigns = useMemo(
+    () =>
+      Array.isArray(pricingConfig.bonusCampaigns)
+        ? pricingConfig.bonusCampaigns
+        : DEFAULT_BONUS_CAMPAIGNS,
+    [pricingConfig.bonusCampaigns]
+  );
+  const [bonusFormOpen, setBonusFormOpen] = useState(false);
+  const [editingBonusId, setEditingBonusId] = useState<string | null>(null);
+  const [bonusForm, setBonusForm] = useState({
+    name: '',
+    startDate: '2026-12-09',
+    endDate: '2027-01-02',
+    clientId: '',
+    clientBonusAmount: 100,
+    driverBonusAmount: 100,
+    active: true,
+  });
+  const [savingBonus, setSavingBonus] = useState(false);
+  const [applyingBonusId, setApplyingBonusId] = useState<string | null>(null);
+  const [confirmDeleteBonusId, setConfirmDeleteBonusId] = useState<string | null>(null);
+
   const savedPricingSignature = useMemo(
     () =>
       JSON.stringify({
@@ -233,12 +269,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [requireConfirm, setRequireConfirm] = useState(
     settings?.requireConfirmationBeforeSave ?? true
   );
+  const [autoReceiveClient, setAutoReceiveClient] = useState(
+    settings?.autoReceiveClientOnDriverPay ?? true
+  );
+  const [defaultClientName, setDefaultClientName] = useState(
+    settings?.defaultClientName?.trim() || 'DHL'
+  );
 
   React.useEffect(() => {
     if (settings) {
       setCompanyName(settings.companyName);
       setDefaultTollRule(settings.defaultTollRule);
       setRequireConfirm(settings.requireConfirmationBeforeSave);
+      setAutoReceiveClient(settings.autoReceiveClientOnDriverPay ?? true);
+      setDefaultClientName(settings.defaultClientName?.trim() || 'DHL');
     }
   }, [settings]);
 
@@ -439,6 +483,170 @@ export const AdminView: React.FC<AdminViewProps> = ({
     );
   };
 
+  const formatBrDate = (iso: string) => {
+    const parts = iso.split('-');
+    return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : iso;
+  };
+
+  const openNewBonusForm = () => {
+    setEditingBonusId(null);
+    setBonusForm({
+      name: '',
+      startDate: getLocalIsoDate(),
+      endDate: getLocalIsoDate(),
+      clientId: '',
+      clientBonusAmount: 100,
+      driverBonusAmount: 100,
+      active: true,
+    });
+    setBonusFormOpen(true);
+  };
+
+  const openEditBonusForm = (campaign: BonusCampaign) => {
+    setEditingBonusId(campaign.id);
+    setBonusForm({
+      name: campaign.name,
+      startDate: campaign.startDate,
+      endDate: campaign.endDate,
+      clientId: campaign.clientId || '',
+      clientBonusAmount: campaign.clientBonusAmount,
+      driverBonusAmount: campaign.driverBonusAmount,
+      active: campaign.active,
+    });
+    setBonusFormOpen(true);
+  };
+
+  const handleSaveBonusCampaign = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+    const cleanName = bonusForm.name.trim();
+    if (!cleanName) {
+      onNotify('Informe o nome da campanha de bonificação.');
+      return;
+    }
+    if (!bonusForm.startDate || !bonusForm.endDate || bonusForm.endDate < bonusForm.startDate) {
+      onNotify('A data final deve ser igual ou posterior à data inicial.');
+      return;
+    }
+
+    const selectedClient = clients.find((c) => c.id === bonusForm.clientId);
+    const nextItem: BonusCampaign = {
+      id: editingBonusId || makeId('bon'),
+      name: cleanName,
+      startDate: bonusForm.startDate,
+      endDate: bonusForm.endDate,
+      clientBonusAmount: Math.max(0, Number(bonusForm.clientBonusAmount || 0)),
+      driverBonusAmount: Math.max(0, Number(bonusForm.driverBonusAmount || 0)),
+      active: bonusForm.active,
+      ...(selectedClient ? { clientId: selectedClient.id, clientName: selectedClient.name } : {}),
+    };
+
+    const nextList = editingBonusId
+      ? bonusCampaigns.map((c) => (c.id === editingBonusId ? nextItem : c))
+      : [nextItem, ...bonusCampaigns];
+
+    setSavingBonus(true);
+    try {
+      await saveBonusCampaigns({
+        user,
+        authorizedUids,
+        tableDoc: pricingTableDoc,
+        bonusCampaigns: nextList,
+      });
+      setBonusFormOpen(false);
+      setEditingBonusId(null);
+      onNotify(
+        `Bonificação "${cleanName}" (${formatBrDate(nextItem.startDate)} a ${formatBrDate(
+          nextItem.endDate
+        )}) salva com sucesso.`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao salvar bonificação.');
+    } finally {
+      setSavingBonus(false);
+    }
+  };
+
+  const handleToggleBonusCampaign = async (campaign: BonusCampaign) => {
+    if (!isAdmin) return;
+    setSavingBonus(true);
+    try {
+      const nextList = bonusCampaigns.map((c) =>
+        c.id === campaign.id ? { ...c, active: !c.active } : c
+      );
+      await saveBonusCampaigns({
+        user,
+        authorizedUids,
+        tableDoc: pricingTableDoc,
+        bonusCampaigns: nextList,
+      });
+      onNotify(
+        `Bonificação "${campaign.name}" ${!campaign.active ? 'ativada' : 'pausada'}.`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao atualizar bonificação.');
+    } finally {
+      setSavingBonus(false);
+    }
+  };
+
+  const handleDeleteBonusCampaign = async (id: string) => {
+    if (!isAdmin) return;
+    setSavingBonus(true);
+    try {
+      const nextList = bonusCampaigns.filter((c) => c.id !== id);
+      await saveBonusCampaigns({
+        user,
+        authorizedUids,
+        tableDoc: pricingTableDoc,
+        bonusCampaigns: nextList,
+      });
+      setConfirmDeleteBonusId(null);
+      onNotify('Campanha de bonificação removida.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao remover bonificação.');
+    } finally {
+      setSavingBonus(false);
+    }
+  };
+
+  const handleApplyBonusToPending = async (campaign: BonusCampaign) => {
+    if (!isAdmin) return;
+    setApplyingBonusId(campaign.id);
+    try {
+      const result = await applyBonusCampaignsToPendingTrips({
+        user,
+        authorizedUids,
+        pricingConfig: {
+          ...pricingConfig,
+          bonusCampaigns,
+        },
+        startDate: campaign.startDate,
+        endDate: campaign.endDate,
+        clientId: campaign.clientId,
+      });
+      if (result.updatedCount === 0 && result.skippedInvoicedCount === 0) {
+        onNotify(
+          `Todas as viagens pendentes de ${formatBrDate(campaign.startDate)} a ${formatBrDate(
+            campaign.endDate
+          )} já estão atualizadas.`
+        );
+      } else {
+        onNotify(
+          `Bonificação aplicada em ${result.updatedCount} viagem(ns) pendente(s)${
+            result.skippedInvoicedCount > 0
+              ? ` (${result.skippedInvoicedCount} já faturada(s) mantida(s) sem alteração)`
+              : ''
+          }.`
+        );
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao aplicar bonificação nas viagens.');
+    } finally {
+      setApplyingBonusId(null);
+    }
+  };
+
   const handleDeleteClient = async (cli: Client) => {
     const hasLinks =
       trips.some((t) => t.clientId === cli.id) ||
@@ -475,6 +683,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
           companyName,
           defaultTollRule,
           requireConfirmationBeforeSave: requireConfirm,
+          autoReceiveClientOnDriverPay: autoReceiveClient,
+          defaultClientName,
         },
       });
       onNotify('Configurações operacionais salvas.');
@@ -730,6 +940,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
           const calc = calculateTripFinancials({
             km,
             vehicleCategory,
+            tripDate,
+            clientId: matchedClient?.id,
             tolls: tollAmt > 0 ? [{ amount: tollAmt, reimbursementStatus: tollRule }] : [],
             companyExpenses,
             pricingConfig,
@@ -755,7 +967,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
             label: `${matchedDriver.name} · ${vehicleCategory} (${km} km)`,
             detail: `${tripDate} · Fat. ${formatBRL(calc.clientBilling)} · Agreg. ${formatBRL(
               calc.aggregatePayment
-            )} · Lucro ${formatBRL(calc.grossProfit)}`,
+            )}${calc.driverBonusAmount > 0 ? ` (incl. bonif. ${formatBRL(calc.driverBonusAmount)})` : ''} · Lucro ${formatBRL(calc.grossProfit)}`,
             status: 'ready',
             payload: {
               driver: matchedDriver,
@@ -888,6 +1100,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
           {(
             [
               ['tabelas', 'Tabelas Oficiais'],
+              ['bonificacoes', 'Bonificações por Período'],
               ['clientes', 'Clientes'],
               ['veiculos', 'Categorias de Veículos'],
               ['config', 'Configurações & Backup'],
@@ -992,6 +1205,34 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </button>
               </div>
             )}
+          </div>
+
+          <div className="ios-card flex flex-wrap items-center justify-between gap-3 border border-[#007AFF]/20 bg-[#007AFF]/[0.05] px-5 py-3.5 dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/[0.1]">
+            <div className="text-xs">
+              <p className="font-semibold text-[#1D1D1F] dark:text-white">
+                Bonificações por Período ({bonusCampaigns.filter((c) => c.active).length} ativa(s))
+              </p>
+              <p className="text-[#636366] dark:text-[#AEAEB2]">
+                {bonusCampaigns.filter((c) => c.active).length > 0
+                  ? bonusCampaigns
+                      .filter((c) => c.active)
+                      .map(
+                        (c) =>
+                          `${formatBrDate(c.startDate)} a ${formatBrDate(c.endDate)}: Cliente +${formatBRL(
+                            c.clientBonusAmount
+                          )} → Motorista +${formatBRL(c.driverBonusAmount)}`
+                      )
+                      .join(' · ')
+                  : 'Nenhuma bonificação por período ativa no momento.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTab('bonificacoes')}
+              className="ios-btn-secondary text-[#007AFF] dark:text-[#0A84FF]"
+            >
+              Gerenciar Bonificações
+            </button>
           </div>
 
           {isAdmin && (
@@ -1236,6 +1477,337 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB: BONIFICAÇÕES POR PERÍODO */}
+      {tab === 'bonificacoes' && (
+        <div className="space-y-6">
+          <div className="ios-card flex flex-wrap items-center justify-between gap-4 p-5">
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
+                Bonificações por Período (Repasse ao Motorista)
+              </h2>
+              <p className="mt-0.5 max-w-2xl text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Configure campanhas temporárias em que o cliente paga uma bonificação por rota e o valor é repassado ao motorista dentro do período definido, mantendo o seu lucro bruto preservado.
+              </p>
+            </div>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={openNewBonusForm}
+                className="ios-btn-primary"
+              >
+                <Plus className="h-4 w-4" />
+                Nova Bonificação por Período
+              </button>
+            )}
+          </div>
+
+          {bonusFormOpen && isAdmin && (
+            <form onSubmit={handleSaveBonusCampaign} className="ios-card p-6">
+              <div className="flex items-center justify-between border-b border-black/[0.06] pb-3 dark:border-white/[0.08]">
+                <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                  {editingBonusId ? 'Editar Campanha de Bonificação' : 'Cadastrar Bonificação por Período'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setBonusFormOpen(false)}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="sm:col-span-2 lg:col-span-3">
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Nome / Descrição da Campanha *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={bonusForm.name}
+                    onChange={(e) => setBonusForm((f) => ({ ...f, name: e.target.value }))}
+                    placeholder="Ex: Bonificação Fim de Ano (Cliente → Motorista)"
+                    className="ios-input mt-1 w-full py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Data Inicial *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={bonusForm.startDate}
+                    onChange={(e) => setBonusForm((f) => ({ ...f, startDate: e.target.value }))}
+                    className="ios-input mt-1 w-full py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Data Final *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={bonusForm.endDate}
+                    onChange={(e) => setBonusForm((f) => ({ ...f, endDate: e.target.value }))}
+                    className="ios-input mt-1 w-full py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Aplicar em quais rotas
+                  </label>
+                  <select
+                    value={bonusForm.clientId}
+                    onChange={(e) => setBonusForm((f) => ({ ...f, clientId: e.target.value }))}
+                    className="ios-input mt-1 w-full py-2"
+                  >
+                    <option value="">Todas as rotas (Todos os clientes)</option>
+                    {clients.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        Somente cliente: {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Bonificação Cobrada do Cliente (R$) *
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    required
+                    value={bonusForm.clientBonusAmount}
+                    onChange={(e) => {
+                      const val = Math.max(0, Number(e.target.value) || 0);
+                      setBonusForm((f) => ({
+                        ...f,
+                        clientBonusAmount: val,
+                        driverBonusAmount: f.driverBonusAmount === f.clientBonusAmount ? val : f.driverBonusAmount,
+                      }));
+                    }}
+                    className="ios-input mt-1 w-full py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Repasse ao Motorista (R$) *
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    required
+                    value={bonusForm.driverBonusAmount}
+                    onChange={(e) =>
+                      setBonusForm((f) => ({
+                        ...f,
+                        driverBonusAmount: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="ios-input mt-1 w-full py-2 font-mono"
+                  />
+                </div>
+                <div className="flex items-end pb-1">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-[#1D1D1F] dark:text-white">
+                    <input
+                      type="checkbox"
+                      checked={bonusForm.active}
+                      onChange={(e) => setBonusForm((f) => ({ ...f, active: e.target.checked }))}
+                      className="h-4 w-4 accent-[#007AFF]"
+                    />
+                    Campanha ativa para lançamentos no período
+                  </label>
+                </div>
+              </div>
+
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4 dark:border-white/[0.08]">
+                <span className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  Impacto por rota no lucro bruto:{' '}
+                  <strong className="font-mono text-[#1D1D1F] dark:text-white">
+                    {formatBRL(bonusForm.clientBonusAmount - bonusForm.driverBonusAmount)}
+                  </strong>
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingBonus}
+                    onClick={() => setBonusFormOpen(false)}
+                    className="ios-btn-secondary"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingBonus}
+                    className="ios-btn-primary"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {savingBonus ? 'Salvando...' : 'Salvar Bonificação'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          <div className="space-y-4">
+            {bonusCampaigns.length === 0 ? (
+              <div className="ios-card p-10 text-center text-xs text-[#8E8E93]">
+                Nenhuma campanha de bonificação cadastrada. Clique em "Nova Bonificação por Período" para criar uma.
+              </div>
+            ) : (
+              bonusCampaigns.map((c) => {
+                const todayIso = getLocalIsoDate();
+                const statusInfo = !c.active
+                  ? { label: 'Pausada', color: 'text-[#8E8E93]' }
+                  : todayIso < c.startDate
+                  ? { label: 'Agendada (Automática no período)', color: 'text-[#007AFF] dark:text-[#0A84FF]' }
+                  : todayIso > c.endDate
+                  ? { label: 'Encerrada', color: 'text-[#636366] dark:text-[#AEAEB2]' }
+                  : { label: 'Ativa Agora', color: 'text-[#15803D] dark:text-[#30D158]' };
+
+                const matchingPendingCount = trips.filter(
+                  (t) =>
+                    t.paymentStatus === 'pendente' &&
+                    t.tripDate >= c.startDate &&
+                    t.tripDate <= c.endDate &&
+                    (!c.clientId || t.clientId === c.clientId) &&
+                    t.clientBillingStatus !== 'faturado' &&
+                    t.clientBillingStatus !== 'recebido' &&
+                    !t.clientInvoiceId
+                ).length;
+
+                return (
+                  <div key={c.id} className="ios-card p-5">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                            {c.name}
+                          </h3>
+                          <span className={`text-xs font-bold ${statusInfo.color}`}>
+                            · {statusInfo.label}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                          Período:{' '}
+                          <strong className="font-mono text-[#1D1D1F] dark:text-white">
+                            {formatBrDate(c.startDate)} a {formatBrDate(c.endDate)}
+                          </strong>{' '}
+                          · Escopo:{' '}
+                          <strong className="text-[#1D1D1F] dark:text-white">
+                            {c.clientId ? c.clientName || 'Cliente específico' : 'Todas as rotas (Todos os clientes)'}
+                          </strong>
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={applyingBonusId === c.id}
+                              onClick={() => handleApplyBonusToPending(c)}
+                              className="ios-btn-secondary text-xs text-[#007AFF] dark:text-[#0A84FF]"
+                              title="Recalcular viagens já lançadas neste período que ainda estão pendentes"
+                            >
+                              <RefreshCw
+                                className={`h-3.5 w-3.5 ${
+                                  applyingBonusId === c.id ? 'animate-spin' : ''
+                                }`}
+                              />
+                              {applyingBonusId === c.id
+                                ? 'Aplicando...'
+                                : `Aplicar em pendentes (${matchingPendingCount})`}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingBonus}
+                              onClick={() => handleToggleBonusCampaign(c)}
+                              className="ios-btn-secondary text-xs"
+                            >
+                              {c.active ? 'Pausar' : 'Ativar'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditBonusForm(c)}
+                              className="rounded-lg p-1.5 text-[#636366] hover:bg-[#007AFF]/10 hover:text-[#007AFF] dark:text-[#AEAEB2] dark:hover:bg-[#0A84FF]/20"
+                              title="Editar bonificação"
+                            >
+                              <Edit3 className="h-4 w-4" />
+                            </button>
+                            {confirmDeleteBonusId === c.id ? (
+                              <span className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={savingBonus}
+                                  onClick={() => handleDeleteBonusCampaign(c.id)}
+                                  className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] dark:bg-[#FF453A]"
+                                >
+                                  Excluir
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteBonusId(null)}
+                                  className="ios-btn-secondary px-2 py-1 text-[11px]"
+                                >
+                                  Não
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteBonusId(c.id)}
+                                className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                                title="Excluir bonificação"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-4 grid grid-cols-1 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs sm:grid-cols-3 dark:bg-[#2C2C2E]">
+                      <div>
+                        <span className="text-[#636366] dark:text-[#AEAEB2]">
+                          Acréscimo na Fatura do Cliente
+                        </span>
+                        <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                          + {formatBRL(c.clientBonusAmount)} / rota
+                        </p>
+                      </div>
+                      <div>
+                        <span className="text-[#636366] dark:text-[#AEAEB2]">
+                          Repasse Pago ao Motorista
+                        </span>
+                        <p className="mt-0.5 font-mono text-sm font-bold text-[#15803D] dark:text-[#30D158]">
+                          + {formatBRL(c.driverBonusAmount)} / rota
+                        </p>
+                      </div>
+                      <div>
+                        <span className="text-[#636366] dark:text-[#AEAEB2]">
+                          Impacto no Lucro Bruto
+                        </span>
+                        <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                          {c.clientBonusAmount === c.driverBonusAmount
+                            ? 'R$ 0,00 (Repasse integral 1:1)'
+                            : formatBRL(c.clientBonusAmount - c.driverBonusAmount)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
       )}
 
@@ -1524,6 +2096,42 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   <option value="pago_empresa">Pago pela Empresa</option>
                   <option value="acerto_separado">Acerto Separado</option>
                 </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Cliente Principal / Padrão (Recebimento Automático)
+                </label>
+                <input
+                  type="text"
+                  disabled={!isAdmin}
+                  value={defaultClientName}
+                  onChange={(e) => setDefaultClientName(e.target.value)}
+                  placeholder="DHL"
+                  className="ios-input mt-1 w-full py-2"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-[12px] bg-[#F2F2F7] px-3.5 py-2.5 dark:bg-[#2C2C2E]">
+                <span className="text-xs font-medium text-[#1D1D1F] dark:text-white">
+                  Baixar recebimento do cliente ({defaultClientName.trim() || 'DHL'}) automaticamente ao pagar motorista
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={!isAdmin}
+                  aria-checked={autoReceiveClient}
+                  onClick={() => isAdmin && setAutoReceiveClient((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                    autoReceiveClient
+                      ? 'bg-[#34C759] dark:bg-[#30D158]'
+                      : 'bg-black/15 dark:bg-white/20'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                      autoReceiveClient ? 'translate-x-5.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
               </div>
               <div className="flex items-center justify-between gap-3 rounded-[12px] bg-[#F2F2F7] px-3.5 py-2.5 dark:bg-[#2C2C2E]">
                 <span className="text-xs font-medium text-[#1D1D1F] dark:text-white">

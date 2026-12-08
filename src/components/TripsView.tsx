@@ -1,7 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Ban, Copy, Edit3, Eye, History, RotateCcw, Search, Trash2, Truck, X } from 'lucide-react';
 import { useEscapeKey } from '../hooks/useEscapeKey';
-import { calculateTripFinancials, formatBRL, type OfficialPricingConfig } from '../lib/pricing';
+import {
+  calculateTripFinancials,
+  formatBRL,
+  resolveTripBonus,
+  type OfficialPricingConfig,
+} from '../lib/pricing';
 import {
   cancelTrip,
   deleteTripWithTollsAdmin,
@@ -75,6 +80,9 @@ export const TripsView: React.FC<TripsViewProps> = ({
     km: 0,
     companyExpenses: 0,
     driverExtraPayment: 0,
+    clientBonusAmount: 0,
+    driverBonusAmount: 0,
+    bonusCampaignLabel: '',
     useCustomNegotiated: false,
     customClientBilling: 0,
     customAggregatePayment: 0,
@@ -141,11 +149,21 @@ export const TripsView: React.FC<TripsViewProps> = ({
   const openEdit = (trip: Trip) => {
     setErrorMsg(null);
     setEditingTrip(trip);
+    const baseClient =
+      typeof trip.pricingSnapshot?.clientBilling === 'number' &&
+      trip.pricingSnapshot.clientBilling > 0
+        ? trip.pricingSnapshot.clientBilling
+        : Math.max(0, trip.clientBilling - (trip.clientBonusAmount ?? 0));
     const baseAgg =
       typeof trip.pricingSnapshot?.aggregatePayment === 'number' &&
       trip.pricingSnapshot.aggregatePayment > 0
         ? trip.pricingSnapshot.aggregatePayment
-        : Math.max(0, trip.aggregatePayment - (trip.driverExtraPayment ?? 0));
+        : Math.max(
+            0,
+            trip.aggregatePayment -
+              (trip.driverBonusAmount ?? 0) -
+              (trip.driverExtraPayment ?? 0)
+          );
     setEditForm({
       tripDate: trip.tripDate,
       driverId: trip.driverId,
@@ -155,8 +173,11 @@ export const TripsView: React.FC<TripsViewProps> = ({
       km: trip.km,
       companyExpenses: trip.companyExpenses,
       driverExtraPayment: trip.driverExtraPayment ?? 0,
+      clientBonusAmount: trip.clientBonusAmount ?? 0,
+      driverBonusAmount: trip.driverBonusAmount ?? 0,
+      bonusCampaignLabel: trip.bonusCampaignLabel || '',
       useCustomNegotiated: Boolean(trip.customNegotiatedPricing),
-      customClientBilling: trip.clientBilling,
+      customClientBilling: baseClient,
       customAggregatePayment: baseAgg,
       receiptRef: trip.receiptRef || '',
       notes: trip.notes || '',
@@ -175,11 +196,18 @@ export const TripsView: React.FC<TripsViewProps> = ({
     return calculateTripFinancials({
       km: Number(editForm.km || 0),
       vehicleCategory: editForm.vehicleCategory,
+      tripDate: editForm.tripDate,
+      clientId: editForm.clientId || undefined,
       tolls: tolls
         .filter((t) => t.tripId === editingTrip.id)
         .map((t) => ({ amount: t.amount, reimbursementStatus: t.reimbursementStatus })),
       companyExpenses: Number(editForm.companyExpenses || 0),
       driverExtraPayment: Number(editForm.driverExtraPayment || 0),
+      bonusOverride: {
+        clientBonusAmount: Number(editForm.clientBonusAmount || 0),
+        driverBonusAmount: Number(editForm.driverBonusAmount || 0),
+        label: editForm.bonusCampaignLabel || undefined,
+      },
       pricingConfig,
       customOverride,
     });
@@ -236,6 +264,9 @@ export const TripsView: React.FC<TripsViewProps> = ({
           km: Number(editForm.km),
           companyExpenses: Number(editForm.companyExpenses),
           driverExtraPayment: Math.max(0, Number(editForm.driverExtraPayment || 0)),
+          clientBonusAmount: Math.max(0, Number(editForm.clientBonusAmount || 0)),
+          driverBonusAmount: Math.max(0, Number(editForm.driverBonusAmount || 0)),
+          bonusCampaignLabel: editForm.bonusCampaignLabel || undefined,
           customOverride,
           receiptRef: editForm.receiptRef,
           notes: editForm.notes,
@@ -253,6 +284,14 @@ export const TripsView: React.FC<TripsViewProps> = ({
   };
 
   const handleCopyTripSummary = async (trip: Trip) => {
+    const aggNotes = [
+      (trip.driverBonusAmount ?? 0) > 0
+        ? `bonif. ${formatBRL(trip.driverBonusAmount ?? 0)}`
+        : null,
+      (trip.driverExtraPayment ?? 0) > 0
+        ? `adic. ${formatBRL(trip.driverExtraPayment ?? 0)}`
+        : null,
+    ].filter(Boolean);
     const text = [
       `*EL NATHAN TRANSPORTES — ${trip.tripNumber}*`,
       `Data: ${trip.tripDate}`,
@@ -260,7 +299,9 @@ export const TripsView: React.FC<TripsViewProps> = ({
       `Veículo: ${trip.vehicleCategory} (${trip.vehiclePlate})`,
       trip.clientName ? `Cliente: ${trip.clientName}` : null,
       `Quilometragem: ${trip.km} km`,
-      `Valor Agregado: ${formatBRL(trip.aggregatePayment)}${(trip.driverExtraPayment ?? 0) > 0 ? ` (incl. adicional ${formatBRL(trip.driverExtraPayment ?? 0)})` : ''}`,
+      `Valor Agregado: ${formatBRL(trip.aggregatePayment)}${
+        aggNotes.length > 0 ? ` (incl. ${aggNotes.join(' + ')})` : ''
+      }`,
       trip.tollsTotal > 0 ? `Pedágios: ${formatBRL(trip.tollsTotal)}` : null,
       `Status: ${STATUS_LABEL[trip.paymentStatus] || trip.paymentStatus}`,
     ]
@@ -481,10 +522,20 @@ export const TripsView: React.FC<TripsViewProps> = ({
                     </td>
                     <td className="px-3 py-3 text-right font-mono text-xs">{trip.km} km</td>
                     <td className="px-3 py-3 text-right font-mono text-xs font-medium">
-                      {formatBRL(trip.clientBilling)}
+                      <span>{formatBRL(trip.clientBilling)}</span>
+                      {(trip.clientBonusAmount ?? 0) > 0 && (
+                        <span className="block text-[10px] font-semibold text-[#007AFF] dark:text-[#0A84FF]">
+                          +{formatBRL(trip.clientBonusAmount ?? 0)} bonif.
+                        </span>
+                      )}
                     </td>
                     <td className="px-3 py-3 text-right font-mono text-xs">
                       <span>{formatBRL(trip.aggregatePayment)}</span>
+                      {(trip.driverBonusAmount ?? 0) > 0 && (
+                        <span className="block text-[10px] font-semibold text-[#15803D] dark:text-[#30D158]">
+                          +{formatBRL(trip.driverBonusAmount ?? 0)} bonif.
+                        </span>
+                      )}
                       {(trip.driverExtraPayment ?? 0) > 0 && (
                         <span className="block text-[10px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
                           +{formatBRL(trip.driverExtraPayment ?? 0)} adic.
@@ -657,6 +708,12 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 <p className="mt-0.5 font-mono font-semibold">
                   {formatBRL(selectedTrip.clientBilling)}
                 </p>
+                {(selectedTrip.clientBonusAmount ?? 0) > 0 && (
+                  <p className="font-mono text-[11px] font-medium text-[#007AFF] dark:text-[#0A84FF]">
+                    Tab. {formatBRL(selectedTrip.clientBilling - (selectedTrip.clientBonusAmount ?? 0))} +{' '}
+                    {formatBRL(selectedTrip.clientBonusAmount ?? 0)} bonif.
+                  </p>
+                )}
               </div>
               <div>
                 <span className="text-[#636366] dark:text-[#AEAEB2]">
@@ -665,9 +722,21 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 <p className="mt-0.5 font-mono font-semibold">
                   {formatBRL(selectedTrip.aggregatePayment)}
                 </p>
-                {(selectedTrip.driverExtraPayment ?? 0) > 0 && (
+                {((selectedTrip.driverBonusAmount ?? 0) > 0 ||
+                  (selectedTrip.driverExtraPayment ?? 0) > 0) && (
                   <p className="font-mono text-[11px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
-                    Tab. {formatBRL(selectedTrip.aggregatePayment - (selectedTrip.driverExtraPayment ?? 0))} + {formatBRL(selectedTrip.driverExtraPayment ?? 0)} adic.
+                    Tab.{' '}
+                    {formatBRL(
+                      selectedTrip.aggregatePayment -
+                        (selectedTrip.driverBonusAmount ?? 0) -
+                        (selectedTrip.driverExtraPayment ?? 0)
+                    )}
+                    {(selectedTrip.driverBonusAmount ?? 0) > 0
+                      ? ` + ${formatBRL(selectedTrip.driverBonusAmount ?? 0)} bonif.`
+                      : ''}
+                    {(selectedTrip.driverExtraPayment ?? 0) > 0
+                      ? ` + ${formatBRL(selectedTrip.driverExtraPayment ?? 0)} adic.`
+                      : ''}
                   </p>
                 )}
               </div>
@@ -899,7 +968,26 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 <input
                   type="date"
                   value={editForm.tripDate}
-                  onChange={(e) => setEditForm((f) => ({ ...f, tripDate: e.target.value }))}
+                  onChange={(e) => {
+                    const nextDate = e.target.value;
+                    setEditForm((f) => {
+                      if (!f.recalculateFromTable) {
+                        return { ...f, tripDate: nextDate };
+                      }
+                      const bonus = resolveTripBonus({
+                        tripDate: nextDate,
+                        clientId: f.clientId || undefined,
+                        pricingConfig,
+                      });
+                      return {
+                        ...f,
+                        tripDate: nextDate,
+                        clientBonusAmount: bonus.clientBonusAmount,
+                        driverBonusAmount: bonus.driverBonusAmount,
+                        bonusCampaignLabel: bonus.label || '',
+                      };
+                    });
+                  }}
                   required
                   className="ios-input mt-1 w-full py-2"
                 />
@@ -1012,13 +1100,68 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   className="ios-input mt-1 w-full py-2 font-mono"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Bonificação Cliente (R$)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={editForm.clientBonusAmount}
+                  onChange={(e) =>
+                    setEditForm((f) => ({
+                      ...f,
+                      clientBonusAmount: Math.max(0, Number(e.target.value) || 0),
+                    }))
+                  }
+                  className="ios-input mt-1 w-full py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Repasse Bonificação Motorista (R$)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={editForm.driverBonusAmount}
+                  onChange={(e) =>
+                    setEditForm((f) => ({
+                      ...f,
+                      driverBonusAmount: Math.max(0, Number(e.target.value) || 0),
+                    }))
+                  }
+                  className="ios-input mt-1 w-full py-2 font-mono"
+                />
+              </div>
               <div className="sm:col-span-2">
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
                   Cliente
                 </label>
                 <select
                   value={editForm.clientId}
-                  onChange={(e) => setEditForm((f) => ({ ...f, clientId: e.target.value }))}
+                  onChange={(e) => {
+                    const nextClientId = e.target.value;
+                    setEditForm((f) => {
+                      if (!f.recalculateFromTable) {
+                        return { ...f, clientId: nextClientId };
+                      }
+                      const bonus = resolveTripBonus({
+                        tripDate: f.tripDate,
+                        clientId: nextClientId || undefined,
+                        pricingConfig,
+                      });
+                      return {
+                        ...f,
+                        clientId: nextClientId,
+                        clientBonusAmount: bonus.clientBonusAmount,
+                        driverBonusAmount: bonus.driverBonusAmount,
+                        bonusCampaignLabel: bonus.label || '',
+                      };
+                    });
+                  }}
                   className="ios-input mt-1 w-full py-2"
                 >
                   <option value="">Não informado</option>
@@ -1062,7 +1205,24 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   role="switch"
                   aria-checked={editForm.recalculateFromTable}
                   onClick={() =>
-                    setEditForm((f) => ({ ...f, recalculateFromTable: !f.recalculateFromTable }))
+                    setEditForm((f) => {
+                      const nextRecalc = !f.recalculateFromTable;
+                      if (!nextRecalc) {
+                        return { ...f, recalculateFromTable: false };
+                      }
+                      const bonus = resolveTripBonus({
+                        tripDate: f.tripDate,
+                        clientId: f.clientId || undefined,
+                        pricingConfig,
+                      });
+                      return {
+                        ...f,
+                        recalculateFromTable: true,
+                        clientBonusAmount: bonus.clientBonusAmount,
+                        driverBonusAmount: bonus.driverBonusAmount,
+                        bonusCampaignLabel: bonus.label || '',
+                      };
+                    })
                   }
                   className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
                     editForm.recalculateFromTable
@@ -1139,18 +1299,29 @@ export const TripsView: React.FC<TripsViewProps> = ({
               {editingTrip && (() => {
                 const extraPay = Math.max(0, Number(editForm.driverExtraPayment || 0));
                 const expPay = Math.max(0, Number(editForm.companyExpenses || 0));
-                const previewClient =
+                const cliBonus = Math.max(0, Number(editForm.clientBonusAmount || 0));
+                const drvBonus = Math.max(0, Number(editForm.driverBonusAmount || 0));
+                const baseCli =
                   editForm.recalculateFromTable && editBaseCalc && !editBaseCalc.outOfRange
-                    ? editBaseCalc.clientBilling
-                    : editingTrip.clientBilling;
+                    ? editBaseCalc.baseClientBilling
+                    : typeof editingTrip.pricingSnapshot?.clientBilling === 'number' &&
+                      editingTrip.pricingSnapshot.clientBilling > 0
+                    ? editingTrip.pricingSnapshot.clientBilling
+                    : Math.max(0, editingTrip.clientBilling - (editingTrip.clientBonusAmount ?? 0));
+                const previewClient = baseCli + cliBonus;
                 const baseAgg =
                   editForm.recalculateFromTable && editBaseCalc && !editBaseCalc.outOfRange
                     ? editBaseCalc.baseAggregatePayment
                     : typeof editingTrip.pricingSnapshot?.aggregatePayment === 'number' &&
                       editingTrip.pricingSnapshot.aggregatePayment > 0
                     ? editingTrip.pricingSnapshot.aggregatePayment
-                    : Math.max(0, editingTrip.aggregatePayment - (editingTrip.driverExtraPayment ?? 0));
-                const previewAgg = baseAgg + extraPay;
+                    : Math.max(
+                        0,
+                        editingTrip.aggregatePayment -
+                          (editingTrip.driverBonusAmount ?? 0) -
+                          (editingTrip.driverExtraPayment ?? 0)
+                      );
+                const previewAgg = baseAgg + drvBonus + extraPay;
                 const previewGross = previewClient - previewAgg;
                 const previewNet =
                   previewGross -

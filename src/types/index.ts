@@ -1,4 +1,4 @@
-import type { PricingBracket, TollReimbursementStatus } from '../lib/pricing';
+import type { BonusCampaign, PricingBracket, TollReimbursementStatus } from '../lib/pricing';
 
 export interface AppSessionUser {
   uid: string;
@@ -90,6 +90,7 @@ export interface PricingTableDoc {
   version: number;
   aggregateBrackets: PricingBracket[];
   clientBrackets: PricingBracket[];
+  bonusCampaigns?: BonusCampaign[];
   updatedBy?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -115,6 +116,9 @@ export interface Trip {
   clientBracketLabel: string;
   aggregateBracketLabel: string;
   clientBilling: number;
+  clientBonusAmount?: number;
+  driverBonusAmount?: number;
+  bonusCampaignLabel?: string;
   driverExtraPayment?: number;
   aggregatePayment: number;
   grossProfit: number;
@@ -223,6 +227,7 @@ export interface ClientInvoice {
   receiptRef?: string;
   notes?: string;
   status: 'aberta' | 'recebida' | 'cancelada';
+  autoSettledPaymentId?: string;
   createdBy?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -259,6 +264,8 @@ export interface AppSettings {
   companyName: string;
   defaultTollRule: TollReimbursementStatus;
   requireConfirmationBeforeSave: boolean;
+  autoReceiveClientOnDriverPay?: boolean;
+  defaultClientName?: string;
   nextTripSeq: number;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -292,6 +299,7 @@ export interface ParsedTripDraft {
   tolls: ParsedTollDraft[];
   companyExpenses: number;
   driverExtraPayment?: number;
+  bonusDisabled?: boolean;
   customClientBilling?: number;
   customAggregatePayment?: number;
   useCustomNegotiated?: boolean;

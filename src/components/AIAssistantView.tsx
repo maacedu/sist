@@ -18,6 +18,7 @@ import {
 import {
   calculateTripFinancials,
   formatBRL,
+  resolveTripBonus,
   type OfficialPricingConfig,
   type TollReimbursementStatus,
 } from '../lib/pricing';
@@ -106,6 +107,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   // Quick Simulator state
   const [simCategory, setSimCategory] = useState('VAN');
   const [simKm, setSimKm] = useState<number>(275);
+  const [simDate, setSimDate] = useState<string>(() => getLocalIsoDate());
   const [simExtraPay, setSimExtraPay] = useState<number>(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -162,10 +164,11 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
       calculateTripFinancials({
         km: simKm,
         vehicleCategory: simCategory,
+        tripDate: simDate,
         driverExtraPayment: simExtraPay,
         pricingConfig,
       }),
-    [simKm, simCategory, simExtraPay, pricingConfig]
+    [simKm, simCategory, simDate, simExtraPay, pricingConfig]
   );
 
   const todaySummary = useMemo(() => {
@@ -465,9 +468,10 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     driver: Driver | null,
     kmValue = 100,
     categoryOverride?: string,
-    extraPayOverride = 0
+    extraPayOverride = 0,
+    tripDateOverride?: string
   ) => {
-    const todayDate = getLocalIsoDate();
+    const todayDate = tripDateOverride || getLocalIsoDate();
     const chosenCat = categoryOverride || driver?.defaultVehicleCategory || 'VAN';
     const matchingVehicle = driver?.vehicles.find(
       (v) => v.category.toUpperCase() === chosenCat.toUpperCase()
@@ -545,6 +549,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         tolls: draft.tolls,
         companyExpenses: draft.companyExpenses,
         driverExtraPayment: draft.driverExtraPayment ?? 0,
+        bonusOverride: draft.bonusDisabled ? null : undefined,
         customOverride,
         notes: draft.notes,
         source: draft.source,
@@ -578,6 +583,9 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
       const calc = calculateTripFinancials({
         km: d.km,
         vehicleCategory: d.vehicleCategory,
+        tripDate: d.tripDate,
+        clientId: d.clientId || undefined,
+        bonusOverride: d.bonusDisabled ? null : undefined,
         pricingConfig,
         customOverride,
       });
@@ -615,6 +623,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
           tolls: draft.tolls,
           companyExpenses: draft.companyExpenses,
           driverExtraPayment: draft.driverExtraPayment ?? 0,
+          bonusOverride: draft.bonusDisabled ? null : undefined,
           customOverride,
           notes: draft.notes,
           source: draft.source,
@@ -750,6 +759,17 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Data da Rota
+                  </label>
+                  <input
+                    type="date"
+                    value={simDate}
+                    onChange={(e) => setSimDate(e.target.value)}
+                    className="ios-input mt-1 bg-white py-2 font-mono text-xs font-semibold dark:bg-[#1C1C1E]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
                     Adicional Agregado (R$)
                   </label>
                   <input
@@ -777,6 +797,11 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <p className="font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
                       {formatBRL(simCalc.clientBilling)}
                     </p>
+                    {simCalc.clientBonusAmount > 0 && (
+                      <p className="font-mono text-[10px] text-[#007AFF] dark:text-[#0A84FF]">
+                        {formatBRL(simCalc.baseClientBilling)} + {formatBRL(simCalc.clientBonusAmount)} bonif.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <span className="text-[#636366] dark:text-[#AEAEB2]">
@@ -785,9 +810,13 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <p className="font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
                       {formatBRL(simCalc.aggregatePayment)}
                     </p>
-                    {simExtraPay > 0 && (
+                    {(simCalc.driverBonusAmount > 0 || simExtraPay > 0) && (
                       <p className="font-mono text-[10px] text-[#636366] dark:text-[#AEAEB2]">
-                        {formatBRL(simCalc.baseAggregatePayment)} + {formatBRL(simExtraPay)} adic.
+                        {formatBRL(simCalc.baseAggregatePayment)}
+                        {simCalc.driverBonusAmount > 0
+                          ? ` + ${formatBRL(simCalc.driverBonusAmount)} bonif.`
+                          : ''}
+                        {simExtraPay > 0 ? ` + ${formatBRL(simExtraPay)} adic.` : ''}
                       </p>
                     )}
                   </div>
@@ -809,7 +838,13 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        openManualDraft(activeDrivers[0] ?? null, simKm, simCategory, simExtraPay)
+                        openManualDraft(
+                          activeDrivers[0] ?? null,
+                          simKm,
+                          simCategory,
+                          simExtraPay,
+                          simDate
+                        )
                       }
                       className="ios-btn-primary"
                     >
@@ -819,6 +854,48 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                 </div>
               )}
             </div>
+            {(pricingConfig.bonusCampaigns ?? []).some(
+              (c) => c.active && c.endDate >= getLocalIsoDate()
+            ) && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.06] pt-2.5 text-[11px] dark:border-white/[0.08]">
+                <span className="text-[#007AFF] dark:text-[#0A84FF]">
+                  {simCalc.clientBonusAmount > 0 || simCalc.driverBonusAmount > 0
+                    ? `Bonificação ativa aplicada nesta data (${simCalc.appliedBonusLabel}): Cliente +${formatBRL(
+                        simCalc.clientBonusAmount
+                      )} → Motorista +${formatBRL(simCalc.driverBonusAmount)}.`
+                    : (() => {
+                        const upcoming = (pricingConfig.bonusCampaigns ?? []).find(
+                          (c) => c.active && c.endDate >= getLocalIsoDate()
+                        );
+                        return upcoming
+                          ? `Campanha programada: ${upcoming.name} (+${formatBRL(
+                              upcoming.driverBonusAmount
+                            )} por rota de ${upcoming.startDate.split('-').reverse().join('/')} a ${upcoming.endDate
+                              .split('-')
+                              .reverse()
+                              .join('/')}).`
+                          : '';
+                      })()}
+                </span>
+                {simCalc.clientBonusAmount === 0 &&
+                  simCalc.driverBonusAmount === 0 &&
+                  (() => {
+                    const upcoming = (pricingConfig.bonusCampaigns ?? []).find(
+                      (c) => c.active && c.endDate >= getLocalIsoDate()
+                    );
+                    if (!upcoming) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setSimDate(upcoming.startDate)}
+                        className="font-semibold text-[#007AFF] hover:underline dark:text-[#0A84FF]"
+                      >
+                        Simular com data da bonificação ({upcoming.startDate.split('-').reverse().join('/')})
+                      </button>
+                    );
+                  })()}
+              </div>
+            )}
           </div>
         )}
 
@@ -1000,6 +1077,13 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
             const tableCheck = calculateTripFinancials({
               km: draft.km,
               vehicleCategory: draft.vehicleCategory,
+              tripDate: draft.tripDate,
+              clientId: draft.clientId || undefined,
+              pricingConfig,
+            });
+            const eligibleBonus = resolveTripBonus({
+              tripDate: draft.tripDate,
+              clientId: draft.clientId || undefined,
               pricingConfig,
             });
             const customOverride = draft.useCustomNegotiated
@@ -1011,12 +1095,15 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
             const calc = calculateTripFinancials({
               km: draft.km,
               vehicleCategory: draft.vehicleCategory,
+              tripDate: draft.tripDate,
+              clientId: draft.clientId || undefined,
               tolls: draft.tolls.map((t) => ({
                 amount: t.amount,
                 reimbursementStatus: t.reimbursementStatus,
               })),
               companyExpenses: draft.companyExpenses,
               driverExtraPayment: draft.driverExtraPayment ?? 0,
+              bonusOverride: draft.bonusDisabled ? null : undefined,
               pricingConfig,
               customOverride,
             });
@@ -1297,6 +1384,36 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   </div>
                 </div>
 
+                {(eligibleBonus.clientBonusAmount > 0 || eligibleBonus.driverBonusAmount > 0) && (
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[#007AFF]/20 bg-[#007AFF]/[0.06] px-4 py-2.5 text-xs dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/[0.14]">
+                    <div>
+                      <span className="font-bold text-[#007AFF] dark:text-[#0A84FF]">
+                        {draft.bonusDisabled
+                          ? 'Bonificação do período desativada nesta rota'
+                          : `Bonificação do período aplicada (${eligibleBonus.label})`}
+                      </span>
+                      <span className="ml-2 text-[#3A3A3C] dark:text-[#EBEBF5]/85">
+                        Cliente +{formatBRL(eligibleBonus.clientBonusAmount)} → Motorista +
+                        {formatBRL(eligibleBonus.driverBonusAmount)}
+                      </span>
+                    </div>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-[#1D1D1F] dark:text-white">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.bonusDisabled)}
+                        onChange={(e) =>
+                          updateDraft(draft.draftId, (cur) => ({
+                            ...cur,
+                            bonusDisabled: e.target.checked,
+                          }))
+                        }
+                        className="h-3.5 w-3.5 accent-[#007AFF]"
+                      />
+                      Desativar nesta rota
+                    </label>
+                  </div>
+                )}
+
                 {/* Official Cross-Table Financial Breakdown */}
                 <div className="mt-5 grid grid-cols-2 gap-4 rounded-[16px] bg-[#F2F2F7]/85 p-4 sm:grid-cols-3 lg:grid-cols-7 dark:bg-[#2C2C2E]/80">
                   <div>
@@ -1306,6 +1423,11 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <p className="mt-1 font-mono text-base font-bold text-[#1D1D1F] dark:text-white">
                       {formatBRL(calc.clientBilling)}
                     </p>
+                    {calc.clientBonusAmount > 0 && (
+                      <p className="font-mono text-[10px] font-medium text-[#007AFF] dark:text-[#0A84FF]">
+                        Tab. {formatBRL(calc.baseClientBilling)} + {formatBRL(calc.clientBonusAmount)} bonif.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
@@ -1314,9 +1436,15 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <p className="mt-1 font-mono text-base font-bold text-[#1D1D1F] dark:text-white">
                       {formatBRL(calc.aggregatePayment)}
                     </p>
-                    {calc.driverExtraPayment > 0 && (
+                    {(calc.driverBonusAmount > 0 || calc.driverExtraPayment > 0) && (
                       <p className="font-mono text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
-                        Tab. {formatBRL(calc.baseAggregatePayment)} + {formatBRL(calc.driverExtraPayment)} adic.
+                        Tab. {formatBRL(calc.baseAggregatePayment)}
+                        {calc.driverBonusAmount > 0
+                          ? ` + ${formatBRL(calc.driverBonusAmount)} bonif.`
+                          : ''}
+                        {calc.driverExtraPayment > 0
+                          ? ` + ${formatBRL(calc.driverExtraPayment)} adic.`
+                          : ''}
                       </p>
                     )}
                   </div>
@@ -1687,10 +1815,20 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                       {trip.km} km
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs font-medium text-[#1D1D1F] dark:text-white">
-                      {formatBRL(trip.clientBilling)}
+                      <span>{formatBRL(trip.clientBilling)}</span>
+                      {(trip.clientBonusAmount ?? 0) > 0 && (
+                        <span className="block text-[10px] font-semibold text-[#007AFF] dark:text-[#0A84FF]">
+                          +{formatBRL(trip.clientBonusAmount ?? 0)} bonif.
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
                       <span>{formatBRL(trip.aggregatePayment)}</span>
+                      {(trip.driverBonusAmount ?? 0) > 0 && (
+                        <span className="block text-[10px] font-semibold text-[#15803D] dark:text-[#30D158]">
+                          +{formatBRL(trip.driverBonusAmount ?? 0)} bonif.
+                        </span>
+                      )}
                       {(trip.driverExtraPayment ?? 0) > 0 && (
                         <span className="block text-[10px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
                           +{formatBRL(trip.driverExtraPayment ?? 0)} adic.

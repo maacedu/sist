@@ -108,6 +108,7 @@
         "version": { "type": "number" },
         "aggregateBrackets": { "type": "array" },
         "clientBrackets": { "type": "array" },
+        "bonusCampaigns": { "type": "array" },
         "updatedBy": { "type": "string", "maxLength": 200 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -133,6 +134,9 @@
         "clientBracketLabel": { "type": "string", "maxLength": 40 },
         "aggregateBracketLabel": { "type": "string", "maxLength": 40 },
         "clientBilling": { "type": "number" },
+        "clientBonusAmount": { "type": "number" },
+        "driverBonusAmount": { "type": "number" },
+        "bonusCampaignLabel": { "type": "string", "maxLength": 200 },
         "driverExtraPayment": { "type": "number" },
         "aggregatePayment": { "type": "number" },
         "grossProfit": { "type": "number" },
@@ -263,6 +267,7 @@
         "receiptRef": { "type": "string", "maxLength": 300 },
         "notes": { "type": "string", "maxLength": 1000 },
         "status": { "type": "string", "enum": ["aberta", "recebida", "cancelada"] },
+        "autoSettledPaymentId": { "type": "string", "maxLength": 128 },
         "createdBy": { "type": "string", "maxLength": 200 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -311,6 +316,8 @@
         "companyName": { "type": "string", "minLength": 2, "maxLength": 140 },
         "defaultTollRule": { "type": "string", "enum": ["reembolsavel_cliente", "pago_empresa", "adiantado_motorista", "acerto_separado"] },
         "requireConfirmationBeforeSave": { "type": "boolean" },
+        "autoReceiveClientOnDriverPay": { "type": "boolean" },
+        "defaultClientName": { "type": "string", "minLength": 1, "maxLength": 140 },
         "nextTripSeq": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

@@ -17,10 +17,13 @@ import {
   OperationType,
 } from './firebase';
 import {
+  DEFAULT_BONUS_CAMPAIGNS,
   INITIAL_VEHICLE_CATEGORIES,
   OFFICIAL_PRICING_CONFIG,
   calculateTripFinancials,
+  resolveTripBonus,
   roundCurrency,
+  type BonusCampaign,
   type OfficialPricingConfig,
   type TollReimbursementStatus,
 } from './pricing';
@@ -57,6 +60,7 @@ interface SavedDefaultPricing {
   name: string;
   aggregateBrackets: PricingTableDoc['aggregateBrackets'];
   clientBrackets: PricingTableDoc['clientBrackets'];
+  bonusCampaigns?: BonusCampaign[];
   updatedBy?: string;
   updatedAt?: string;
 }
@@ -77,6 +81,7 @@ function loadSavedDefaultPricing(): SavedDefaultPricing | null {
         name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : 'Tabela Padrão Personalizada',
         aggregateBrackets: parsed.aggregateBrackets,
         clientBrackets: parsed.clientBrackets,
+        bonusCampaigns: Array.isArray(parsed.bonusCampaigns) ? parsed.bonusCampaigns : undefined,
         updatedBy: parsed.updatedBy || 'Administração',
         updatedAt: parsed.updatedAt,
       };
@@ -92,6 +97,7 @@ function saveCustomDefaultPricing(table: {
   name?: string;
   aggregateBrackets: PricingTableDoc['aggregateBrackets'];
   clientBrackets: PricingTableDoc['clientBrackets'];
+  bonusCampaigns?: BonusCampaign[];
   updatedBy?: string;
   updatedAt?: string;
 }): void {
@@ -101,6 +107,7 @@ function saveCustomDefaultPricing(table: {
       name: table.name || 'Tabela Padrão Personalizada',
       aggregateBrackets: table.aggregateBrackets,
       clientBrackets: table.clientBrackets,
+      bonusCampaigns: Array.isArray(table.bonusCampaigns) ? table.bonusCampaigns : undefined,
       updatedBy: table.updatedBy || 'Administração',
       updatedAt: table.updatedAt || nowIso(),
     };
@@ -367,7 +374,15 @@ function startFirestoreSync() {
           return;
         }
         if (cfg.storeKey === 'pricingTables') {
-          const incomingTop = resolveActivePricingTable(docs as unknown as PricingTableDoc[]);
+          const normalizedDocs = docs.map((d) => {
+            const pt = d as unknown as PricingTableDoc;
+            return Array.isArray(pt.bonusCampaigns)
+              ? d
+              : { ...d, bonusCampaigns: DEFAULT_BONUS_CAMPAIGNS };
+          });
+          const incomingTop = resolveActivePricingTable(
+            normalizedDocs as unknown as PricingTableDoc[]
+          );
           const existingTop = resolveActivePricingTable(
             existingDocs as unknown as PricingTableDoc[]
           );
@@ -384,10 +399,14 @@ function startFirestoreSync() {
               name: incomingTop.name,
               aggregateBrackets: incomingTop.aggregateBrackets,
               clientBrackets: incomingTop.clientBrackets,
+              bonusCampaigns: incomingTop.bonusCampaigns,
               updatedBy: incomingTop.updatedBy,
               updatedAt: typeof incomingTop.updatedAt === 'string' ? incomingTop.updatedAt : undefined,
             });
           }
+          (current as unknown as Record<string, unknown>)[cfg.storeKey] = normalizedDocs;
+          persistWorkspace(current, { syncToCloud: false });
+          return;
         }
         (current as unknown as Record<string, unknown>)[cfg.storeKey] = docs;
         persistWorkspace(current, { syncToCloud: false });
@@ -652,6 +671,7 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
       name: 'Tabelas Oficiais El Nathan Transportes',
       aggregateBrackets: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
       clientBrackets: OFFICIAL_PRICING_CONFIG.clientBrackets,
+      bonusCampaigns: DEFAULT_BONUS_CAMPAIGNS,
       updatedBy: 'Sistema',
     };
     store.pricingTables = [
@@ -663,6 +683,7 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
         version: basePricing.version,
         aggregateBrackets: basePricing.aggregateBrackets,
         clientBrackets: basePricing.clientBrackets,
+        bonusCampaigns: basePricing.bonusCampaigns ?? DEFAULT_BONUS_CAMPAIGNS,
         updatedBy: basePricing.updatedBy,
         createdAt: stamp,
         updatedAt: stamp,
@@ -686,23 +707,38 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
         version: savedDefaultPricing.version,
         aggregateBrackets: savedDefaultPricing.aggregateBrackets,
         clientBrackets: savedDefaultPricing.clientBrackets,
+        bonusCampaigns:
+          savedDefaultPricing.bonusCampaigns ??
+          currentCloudPricing.bonusCampaigns ??
+          DEFAULT_BONUS_CAMPAIGNS,
         updatedBy: savedDefaultPricing.updatedBy || 'Administração',
         updatedAt: stamp,
       },
     ];
     shouldPushCustomPricingToCloud = true;
-  } else if (
-    currentCloudPricing &&
-    (currentCloudPricing.version > 1 || currentCloudPricing.updatedBy !== 'Sistema')
-  ) {
-    saveCustomDefaultPricing({
-      version: currentCloudPricing.version,
-      name: currentCloudPricing.name,
-      aggregateBrackets: currentCloudPricing.aggregateBrackets,
-      clientBrackets: currentCloudPricing.clientBrackets,
-      updatedBy: currentCloudPricing.updatedBy,
-      updatedAt: typeof currentCloudPricing.updatedAt === 'string' ? currentCloudPricing.updatedAt : stamp,
-    });
+  } else if (currentCloudPricing) {
+    const resolvedCampaigns = Array.isArray(currentCloudPricing.bonusCampaigns)
+      ? currentCloudPricing.bonusCampaigns
+      : savedDefaultPricing?.bonusCampaigns ?? DEFAULT_BONUS_CAMPAIGNS;
+    if (!Array.isArray(currentCloudPricing.bonusCampaigns)) {
+      store.pricingTables = store.pricingTables.map((pt) =>
+        pt.id === currentCloudPricing.id
+          ? { ...pt, bonusCampaigns: resolvedCampaigns, updatedAt: stamp }
+          : pt
+      );
+      shouldPushCustomPricingToCloud = true;
+    }
+    if (currentCloudPricing.version > 1 || currentCloudPricing.updatedBy !== 'Sistema') {
+      saveCustomDefaultPricing({
+        version: currentCloudPricing.version,
+        name: currentCloudPricing.name,
+        aggregateBrackets: currentCloudPricing.aggregateBrackets,
+        clientBrackets: currentCloudPricing.clientBrackets,
+        bonusCampaigns: resolvedCampaigns,
+        updatedBy: currentCloudPricing.updatedBy,
+        updatedAt: typeof currentCloudPricing.updatedAt === 'string' ? currentCloudPricing.updatedAt : stamp,
+      });
+    }
   }
 
   if (store.settingsList.length === 0) {
@@ -714,6 +750,8 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
         companyName: 'El Nathan Transportes',
         defaultTollRule: 'reembolsavel_cliente',
         requireConfirmationBeforeSave: true,
+        autoReceiveClientOnDriverPay: true,
+        defaultClientName: 'DHL',
         nextTripSeq: 1,
         createdAt: stamp,
         updatedAt: stamp,
@@ -931,6 +969,7 @@ export async function createTripWithTolls(params: {
   tolls: ParsedTollDraft[];
   companyExpenses: number;
   driverExtraPayment?: number;
+  bonusOverride?: { clientBonusAmount: number; driverBonusAmount: number; label?: string } | null;
   customOverride?: { clientBilling: number; aggregatePayment: number } | null;
   receiptRef?: string;
   notes?: string;
@@ -949,12 +988,15 @@ export async function createTripWithTolls(params: {
   const calc = calculateTripFinancials({
     km: params.km,
     vehicleCategory: params.vehicleCategory,
+    tripDate: params.tripDate,
+    clientId: params.client?.id,
     tolls: params.tolls.map((t) => ({
       amount: roundCurrency(Number(t.amount || 0)),
       reimbursementStatus: t.reimbursementStatus,
     })),
     companyExpenses: params.companyExpenses,
     driverExtraPayment: params.driverExtraPayment,
+    bonusOverride: params.bonusOverride,
     pricingConfig: params.pricingConfig,
     customOverride: params.customOverride,
   });
@@ -988,6 +1030,12 @@ export async function createTripWithTolls(params: {
     clientBracketLabel: calc.clientBracketLabel,
     aggregateBracketLabel: calc.aggregateBracketLabel,
     clientBilling: calc.clientBilling,
+    clientBonusAmount: calc.clientBonusAmount > 0 ? calc.clientBonusAmount : undefined,
+    driverBonusAmount: calc.driverBonusAmount > 0 ? calc.driverBonusAmount : undefined,
+    bonusCampaignLabel:
+      calc.clientBonusAmount > 0 || calc.driverBonusAmount > 0
+        ? calc.appliedBonusLabel || undefined
+        : undefined,
     driverExtraPayment: calc.driverExtraPayment > 0 ? calc.driverExtraPayment : undefined,
     aggregatePayment: calc.aggregatePayment,
     grossProfit: calc.grossProfit,
@@ -1056,7 +1104,7 @@ export async function createTripWithTolls(params: {
     entityType: 'trip',
     entityId: tripId,
     action: 'create',
-    summary: `Lançou viagem ${tripNumber}: ${params.driver.name}, ${calc.vehicleCategory}, ${calc.km} km, Fat. R$ ${calc.clientBilling}, Agreg. R$ ${calc.aggregatePayment}${calc.driverExtraPayment > 0 ? ` (Adic. R$ ${calc.driverExtraPayment})` : ''}, Pedágios R$ ${calc.tollsTotal}`,
+    summary: `Lançou viagem ${tripNumber}: ${params.driver.name}, ${calc.vehicleCategory}, ${calc.km} km, Fat. R$ ${calc.clientBilling}, Agreg. R$ ${calc.aggregatePayment}${calc.driverBonusAmount > 0 ? ` (Bonif. R$ ${calc.driverBonusAmount})` : ''}${calc.driverExtraPayment > 0 ? ` (Adic. R$ ${calc.driverExtraPayment})` : ''}, Pedágios R$ ${calc.tollsTotal}`,
   });
 
   persistWorkspace(store);
@@ -1078,6 +1126,9 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     km: number;
     companyExpenses: number;
     driverExtraPayment?: number;
+    clientBonusAmount?: number;
+    driverBonusAmount?: number;
+    bonusCampaignLabel?: string;
     customOverride?: { clientBilling: number; aggregatePayment: number } | null;
     receiptRef?: string;
     notes?: string;
@@ -1095,21 +1146,30 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     roundCurrency(Number(params.updates.driverExtraPayment ?? params.trip.driverExtraPayment ?? 0))
   );
 
-  let clientBilling = params.trip.clientBilling;
+  const existingBaseClient =
+    typeof params.trip.pricingSnapshot?.clientBilling === 'number' &&
+    params.trip.pricingSnapshot.clientBilling > 0
+      ? params.trip.pricingSnapshot.clientBilling
+      : Math.max(0, roundCurrency(params.trip.clientBilling - (params.trip.clientBonusAmount ?? 0)));
+
   const existingBaseAggregate =
     typeof params.trip.pricingSnapshot?.aggregatePayment === 'number' &&
     params.trip.pricingSnapshot.aggregatePayment > 0
       ? params.trip.pricingSnapshot.aggregatePayment
-      : Math.max(0, roundCurrency(params.trip.aggregatePayment - (params.trip.driverExtraPayment ?? 0)));
-  let aggregatePayment = roundCurrency(existingBaseAggregate + sanitizedExtraPay);
-  let clientBracketLabel = params.trip.clientBracketLabel;
-  let aggregateBracketLabel = params.trip.aggregateBracketLabel;
-  let pricingSnapshot = params.trip.pricingSnapshot;
-  let customNegotiated = Boolean(params.trip.customNegotiatedPricing);
+      : Math.max(
+          0,
+          roundCurrency(
+            params.trip.aggregatePayment -
+              (params.trip.driverBonusAmount ?? 0) -
+              (params.trip.driverExtraPayment ?? 0)
+          )
+        );
 
   const calc = calculateTripFinancials({
     km: params.updates.km,
     vehicleCategory: params.updates.vehicleCategory,
+    tripDate: params.updates.tripDate,
+    clientId: params.updates.client?.id,
     tolls: tripTolls.map((t) => ({
       amount: t.amount,
       reimbursementStatus: t.reimbursementStatus,
@@ -1120,16 +1180,55 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     customOverride: params.updates.customOverride,
   });
 
+  let clientBonusAmount = Math.max(
+    0,
+    roundCurrency(
+      Number(
+        params.updates.recalculateFromTable
+          ? params.updates.clientBonusAmount ?? calc.clientBonusAmount
+          : params.updates.clientBonusAmount ?? params.trip.clientBonusAmount ?? 0
+      )
+    )
+  );
+  let driverBonusAmount = Math.max(
+    0,
+    roundCurrency(
+      Number(
+        params.updates.recalculateFromTable
+          ? params.updates.driverBonusAmount ?? calc.driverBonusAmount
+          : params.updates.driverBonusAmount ?? params.trip.driverBonusAmount ?? 0
+      )
+    )
+  );
+  let bonusCampaignLabel = params.updates.recalculateFromTable
+    ? params.updates.bonusCampaignLabel ?? calc.appliedBonusLabel
+    : params.updates.bonusCampaignLabel ?? params.trip.bonusCampaignLabel;
+
+  let clientBilling = roundCurrency(existingBaseClient + clientBonusAmount);
+  let aggregatePayment = roundCurrency(existingBaseAggregate + driverBonusAmount + sanitizedExtraPay);
+  let clientBracketLabel = params.trip.clientBracketLabel;
+  let aggregateBracketLabel = params.trip.aggregateBracketLabel;
+  let pricingSnapshot = params.trip.pricingSnapshot;
+  let customNegotiated = Boolean(params.trip.customNegotiatedPricing);
+
   if (params.updates.recalculateFromTable) {
     if (calc.outOfRange) {
       throw new Error(calc.errorMessage || 'Quilometragem ou categoria fora da tabela.');
     }
-    clientBilling = calc.clientBilling;
-    aggregatePayment = calc.aggregatePayment;
+    clientBilling = roundCurrency(calc.baseClientBilling + clientBonusAmount);
+    aggregatePayment = roundCurrency(calc.baseAggregatePayment + driverBonusAmount + sanitizedExtraPay);
     clientBracketLabel = calc.clientBracketLabel;
     aggregateBracketLabel = calc.aggregateBracketLabel;
     pricingSnapshot = calc.pricingSnapshot;
     customNegotiated = calc.customNegotiatedPricing;
+  }
+
+  if (clientBonusAmount <= 0 && driverBonusAmount <= 0) {
+    clientBonusAmount = 0;
+    driverBonusAmount = 0;
+    bonusCampaignLabel = undefined;
+  } else if (!bonusCampaignLabel?.trim()) {
+    bonusCampaignLabel = 'Bonificação Repasse';
   }
 
   const grossProfit = roundCurrency(clientBilling - aggregatePayment);
@@ -1164,6 +1263,18 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
       pricingSnapshot,
       updatedAt: stamp,
     };
+    if (clientBonusAmount > 0) nextTrip.clientBonusAmount = clientBonusAmount;
+    else delete nextTrip.clientBonusAmount;
+
+    if (driverBonusAmount > 0) nextTrip.driverBonusAmount = driverBonusAmount;
+    else delete nextTrip.driverBonusAmount;
+
+    if (bonusCampaignLabel && (clientBonusAmount > 0 || driverBonusAmount > 0)) {
+      nextTrip.bonusCampaignLabel = bonusCampaignLabel.trim();
+    } else {
+      delete nextTrip.bonusCampaignLabel;
+    }
+
     if (sanitizedExtraPay > 0) {
       nextTrip.driverExtraPayment = sanitizedExtraPay;
     } else {
@@ -1212,7 +1323,7 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     entityType: 'trip',
     entityId: params.trip.id,
     action: 'update',
-    summary: `Corrigiu viagem ${params.trip.tripNumber} (${params.updates.driver.name}, ${params.updates.km} km${sanitizedExtraPay > 0 ? `, Adic. R$ ${sanitizedExtraPay.toFixed(2)}` : ''}, Lucro Bruto R$ ${grossProfit.toFixed(2)})`,
+    summary: `Corrigiu viagem ${params.trip.tripNumber} (${params.updates.driver.name}, ${params.updates.km} km${driverBonusAmount > 0 ? `, Bonif. R$ ${driverBonusAmount.toFixed(2)}` : ''}${sanitizedExtraPay > 0 ? `, Adic. R$ ${sanitizedExtraPay.toFixed(2)}` : ''}, Lucro Bruto R$ ${grossProfit.toFixed(2)})`,
   });
 
   persistWorkspace(store);
@@ -1576,6 +1687,174 @@ export async function deleteTollAndSyncTrip(params: {
 }
 
 // --- Payments Settlement ---
+function autoSettleClientReceivablesInStore(
+  store: WorkspaceSnapshot,
+  params: {
+    user: AppSessionUser;
+    uids: string[];
+    tripsToReceive: Trip[];
+    receivedDate: string;
+    paymentMethod: ReceivablePaymentMethod;
+    fallbackClientName: string;
+    receiptRef?: string;
+    notesContext: string;
+    autoSettledPaymentId?: string;
+    stamp: string;
+  }
+): {
+  receivedTripsCount: number;
+  createdInvoiceNumbers: string[];
+  closedInvoiceNumbers: string[];
+} {
+  const createdInvoiceNumbers: string[] = [];
+  const closedInvoiceNumbers: string[] = [];
+  const unbilledTrips = params.tripsToReceive.filter(
+    (t) =>
+      t.paymentStatus !== 'cancelada' &&
+      !t.clientInvoiceId &&
+      (!t.clientBillingStatus || t.clientBillingStatus === 'a_faturar')
+  );
+  const invoicedTrips = params.tripsToReceive.filter(
+    (t) =>
+      t.paymentStatus !== 'cancelada' &&
+      Boolean(t.clientInvoiceId) &&
+      t.clientBillingStatus !== 'recebido'
+  );
+
+  // 1. Group unbilled trips by client and create received ClientInvoice records
+  const groups = new Map<string, { clientId?: string; clientName: string; trips: Trip[] }>();
+  for (const trip of unbilledTrips) {
+    const resolvedName = trip.clientName?.trim() || params.fallbackClientName;
+    const matchedClient =
+      (trip.clientId ? store.clients.find((c) => c.id === trip.clientId) : undefined) ??
+      store.clients.find((c) => c.name.trim().toLowerCase() === resolvedName.toLowerCase());
+    const resolvedId = trip.clientId || matchedClient?.id;
+    const key = `${resolvedId || ''}::${resolvedName.toLowerCase()}`;
+    const existingGroup = groups.get(key);
+    if (existingGroup) {
+      existingGroup.trips.push(trip);
+    } else {
+      groups.set(key, {
+        clientId: resolvedId,
+        clientName: matchedClient?.name || resolvedName,
+        trips: [trip],
+      });
+    }
+  }
+
+  const tripLinkUpdates = new Map<
+    string,
+    { invoiceId: string; invoiceNumber: string }
+  >();
+  let seqOffset = 1;
+  const dateCompact = params.receivedDate.replace(/-/g, '');
+
+  for (const group of groups.values()) {
+    const invoiceId = makeId('inv');
+    const seqNum = store.clientInvoices.length + seqOffset;
+    seqOffset += 1;
+    const invoiceNumber = `AUTO-${dateCompact}-${String(seqNum).padStart(3, '0')}`;
+    const freightAmount = roundCurrency(
+      group.trips.reduce((sum, t) => sum + t.clientBilling, 0)
+    );
+    const reimbursableTollsAmount = roundCurrency(
+      group.trips.reduce((sum, t) => sum + t.tollsReimbursedByClient, 0)
+    );
+    const totalBilled = roundCurrency(Math.max(0, freightAmount + reimbursableTollsAmount));
+
+    const invoiceRecord = cleanObj({
+      id: invoiceId,
+      ownerId: params.user.uid,
+      authorizedUids: params.uids,
+      invoiceNumber,
+      clientId: group.clientId || undefined,
+      clientName: group.clientName,
+      tripIds: group.trips.map((t) => t.id),
+      freightAmount,
+      reimbursableTollsAmount,
+      adjustmentsAmount: 0,
+      totalBilled,
+      issueDate: params.receivedDate,
+      dueDate: params.receivedDate,
+      paidDate: params.receivedDate,
+      paymentMethod: params.paymentMethod,
+      receiptRef: (params.receiptRef?.trim()
+        ? `Auto (${params.receiptRef.trim()})`
+        : 'Recebimento automático (pgto motorista)'
+      ).slice(0, 300),
+      notes: `Baixa automática de ${group.clientName}: ${params.notesContext}`.slice(0, 1000),
+      status: 'recebida',
+      autoSettledPaymentId: params.autoSettledPaymentId || undefined,
+      createdBy: params.user.displayName || 'Financeiro',
+      createdAt: params.stamp,
+      updatedAt: params.stamp,
+    }) as unknown as ClientInvoice;
+
+    store.clientInvoices.push(invoiceRecord);
+    createdInvoiceNumbers.push(invoiceNumber);
+
+    for (const t of group.trips) {
+      tripLinkUpdates.set(t.id, { invoiceId, invoiceNumber });
+    }
+  }
+
+  // 2. Update trips to clientBillingStatus: 'recebido'
+  const invoicedTripIds = new Set(invoicedTrips.map((t) => t.id));
+  const touchedInvoiceIds = new Set<string>();
+  for (const t of invoicedTrips) {
+    if (t.clientInvoiceId) touchedInvoiceIds.add(t.clientInvoiceId);
+  }
+
+  store.trips = store.trips.map((trip) => {
+    const newLink = tripLinkUpdates.get(trip.id);
+    if (newLink) {
+      return {
+        ...trip,
+        clientBillingStatus: 'recebido',
+        clientInvoiceId: newLink.invoiceId,
+        clientInvoiceNumber: newLink.invoiceNumber,
+        updatedAt: params.stamp,
+      };
+    }
+    if (invoicedTripIds.has(trip.id)) {
+      return {
+        ...trip,
+        clientBillingStatus: 'recebido',
+        updatedAt: params.stamp,
+      };
+    }
+    return trip;
+  });
+
+  // 3. Close any existing 'aberta' invoices whose linked trips are all now 'recebido'
+  if (touchedInvoiceIds.size > 0) {
+    const tripStatusById = new Map(store.trips.map((t) => [t.id, t.clientBillingStatus]));
+    store.clientInvoices = store.clientInvoices.map((inv) => {
+      if (!touchedInvoiceIds.has(inv.id) || inv.status !== 'aberta') return inv;
+      const allTripsReceived =
+        inv.tripIds.length > 0 &&
+        inv.tripIds.every((id) => tripStatusById.get(id) === 'recebido');
+      if (!allTripsReceived) return inv;
+      closedInvoiceNumbers.push(inv.invoiceNumber);
+      return {
+        ...inv,
+        status: 'recebida',
+        paidDate: params.receivedDate,
+        paymentMethod: inv.paymentMethod ?? params.paymentMethod,
+        receiptRef:
+          inv.receiptRef || `Recebimento automático (${params.notesContext})`.slice(0, 300),
+        updatedAt: params.stamp,
+      };
+    });
+  }
+
+  return {
+    receivedTripsCount: unbilledTrips.length + invoicedTrips.length,
+    createdInvoiceNumbers,
+    closedInvoiceNumbers,
+  };
+}
+
 export async function settleDriverPayments(params: {
   user: AppSessionUser;
   authorizedUids: string[];
@@ -1586,6 +1865,9 @@ export async function settleDriverPayments(params: {
   paymentMethod: SettlementMethod;
   receiptRef?: string;
   notes?: string;
+  autoReceiveClient?: boolean;
+  clientReceiveMethod?: ReceivablePaymentMethod;
+  defaultClientName?: string;
 }): Promise<string> {
   const alreadyPaid = params.selectedTrips.find((t) => t.paymentStatus === 'pago' || t.paymentId);
   if (alreadyPaid) {
@@ -1639,17 +1921,96 @@ export async function settleDriverPayments(params: {
       : trip
   );
 
+  let autoSummary = '';
+  if (params.autoReceiveClient !== false) {
+    const fallbackClientName = params.defaultClientName?.trim() || 'DHL';
+    const clientReceiveMethod: ReceivablePaymentMethod = params.clientReceiveMethod ?? 'TED';
+    const settledTrips = store.trips.filter((t) => selectedIds.has(t.id));
+    const autoResult = autoSettleClientReceivablesInStore(store, {
+      user: params.user,
+      uids,
+      tripsToReceive: settledTrips,
+      receivedDate: params.paymentDate,
+      paymentMethod: clientReceiveMethod,
+      fallbackClientName,
+      receiptRef: params.receiptRef,
+      notesContext: `pgto motorista ${params.driver.name} (${params.paymentDate})`,
+      autoSettledPaymentId: paymentId,
+      stamp,
+    });
+    if (autoResult.receivedTripsCount > 0) {
+      autoSummary = ` + baixa automática de ${autoResult.receivedTripsCount} viagem(ns) do cliente (${fallbackClientName})`;
+    }
+  }
+
   appendAuditEntry(store, {
     user: params.user,
     authorizedUids: uids,
     entityType: 'payment',
     entityId: paymentId,
     action: 'payment_settle',
-    summary: `Registrou pagamento R$ ${totalPaid.toFixed(2)} para ${params.driver.name} (${params.selectedTrips.length} viagens via ${params.paymentMethod})`,
+    summary: `Registrou pagamento R$ ${totalPaid.toFixed(2)} para ${params.driver.name} (${params.selectedTrips.length} viagens via ${params.paymentMethod})${autoSummary}`,
   });
 
   persistWorkspace(store);
   return paymentId;
+}
+
+export async function syncPaidDriverTripsToClientReceived(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  defaultClientName?: string;
+  paymentMethod?: ReceivablePaymentMethod;
+  receivedDate: string;
+}): Promise<{
+  syncedTripsCount: number;
+  createdInvoicesCount: number;
+  closedInvoicesCount: number;
+}> {
+  const store = cloneStore(loadWorkspace());
+  const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const stamp = nowIso();
+  const fallbackClientName = params.defaultClientName?.trim() || 'DHL';
+  const method = params.paymentMethod ?? 'TED';
+
+  const pendingClientOnPaidTrips = store.trips.filter(
+    (t) =>
+      t.paymentStatus === 'pago' &&
+      (!t.clientBillingStatus || t.clientBillingStatus !== 'recebido')
+  );
+
+  if (pendingClientOnPaidTrips.length === 0) {
+    return { syncedTripsCount: 0, createdInvoicesCount: 0, closedInvoicesCount: 0 };
+  }
+
+  const result = autoSettleClientReceivablesInStore(store, {
+    user: params.user,
+    uids,
+    tripsToReceive: pendingClientOnPaidTrips,
+    receivedDate: params.receivedDate,
+    paymentMethod: method,
+    fallbackClientName,
+    notesContext: 'sincronização de rotas já pagas aos motoristas',
+    stamp,
+  });
+
+  if (result.receivedTripsCount > 0) {
+    appendAuditEntry(store, {
+      user: params.user,
+      authorizedUids: uids,
+      entityType: 'client_invoice',
+      entityId: 'auto_sync_paid_trips',
+      action: 'payment_settle',
+      summary: `Baixou automaticamente ${result.receivedTripsCount} viagem(ns) com motorista já pago como recebidas de ${fallbackClientName}`,
+    });
+    persistWorkspace(store);
+  }
+
+  return {
+    syncedTripsCount: result.receivedTripsCount,
+    createdInvoicesCount: result.createdInvoiceNumbers.length,
+    closedInvoicesCount: result.closedInvoiceNumbers.length,
+  };
 }
 
 export async function reverseDriverPayment(params: {
@@ -1673,10 +2034,34 @@ export async function reverseDriverPayment(params: {
   }
 
   const tripIds = new Set(params.payment.tripIds);
+  const autoRevertedTripIds = new Set<string>();
+  store.clientInvoices = store.clientInvoices.map((inv) => {
+    if (inv.autoSettledPaymentId !== params.payment.id || inv.status !== 'recebida') {
+      return inv;
+    }
+    for (const id of inv.tripIds) autoRevertedTripIds.add(id);
+    return {
+      ...inv,
+      status: 'cancelada',
+      updatedAt: stamp,
+    };
+  });
+
   store.trips = store.trips.map((trip) => {
-    if (!tripIds.has(trip.id)) return trip;
-    const next = { ...trip, paymentStatus: 'pendente' as const, updatedAt: stamp };
-    delete next.paymentId;
+    if (!tripIds.has(trip.id) && !autoRevertedTripIds.has(trip.id)) return trip;
+    const next: Trip = {
+      ...trip,
+      ...(tripIds.has(trip.id) ? { paymentStatus: 'pendente' as const } : {}),
+      ...(autoRevertedTripIds.has(trip.id) ? { clientBillingStatus: 'a_faturar' as const } : {}),
+      updatedAt: stamp,
+    };
+    if (tripIds.has(trip.id)) {
+      delete next.paymentId;
+    }
+    if (autoRevertedTripIds.has(trip.id)) {
+      delete next.clientInvoiceId;
+      delete next.clientInvoiceNumber;
+    }
     return next;
   });
 
@@ -1686,7 +2071,7 @@ export async function reverseDriverPayment(params: {
     entityType: 'payment',
     entityId: params.payment.id,
     action: 'update',
-    summary: `Estornou pagamento R$ ${params.payment.totalPaid.toFixed(2)} de ${params.payment.driverName} (${params.payment.tripIds.length} viagens retornaram para Pendente)`,
+    summary: `Estornou pagamento R$ ${params.payment.totalPaid.toFixed(2)} de ${params.payment.driverName} (${params.payment.tripIds.length} viagens retornaram para Pendente${autoRevertedTripIds.size > 0 ? ' e baixa automática do cliente estornada' : ''})`,
   });
 
   persistWorkspace(store);
@@ -2027,6 +2412,7 @@ export async function savePricingTable(params: {
   tableDoc?: PricingTableDoc | null;
   aggregateBrackets: PricingTableDoc['aggregateBrackets'];
   clientBrackets: PricingTableDoc['clientBrackets'];
+  bonusCampaigns?: BonusCampaign[];
   name?: string;
 }): Promise<number> {
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
@@ -2045,6 +2431,11 @@ export async function savePricingTable(params: {
   const updatedBy = params.user.displayName || 'Administração';
   const tableName =
     params.name || existingDoc?.name || 'Tabela Padrão El Nathan Transportes';
+  const nextBonusCampaigns =
+    params.bonusCampaigns ??
+    (Array.isArray(existingDoc?.bonusCampaigns)
+      ? existingDoc.bonusCampaigns
+      : DEFAULT_BONUS_CAMPAIGNS);
 
   const nextDoc: PricingTableDoc = {
     id: targetId,
@@ -2054,6 +2445,7 @@ export async function savePricingTable(params: {
     version: nextVersion,
     aggregateBrackets: params.aggregateBrackets,
     clientBrackets: params.clientBrackets,
+    bonusCampaigns: nextBonusCampaigns,
     updatedBy,
     createdAt: existingDoc?.createdAt || stamp,
     updatedAt: stamp,
@@ -2071,6 +2463,7 @@ export async function savePricingTable(params: {
     name: tableName,
     aggregateBrackets: params.aggregateBrackets,
     clientBrackets: params.clientBrackets,
+    bonusCampaigns: nextBonusCampaigns,
     updatedBy,
     updatedAt: stamp,
   });
@@ -2088,6 +2481,194 @@ export async function savePricingTable(params: {
   return nextVersion;
 }
 
+export async function saveBonusCampaigns(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  tableDoc?: PricingTableDoc | null;
+  bonusCampaigns: BonusCampaign[];
+}): Promise<number> {
+  const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const store = cloneStore(loadWorkspace());
+  const existingDoc =
+    (params.tableDoc
+      ? store.pricingTables.find((p) => p.id === params.tableDoc?.id)
+      : null) ??
+    resolveActivePricingTable(store.pricingTables) ??
+    params.tableDoc ??
+    null;
+
+  const targetId = existingDoc?.id || 'official_v1';
+  const nextVersion = Math.max(1, Number(existingDoc?.version ?? 1)) + 1;
+  const stamp = nowIso();
+  const updatedBy = params.user.displayName || 'Administração';
+  const aggregateBrackets =
+    existingDoc?.aggregateBrackets ?? OFFICIAL_PRICING_CONFIG.aggregateBrackets;
+  const clientBrackets =
+    existingDoc?.clientBrackets ?? OFFICIAL_PRICING_CONFIG.clientBrackets;
+  const tableName = existingDoc?.name || 'Tabela Padrão El Nathan Transportes';
+
+  const nextDoc: PricingTableDoc = {
+    id: targetId,
+    ownerId: existingDoc?.ownerId || params.user.uid,
+    authorizedUids: uids,
+    name: tableName,
+    version: nextVersion,
+    aggregateBrackets,
+    clientBrackets,
+    bonusCampaigns: params.bonusCampaigns,
+    updatedBy,
+    createdAt: existingDoc?.createdAt || stamp,
+    updatedAt: stamp,
+  };
+
+  const idx = store.pricingTables.findIndex((p) => p.id === targetId);
+  if (idx >= 0) {
+    store.pricingTables[idx] = nextDoc;
+  } else {
+    store.pricingTables = [nextDoc, ...store.pricingTables];
+  }
+
+  saveCustomDefaultPricing({
+    version: nextVersion,
+    name: tableName,
+    aggregateBrackets,
+    clientBrackets,
+    bonusCampaigns: params.bonusCampaigns,
+    updatedBy,
+    updatedAt: stamp,
+  });
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'pricing_table',
+    entityId: targetId,
+    action: 'update',
+    summary: `Atualizou campanhas de bonificação por período (${params.bonusCampaigns.filter((c) => c.active).length} ativa(s))`,
+  });
+
+  persistWorkspace(store);
+  return nextVersion;
+}
+
+export async function applyBonusCampaignsToPendingTrips(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  pricingConfig: OfficialPricingConfig;
+  startDate: string;
+  endDate: string;
+  clientId?: string;
+}): Promise<{ updatedCount: number; skippedInvoicedCount: number }> {
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  let updatedCount = 0;
+  let skippedInvoicedCount = 0;
+
+  store.trips = store.trips.map((trip) => {
+    if (trip.paymentStatus !== 'pendente') return trip;
+    if (trip.tripDate < params.startDate || trip.tripDate > params.endDate) return trip;
+    if (params.clientId && trip.clientId !== params.clientId) return trip;
+
+    if (
+      trip.clientBillingStatus === 'faturado' ||
+      trip.clientBillingStatus === 'recebido' ||
+      Boolean(trip.clientInvoiceId)
+    ) {
+      skippedInvoicedCount++;
+      return trip;
+    }
+
+    const resolvedBonus = resolveTripBonus({
+      tripDate: trip.tripDate,
+      clientId: trip.clientId,
+      pricingConfig: params.pricingConfig,
+    });
+
+    const baseClientBilling =
+      typeof trip.pricingSnapshot?.clientBilling === 'number' &&
+      trip.pricingSnapshot.clientBilling > 0
+        ? trip.pricingSnapshot.clientBilling
+        : Math.max(0, roundCurrency(trip.clientBilling - (trip.clientBonusAmount ?? 0)));
+
+    const baseAggregatePayment =
+      typeof trip.pricingSnapshot?.aggregatePayment === 'number' &&
+      trip.pricingSnapshot.aggregatePayment > 0
+        ? trip.pricingSnapshot.aggregatePayment
+        : Math.max(
+            0,
+            roundCurrency(
+              trip.aggregatePayment -
+                (trip.driverBonusAmount ?? 0) -
+                (trip.driverExtraPayment ?? 0)
+            )
+          );
+
+    const extraPay = Math.max(0, roundCurrency(Number(trip.driverExtraPayment ?? 0)));
+    const nextClientBilling = roundCurrency(baseClientBilling + resolvedBonus.clientBonusAmount);
+    const nextAggregatePayment = roundCurrency(
+      baseAggregatePayment + resolvedBonus.driverBonusAmount + extraPay
+    );
+    const nextGrossProfit = roundCurrency(nextClientBilling - nextAggregatePayment);
+    const nextNetResult = roundCurrency(
+      nextGrossProfit - trip.tollsPaidByCompany - trip.companyExpenses
+    );
+
+    const prevClientBonus = roundCurrency(Number(trip.clientBonusAmount ?? 0));
+    const prevDriverBonus = roundCurrency(Number(trip.driverBonusAmount ?? 0));
+    if (
+      prevClientBonus === resolvedBonus.clientBonusAmount &&
+      prevDriverBonus === resolvedBonus.driverBonusAmount &&
+      trip.clientBilling === nextClientBilling &&
+      trip.aggregatePayment === nextAggregatePayment
+    ) {
+      return trip;
+    }
+
+    updatedCount++;
+    const nextTrip: Trip = {
+      ...trip,
+      clientBilling: nextClientBilling,
+      aggregatePayment: nextAggregatePayment,
+      grossProfit: nextGrossProfit,
+      netResult: nextNetResult,
+      updatedAt: stamp,
+    };
+    if (resolvedBonus.clientBonusAmount > 0) {
+      nextTrip.clientBonusAmount = resolvedBonus.clientBonusAmount;
+    } else {
+      delete nextTrip.clientBonusAmount;
+    }
+    if (resolvedBonus.driverBonusAmount > 0) {
+      nextTrip.driverBonusAmount = resolvedBonus.driverBonusAmount;
+    } else {
+      delete nextTrip.driverBonusAmount;
+    }
+    if (
+      resolvedBonus.label &&
+      (resolvedBonus.clientBonusAmount > 0 || resolvedBonus.driverBonusAmount > 0)
+    ) {
+      nextTrip.bonusCampaignLabel = resolvedBonus.label;
+    } else {
+      delete nextTrip.bonusCampaignLabel;
+    }
+    return nextTrip;
+  });
+
+  if (updatedCount > 0) {
+    appendAuditEntry(store, {
+      user: params.user,
+      authorizedUids: params.authorizedUids,
+      entityType: 'trip',
+      entityId: 'bonus_batch',
+      action: 'update',
+      summary: `Aplicou bonificação por período (${params.startDate} a ${params.endDate}) em ${updatedCount} viagem(ns) pendente(s)`,
+    });
+    persistWorkspace(store);
+  }
+
+  return { updatedCount, skippedInvoicedCount };
+}
+
 export async function updateAppSettings(params: {
   user: AppSessionUser;
   authorizedUids: string[];
@@ -2096,16 +2677,21 @@ export async function updateAppSettings(params: {
     companyName: string;
     defaultTollRule: TollReimbursementStatus;
     requireConfirmationBeforeSave: boolean;
+    autoReceiveClientOnDriverPay?: boolean;
+    defaultClientName?: string;
   };
 }): Promise<void> {
   const store = cloneStore(loadWorkspace());
   const idx = store.settingsList.findIndex((s) => s.id === params.settings.id);
   if (idx >= 0) {
+    const cleanDefaultClient = params.updates.defaultClientName?.trim() || 'DHL';
     store.settingsList[idx] = {
       ...store.settingsList[idx],
       companyName: params.updates.companyName.trim(),
       defaultTollRule: params.updates.defaultTollRule,
       requireConfirmationBeforeSave: params.updates.requireConfirmationBeforeSave,
+      autoReceiveClientOnDriverPay: params.updates.autoReceiveClientOnDriverPay ?? true,
+      defaultClientName: cleanDefaultClient,
       updatedAt: nowIso(),
     };
   }
@@ -2116,7 +2702,7 @@ export async function updateAppSettings(params: {
     entityType: 'settings',
     entityId: params.settings.id,
     action: 'update',
-    summary: `Atualizou configurações operacionais (regra padrão de pedágio: ${params.updates.defaultTollRule})`,
+    summary: `Atualizou configurações operacionais (pedágio: ${params.updates.defaultTollRule}, baixa automática cliente: ${params.updates.autoReceiveClientOnDriverPay === false ? 'Não' : 'Sim'})`,
   });
 
   persistWorkspace(store);
@@ -2221,6 +2807,7 @@ export async function resetWorkspaceForFreshStart(
             version: savedDefaultPricing.version,
             aggregateBrackets: savedDefaultPricing.aggregateBrackets,
             clientBrackets: savedDefaultPricing.clientBrackets,
+            bonusCampaigns: savedDefaultPricing.bonusCampaigns ?? DEFAULT_BONUS_CAMPAIGNS,
             updatedBy: savedDefaultPricing.updatedBy || 'Administração',
             createdAt: stamp,
             updatedAt: stamp,
@@ -2266,6 +2853,9 @@ export async function resetWorkspaceForFreshStart(
             id: preservedPricing.id || 'official_v1',
             ownerId: user.uid,
             authorizedUids,
+            bonusCampaigns: Array.isArray(preservedPricing.bonusCampaigns)
+              ? preservedPricing.bonusCampaigns
+              : DEFAULT_BONUS_CAMPAIGNS,
             updatedAt: stamp,
           }
         : {
@@ -2276,6 +2866,7 @@ export async function resetWorkspaceForFreshStart(
             version: OFFICIAL_PRICING_CONFIG.version,
             aggregateBrackets: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
             clientBrackets: OFFICIAL_PRICING_CONFIG.clientBrackets,
+            bonusCampaigns: DEFAULT_BONUS_CAMPAIGNS,
             updatedBy: 'Sistema',
             createdAt: stamp,
             updatedAt: stamp,
@@ -2294,6 +2885,8 @@ export async function resetWorkspaceForFreshStart(
         companyName: 'El Nathan Transportes',
         defaultTollRule: 'reembolsavel_cliente',
         requireConfirmationBeforeSave: true,
+        autoReceiveClientOnDriverPay: true,
+        defaultClientName: 'DHL',
         nextTripSeq: 1,
         createdAt: stamp,
         updatedAt: stamp,
