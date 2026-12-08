@@ -29,7 +29,11 @@ import {
   X,
 } from 'lucide-react';
 import { formatBRL, OFFICIAL_PRICING_CONFIG, type OfficialPricingConfig } from './lib/pricing';
-import { bootstrapWorkspaceForUser, subscribeWorkspace } from './lib/dataService';
+import {
+  bootstrapWorkspaceForUser,
+  stopFirestoreSync,
+  subscribeWorkspace,
+} from './lib/dataService';
 import {
   hasLocalPinConfigured,
   registerLocalPin,
@@ -196,9 +200,14 @@ function MainApp() {
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 3000);
     (async () => {
       try {
-        const res = await fetch('/api/auth/status', { cache: 'no-store' });
+        const res = await fetch('/api/auth/status', {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         if (res.ok && contentType.includes('application/json')) {
           const text = await res.text();
@@ -224,6 +233,7 @@ function MainApp() {
           setPinConfigured(hasLocalPinConfigured());
         }
       } finally {
+        window.clearTimeout(timer);
         if (!cancelled) {
           setPinStatusLoading(false);
         }
@@ -231,6 +241,8 @@ function MainApp() {
     })();
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
     };
   }, []);
 
@@ -263,6 +275,7 @@ function MainApp() {
     return () => {
       cancelled = true;
       unsub?.();
+      stopFirestoreSync();
     };
   }, [user]);
 
@@ -394,6 +407,7 @@ function MainApp() {
   };
 
   const handleLockSession = () => {
+    stopFirestoreSync();
     setSessionToken(null);
     setProfile(null);
     setPinInput('');

@@ -1,4 +1,22 @@
 import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  writeBatch,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  ensureFirebaseSession,
+  handleFirestoreError,
+  OperationType,
+} from './firebase';
+import {
   INITIAL_VEHICLE_CATEGORIES,
   OFFICIAL_PRICING_CONFIG,
   calculateTripFinancials,
@@ -102,7 +120,199 @@ function loadWorkspace(): WorkspaceSnapshot {
   return memoryStore;
 }
 
-function persistWorkspace(next: WorkspaceSnapshot) {
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+type SyncOp =
+  | { kind: 'set'; path: string[]; data: Record<string, unknown> }
+  | { kind: 'delete'; path: string[] };
+
+const COLLECTION_SYNC_MAP: Array<{
+  storeKey: Exclude<keyof WorkspaceSnapshot, 'driverPii'>;
+  colName: string;
+  idField: 'id' | 'uid';
+  limitCount: number;
+}> = [
+  { storeKey: 'drivers', colName: 'drivers', idField: 'id', limitCount: 500 },
+  { storeKey: 'clients', colName: 'clients', idField: 'id', limitCount: 500 },
+  { storeKey: 'categories', colName: 'vehicleCategories', idField: 'id', limitCount: 50 },
+  { storeKey: 'pricingTables', colName: 'pricingTables', idField: 'id', limitCount: 20 },
+  { storeKey: 'trips', colName: 'trips', idField: 'id', limitCount: 500 },
+  { storeKey: 'tolls', colName: 'tolls', idField: 'id', limitCount: 500 },
+  { storeKey: 'payments', colName: 'payments', idField: 'id', limitCount: 500 },
+  { storeKey: 'clientInvoices', colName: 'clientInvoices', idField: 'id', limitCount: 500 },
+  { storeKey: 'auditLogs', colName: 'auditLogs', idField: 'id', limitCount: 120 },
+  { storeKey: 'settingsList', colName: 'appSettings', idField: 'id', limitCount: 10 },
+  { storeKey: 'usersList', colName: 'users', idField: 'uid', limitCount: 50 },
+];
+
+async function commitFirestoreOps(ops: SyncOp[]) {
+  if (ops.length === 0) return;
+  await ensureFirebaseSession();
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const slice = ops.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const op of slice) {
+      const ref = doc(db, op.path[0], ...op.path.slice(1));
+      if (op.kind === 'set') {
+        batch.set(ref, stripUndefinedDeep(op.data));
+      } else {
+        batch.delete(ref);
+      }
+    }
+    try {
+      await batch.commit();
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, slice[0]?.path.join('/') ?? null);
+      } catch {
+        // Logged via handleFirestoreError; keep local cache functional
+      }
+      break;
+    }
+  }
+}
+
+async function syncDiffToFirestore(prev: WorkspaceSnapshot, next: WorkspaceSnapshot) {
+  const ops: SyncOp[] = [];
+  const effectiveUid = auth.currentUser?.uid;
+
+  for (const cfg of COLLECTION_SYNC_MAP) {
+    const prevList = prev[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
+    const nextList = next[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
+    const prevById = new Map<string, Record<string, unknown>>();
+    const nextById = new Map<string, Record<string, unknown>>();
+
+    for (const item of prevList) {
+      const id = String(item[cfg.idField] || '');
+      if (id) prevById.set(id, item);
+    }
+    for (const item of nextList) {
+      const id = String(item[cfg.idField] || '');
+      if (id) nextById.set(id, item);
+    }
+
+    for (const [id, nextDoc] of nextById.entries()) {
+      const prevDoc = prevById.get(id);
+      if (!prevDoc || JSON.stringify(prevDoc) !== JSON.stringify(nextDoc)) {
+        const payload =
+          effectiveUid && 'ownerId' in nextDoc
+            ? { ...nextDoc, ownerId: effectiveUid }
+            : nextDoc;
+        ops.push({ kind: 'set', path: [cfg.colName, id], data: payload });
+      }
+    }
+
+    for (const id of prevById.keys()) {
+      if (!nextById.has(id)) {
+        ops.push({ kind: 'delete', path: [cfg.colName, id] });
+        if (cfg.colName === 'drivers') {
+          ops.push({ kind: 'delete', path: ['drivers', id, 'private', 'pii'] });
+        }
+      }
+    }
+  }
+
+  for (const [driverId, nextPii] of Object.entries(next.driverPii)) {
+    const prevPii = prev.driverPii[driverId];
+    if (!prevPii || JSON.stringify(prevPii) !== JSON.stringify(nextPii)) {
+      const payload = effectiveUid
+        ? { ...nextPii, ownerId: effectiveUid }
+        : (nextPii as unknown as Record<string, unknown>);
+      ops.push({
+        kind: 'set',
+        path: ['drivers', driverId, 'private', 'pii'],
+        data: payload as Record<string, unknown>,
+      });
+    }
+  }
+
+  for (const driverId of Object.keys(prev.driverPii)) {
+    if (!next.driverPii[driverId]) {
+      ops.push({ kind: 'delete', path: ['drivers', driverId, 'private', 'pii'] });
+    }
+  }
+
+  await commitFirestoreOps(ops);
+}
+
+let activeCloudUnsubs: Unsubscribe[] = [];
+
+export function stopFirestoreSync() {
+  for (const unsub of activeCloudUnsubs) {
+    try {
+      unsub();
+    } catch {
+      // ignore unsubscribe errors
+    }
+  }
+  activeCloudUnsubs = [];
+}
+
+function startFirestoreSync() {
+  stopFirestoreSync();
+  for (const cfg of COLLECTION_SYNC_MAP) {
+    const q = query(collection(db, cfg.colName), limit(cfg.limitCount));
+    const unsub = onSnapshot(
+      q,
+      (snapshot) => {
+        const current = cloneStore(loadWorkspace());
+        const existingDocs = current[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
+        // Avoid overwriting local bootstrap defaults with an empty initial local cache snapshot
+        if (snapshot.empty && snapshot.metadata.fromCache && existingDocs.length > 0) {
+          return;
+        }
+        const docs = snapshot.docs.map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return {
+            ...data,
+            [cfg.idField]: (data[cfg.idField] as string) || d.id,
+          };
+        });
+        // Preserve essential bootstrap defaults if Firestore collection is empty
+        if (
+          docs.length === 0 &&
+          (cfg.storeKey === 'categories' ||
+            cfg.storeKey === 'pricingTables' ||
+            cfg.storeKey === 'settingsList') &&
+          existingDocs.length > 0
+        ) {
+          return;
+        }
+        (current as unknown as Record<string, unknown>)[cfg.storeKey] = docs;
+        persistWorkspace(current, { syncToCloud: false });
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, cfg.colName);
+        } catch {
+          // Structured FirestoreErrorInfo logged cleanly without crashing UI
+        }
+      }
+    );
+    activeCloudUnsubs.push(unsub);
+  }
+}
+
+function persistWorkspace(
+  next: WorkspaceSnapshot,
+  options: { syncToCloud?: boolean } = { syncToCloud: true }
+) {
+  const prev = memoryStore ? cloneStore(memoryStore) : loadWorkspace();
   memoryStore = next;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -117,6 +327,9 @@ function persistWorkspace(next: WorkspaceSnapshot) {
       // Ignore subscriber errors
     }
   });
+  if (options.syncToCloud !== false) {
+    void syncDiffToFirestore(prev, next);
+  }
 }
 
 function sortedSnapshot(store: WorkspaceSnapshot): WorkspaceSnapshot {
@@ -263,11 +476,48 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
   profile: UserProfile;
   authorizedUids: string[];
 }> {
+  await ensureFirebaseSession();
+  const effectiveUid = auth.currentUser?.uid || user.uid;
   const store = cloneStore(loadWorkspace());
-  const authorizedUids = [user.uid];
+  const authorizedUids = Array.from(new Set([user.uid, effectiveUid]));
   const stamp = nowIso();
 
-  let profile = store.usersList.find((u) => u.uid === user.uid) || null;
+  // Pull initial collections from Firestore (sisteminhaisrael) if accessible
+  let cloudHasCategories = false;
+  let cloudHasPricing = false;
+  let cloudHasSettings = false;
+  let cloudReachable = false;
+
+  try {
+    await Promise.all(
+      COLLECTION_SYNC_MAP.map(async (cfg) => {
+        const snap = await getDocs(query(collection(db, cfg.colName), limit(cfg.limitCount)));
+        cloudReachable = true;
+        if (cfg.storeKey === 'categories') cloudHasCategories = !snap.empty;
+        if (cfg.storeKey === 'pricingTables') cloudHasPricing = !snap.empty;
+        if (cfg.storeKey === 'settingsList') cloudHasSettings = !snap.empty;
+        if (!snap.empty) {
+          const docs = snap.docs.map((d) => {
+            const data = d.data() as Record<string, unknown>;
+            return {
+              ...data,
+              [cfg.idField]: (data[cfg.idField] as string) || d.id,
+            };
+          });
+          (store as unknown as Record<string, unknown>)[cfg.storeKey] = docs;
+        }
+      })
+    );
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.LIST, 'bootstrap');
+    } catch {
+      // Fallback gracefully to local cache when offline or waiting on Firebase rules
+    }
+  }
+
+  let profile =
+    store.usersList.find((u) => u.uid === user.uid || u.uid === effectiveUid) || null;
   if (!profile) {
     profile = {
       uid: user.uid,
@@ -284,7 +534,7 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
   if (store.categories.length === 0) {
     store.categories = INITIAL_VEHICLE_CATEGORIES.map((cat) => ({
       id: `cat_${cat.code.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`,
-      ownerId: user.uid,
+      ownerId: effectiveUid,
       authorizedUids,
       code: cat.code,
       label: cat.label,
@@ -300,7 +550,7 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
     store.pricingTables = [
       {
         id: 'official_v1',
-        ownerId: user.uid,
+        ownerId: effectiveUid,
         authorizedUids,
         name: 'Tabelas Oficiais El Nathan Transportes',
         version: OFFICIAL_PRICING_CONFIG.version,
@@ -317,7 +567,7 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
     store.settingsList = [
       {
         id: 'main',
-        ownerId: user.uid,
+        ownerId: effectiveUid,
         authorizedUids,
         companyName: 'El Nathan Transportes',
         defaultTollRule: 'reembolsavel_cliente',
@@ -329,7 +579,41 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
     ];
   }
 
-  persistWorkspace(store);
+  persistWorkspace(store, { syncToCloud: false });
+
+  if (cloudReachable && (!cloudHasCategories || !cloudHasPricing || !cloudHasSettings)) {
+    const seedOps: SyncOp[] = [];
+    if (!cloudHasCategories) {
+      for (const cat of store.categories) {
+        seedOps.push({
+          kind: 'set',
+          path: ['vehicleCategories', cat.id],
+          data: cat as unknown as Record<string, unknown>,
+        });
+      }
+    }
+    if (!cloudHasPricing) {
+      for (const pt of store.pricingTables) {
+        seedOps.push({
+          kind: 'set',
+          path: ['pricingTables', pt.id],
+          data: pt as unknown as Record<string, unknown>,
+        });
+      }
+    }
+    if (!cloudHasSettings) {
+      for (const st of store.settingsList) {
+        seedOps.push({
+          kind: 'set',
+          path: ['appSettings', st.id],
+          data: st as unknown as Record<string, unknown>,
+        });
+      }
+    }
+    void commitFirestoreOps(seedOps);
+  }
+
+  startFirestoreSync();
   return { profile, authorizedUids };
 }
 
@@ -408,7 +692,23 @@ export async function revealDriverPII(
   driver: Driver
 ): Promise<DriverPrivatePII | null> {
   const store = cloneStore(loadWorkspace());
-  const pii = store.driverPii[driver.id] ?? null;
+  let pii = store.driverPii[driver.id] ?? null;
+  if (!pii) {
+    try {
+      await ensureFirebaseSession();
+      const snap = await getDoc(doc(db, 'drivers', driver.id, 'private', 'pii'));
+      if (snap.exists()) {
+        pii = snap.data() as DriverPrivatePII;
+        store.driverPii[driver.id] = pii;
+      }
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.GET, `drivers/${driver.id}/private/pii`);
+      } catch {
+        // Logged cleanly
+      }
+    }
+  }
   appendAuditEntry(store, {
     user,
     authorizedUids,
