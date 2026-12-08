@@ -30,6 +30,11 @@ import {
 } from 'lucide-react';
 import { formatBRL, OFFICIAL_PRICING_CONFIG, type OfficialPricingConfig } from './lib/pricing';
 import { bootstrapWorkspaceForUser, subscribeWorkspace } from './lib/dataService';
+import {
+  hasLocalPinConfigured,
+  registerLocalPin,
+  verifyLocalPin,
+} from './lib/localPinAuth';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { AIAssistantView } from './components/AIAssistantView';
@@ -109,6 +114,7 @@ function getUserInitials(name?: string | null): string {
 
 function MainApp() {
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [authMode, setAuthMode] = useState<'server' | 'local'>('server');
   const [pinStatusLoading, setPinStatusLoading] = useState(true);
   const [pinConfigured, setPinConfigured] = useState(true);
   const [pinInput, setPinInput] = useState('');
@@ -193,15 +199,30 @@ function MainApp() {
     (async () => {
       try {
         const res = await fetch('/api/auth/status', { cache: 'no-store' });
-        if (res.ok) {
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && contentType.includes('application/json')) {
           const text = await res.text();
-          const data = text ? (JSON.parse(text) as { pinConfigured?: boolean }) : {};
-          if (!cancelled && typeof data.pinConfigured === 'boolean') {
-            setPinConfigured(data.pinConfigured);
+          const data = text
+            ? (JSON.parse(text) as { pinConfigured?: boolean; statelessFallback?: boolean })
+            : {};
+          if (!cancelled) {
+            if (data.statelessFallback) {
+              setAuthMode('local');
+              setPinConfigured(hasLocalPinConfigured());
+            } else if (typeof data.pinConfigured === 'boolean') {
+              setAuthMode('server');
+              setPinConfigured(data.pinConfigured);
+            }
           }
+        } else if (!cancelled) {
+          setAuthMode('local');
+          setPinConfigured(hasLocalPinConfigured());
         }
       } catch {
-        // Keep default status if offline
+        if (!cancelled) {
+          setAuthMode('local');
+          setPinConfigured(hasLocalPinConfigured());
+        }
       } finally {
         if (!cancelled) {
           setPinStatusLoading(false);
@@ -252,6 +273,22 @@ function MainApp() {
     }, 4500);
   };
 
+  const completeLocalPinAuth = async (cleanPin: string) => {
+    setAuthMode('local');
+    if (hasLocalPinConfigured()) {
+      const valid = await verifyLocalPin(cleanPin);
+      if (!valid) {
+        setAuthError('PIN incorreto. Verifique e tente novamente.');
+        return;
+      }
+    } else {
+      await registerLocalPin(cleanPin);
+    }
+    setPinConfigured(true);
+    setPinInput('');
+    setSessionToken('local_session');
+  };
+
   const handlePinSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setAuthError(null);
@@ -263,6 +300,11 @@ function MainApp() {
 
     setAuthBusy(true);
     try {
+      if (authMode === 'local') {
+        await completeLocalPinAuth(cleanPin);
+        return;
+      }
+
       const postPin = (url: string) =>
         fetch(url, {
           method: 'POST',
@@ -283,12 +325,31 @@ function MainApp() {
         res = await postPin('/api/auth/claim-pin');
       }
 
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
       const rawText = await res.text();
-      let data: { token?: string; error?: string } = {};
-      try {
-        data = rawText ? (JSON.parse(rawText) as { token?: string; error?: string }) : {};
-      } catch {
-        data = {};
+      let data: { token?: string; error?: string; statelessFallback?: boolean } = {};
+      if (contentType.includes('application/json') && rawText) {
+        try {
+          data = JSON.parse(rawText) as {
+            token?: string;
+            error?: string;
+            statelessFallback?: boolean;
+          };
+        } catch {
+          data = {};
+        }
+      }
+
+      const noApiBackend =
+        res.status === 404 ||
+        res.status === 405 ||
+        res.status === 501 ||
+        !contentType.includes('application/json') ||
+        Boolean(data.statelessFallback);
+
+      if (noApiBackend) {
+        await completeLocalPinAuth(cleanPin);
+        return;
       }
 
       if (!res.ok || !data.token) {
@@ -299,8 +360,34 @@ function MainApp() {
       setPinConfigured(true);
       setPinInput('');
       setSessionToken(data.token);
-    } catch {
-      setAuthError('Não foi possível validar o PIN agora. Verifique se o servidor está ativo.');
+    } catch (err) {
+      if (authMode === 'local') {
+        setAuthError(
+          err instanceof Error ? err.message : 'Não foi possível validar o PIN localmente.'
+        );
+        return;
+      }
+      // If server endpoint is unreachable (e.g. static host/offline), check /api/health before falling back
+      let serverReachable = false;
+      try {
+        const healthRes = await fetch('/api/health', { cache: 'no-store' });
+        const ct = (healthRes.headers.get('content-type') || '').toLowerCase();
+        serverReachable = healthRes.ok && ct.includes('application/json');
+      } catch {
+        serverReachable = false;
+      }
+      if (!serverReachable) {
+        try {
+          await completeLocalPinAuth(cleanPin);
+          return;
+        } catch (localErr) {
+          setAuthError(
+            localErr instanceof Error ? localErr.message : 'Não foi possível validar o PIN agora.'
+          );
+          return;
+        }
+      }
+      setAuthError('Erro de conexão com o servidor. Tente novamente.');
     } finally {
       setAuthBusy(false);
     }
@@ -597,7 +684,9 @@ function MainApp() {
             </div>
 
             <div className="mt-6 border-t border-black/[0.06] pt-3.5 text-center text-xs text-[#8E8E93] dark:border-white/[0.08]">
-              Acesso exclusivo com PIN · Dados salvos localmente no dispositivo
+              {authMode === 'local'
+                ? 'Acesso por PIN · Modo local ativo neste navegador'
+                : 'Acesso exclusivo com PIN · Dados salvos localmente no dispositivo'}
             </div>
           </div>
         </main>

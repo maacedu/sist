@@ -211,7 +211,14 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         }),
       });
 
-      const data = await response.json();
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const rawText = await response.text();
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Assistente de IA indisponível neste modo sem servidor ativo. Utilize o lançamento manual.'
+        );
+      }
+      const data = rawText ? JSON.parse(rawText) : {};
       if (!response.ok) {
         throw new Error(data.error || 'Erro ao interpretar comando.');
       }
@@ -334,7 +341,14 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
               mimeType: blob.type || 'audio/webm',
             }),
           });
-          const data = await res.json();
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          const rawText = await res.text();
+          if (!contentType.includes('application/json')) {
+            throw new Error(
+              'Transcrição por servidor indisponível neste modo estático. Digite o comando ou use o lançamento manual.'
+            );
+          }
+          const data = rawText ? JSON.parse(rawText) : {};
           if (!res.ok) throw new Error(data.error || 'Erro ao transcrever áudio.');
           if (data.transcript) {
             setCommand(data.transcript);

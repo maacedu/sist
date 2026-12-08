@@ -318,7 +318,14 @@ export const TollsView: React.FC<TollsViewProps> = ({
         todayDate: getLocalIsoDate(),
       }),
     });
-    const data = await res.json();
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text();
+    if (!contentType.includes('application/json')) {
+      throw new Error(
+        'Leitura de comprovante por IA indisponível neste modo sem servidor ativo. Importe via CSV/Excel ou cadastre manualmente.'
+      );
+    }
+    const data = rawText ? JSON.parse(rawText) : {};
     if (!res.ok) {
       throw new Error(data.error || 'Falha ao analisar o arquivo com IA.');
     }
