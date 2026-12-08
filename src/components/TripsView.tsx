@@ -20,6 +20,7 @@ interface TripsViewProps {
   pricingConfig: OfficialPricingConfig;
   canEdit: boolean;
   isAdmin: boolean;
+  editTripRequest?: { tripId: string; nonce: number } | null;
   onNotify: (msg: string) => void;
 }
 
@@ -53,6 +54,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
   pricingConfig,
   canEdit,
   isAdmin,
+  editTripRequest,
   onNotify,
 }) => {
   const [search, setSearch] = useState('');
@@ -63,6 +65,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
   const [selectedTrip, setSelectedTrip] = useState<Trip | null>(null);
   const [editingTrip, setEditingTrip] = useState<Trip | null>(null);
   const [confirmAction, setConfirmAction] = useState<'cancel' | 'delete' | null>(null);
+  const [confirmRowDeleteId, setConfirmRowDeleteId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState({
     tripDate: '',
     driverId: '',
@@ -90,6 +93,15 @@ export const TripsView: React.FC<TripsViewProps> = ({
       setSelectedTrip(null);
     }
   });
+
+  React.useEffect(() => {
+    if (!editTripRequest?.tripId) return;
+    const target = trips.find((t) => t.id === editTripRequest.tripId);
+    if (target) {
+      openEdit(target);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editTripRequest]);
 
   const filteredTrips = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -157,7 +169,22 @@ export const TripsView: React.FC<TripsViewProps> = ({
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTrip) return;
-    const driver = drivers.find((d) => d.id === editForm.driverId);
+    const driver =
+      drivers.find((d) => d.id === editForm.driverId) ||
+      (editForm.driverId === editingTrip.driverId
+        ? ({
+            id: editingTrip.driverId,
+            ownerId: editingTrip.ownerId,
+            authorizedUids: editingTrip.authorizedUids,
+            name: editingTrip.driverName,
+            defaultVehicleCategory: editingTrip.vehicleCategory,
+            defaultPlate: editingTrip.vehiclePlate,
+            vehicles: [],
+            status: 'inativo',
+            createdAt: editingTrip.createdAt,
+            updatedAt: editingTrip.updatedAt,
+          } as Driver)
+        : undefined);
     if (!driver) {
       setErrorMsg('Motorista inválido.');
       return;
@@ -243,24 +270,33 @@ export const TripsView: React.FC<TripsViewProps> = ({
     }
   };
 
-  const handleDeleteSelectedTrip = async () => {
-    if (!selectedTrip) return;
+  const handleDeleteTrip = async (trip: Trip) => {
     setSaving(true);
     try {
+      const tripTolls = tolls.filter((t) => t.tripId === trip.id);
       await deleteTripWithTollsAdmin({
         user,
         authorizedUids,
-        trip: selectedTrip,
-        tripTolls: selectedTripTolls,
+        trip,
+        tripTolls,
       });
-      onNotify(`Viagem ${selectedTrip.tripNumber} excluída.`);
+      onNotify(`Viagem ${trip.tripNumber} excluída.`);
       setConfirmAction(null);
+      setConfirmRowDeleteId(null);
       setSelectedTrip(null);
+      if (editingTrip?.id === trip.id) {
+        setEditingTrip(null);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao excluir viagem.');
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleDeleteSelectedTrip = async () => {
+    if (!selectedTrip) return;
+    await handleDeleteTrip(selectedTrip);
   };
 
   const hasFilters = Boolean(search || statusFilter || driverFilter || dateFrom || dateTo);
@@ -483,12 +519,43 @@ export const TripsView: React.FC<TripsViewProps> = ({
                           <button
                             type="button"
                             onClick={() => openEdit(trip)}
-                            className="rounded-lg p-1.5 text-[#636366] hover:bg-[#007AFF]/10 hover:text-[#007AFF] dark:text-[#AEAEB2] dark:hover:bg-[#0A84FF]/20 dark:hover:text-[#0A84FF]"
-                            title="Editar / Corrigir viagem"
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#007AFF] hover:bg-[#007AFF]/10 dark:text-[#0A84FF] dark:hover:bg-[#0A84FF]/20"
+                            title="Editar / Corrigir rota"
                           >
-                            <Edit3 className="h-4 w-4" />
+                            <Edit3 className="h-3.5 w-3.5" />
+                            <span className="hidden xl:inline">Editar</span>
                           </button>
                         )}
+                        {isAdmin &&
+                          (confirmRowDeleteId === trip.id ? (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleDeleteTrip(trip)}
+                                className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                              >
+                                {saving ? '...' : 'Excluir'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRowDeleteId(null)}
+                                className="ios-btn-secondary px-2 py-1 text-[11px]"
+                              >
+                                Não
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRowDeleteId(trip.id)}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#D92D20] hover:bg-red-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
+                              title="Excluir rota/viagem"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span className="hidden xl:inline">Excluir</span>
+                            </button>
+                          ))}
                       </div>
                     </td>
                   </tr>
@@ -812,6 +879,9 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   }}
                   className="ios-input mt-1 w-full py-2"
                 >
+                  {!drivers.some((d) => d.id === editForm.driverId) && editingTrip && (
+                    <option value={editingTrip.driverId}>{editingTrip.driverName}</option>
+                  )}
                   {drivers.map((d) => (
                     <option key={d.id} value={d.id}>
                       {d.name}
@@ -1001,21 +1071,55 @@ export const TripsView: React.FC<TripsViewProps> = ({
               )}
             </div>
 
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setEditingTrip(null)}
-                className="ios-btn-secondary px-4 py-2.5"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="ios-btn-primary px-5 py-2.5 text-sm"
-              >
-                {saving ? 'Salvando...' : 'Salvar Correção'}
-              </button>
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                {isAdmin && editingTrip && (
+                  confirmRowDeleteId === editingTrip.id ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleDeleteTrip(editingTrip)}
+                        className="rounded-[10px] bg-[#D92D20] px-3 py-2 text-xs font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                      >
+                        {saving ? 'Excluindo...' : 'Confirmar Exclusão'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRowDeleteId(null)}
+                        className="ios-btn-secondary px-3 py-2 text-xs"
+                      >
+                        Voltar
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRowDeleteId(editingTrip.id)}
+                      className="ios-btn-secondary px-3.5 py-2.5 text-[#D92D20] dark:text-[#FF453A]"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      Excluir Viagem
+                    </button>
+                  )
+                )}
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingTrip(null)}
+                  className="ios-btn-secondary px-4 py-2.5"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="ios-btn-primary px-5 py-2.5 text-sm"
+                >
+                  {saving ? 'Salvando...' : 'Salvar Correção'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

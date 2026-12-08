@@ -4,6 +4,7 @@ import {
   Calculator,
   CheckCheck,
   CheckCircle2,
+  Edit3,
   Loader2,
   Mic,
   MicOff,
@@ -21,7 +22,7 @@ import {
   type TollReimbursementStatus,
 } from '../lib/pricing';
 import { getLocalIsoDate } from '../lib/date';
-import { createTripWithTolls, makeId } from '../lib/dataService';
+import { createTripWithTolls, deleteTripWithTollsAdmin, makeId } from '../lib/dataService';
 import type {
   AppSessionUser,
   AppSettings,
@@ -29,6 +30,7 @@ import type {
   Driver,
   ParsedTollDraft,
   ParsedTripDraft,
+  Toll,
   TollPaidBy,
   TollPaymentMethod,
   TollTagOperator,
@@ -43,13 +45,16 @@ interface AIAssistantViewProps {
   clients: Client[];
   categories: VehicleCategory[];
   trips: Trip[];
+  tolls: Toll[];
   settings: AppSettings | null;
   pricingConfig: OfficialPricingConfig;
   canEdit: boolean;
+  isAdmin: boolean;
   preselectDriverRequest?: { driverId: string; nonce: number } | null;
   manualDraftSignal?: number;
   onOpenDriverModal: () => void;
   onTripSaved: (msg: string) => void;
+  onEditTrip?: (trip: Trip) => void;
   onViewAllTrips?: () => void;
 }
 
@@ -74,13 +79,16 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   clients,
   categories,
   trips,
+  tolls,
   settings,
   pricingConfig,
   canEdit,
+  isAdmin,
   preselectDriverRequest,
   manualDraftSignal,
   onOpenDriverModal,
   onTripSaved,
+  onEditTrip,
   onViewAllTrips,
 }) => {
   const [command, setCommand] = useState('');
@@ -618,6 +626,22 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   };
 
   const recentTrips = useMemo(() => trips.slice(0, 6), [trips]);
+  const [confirmDeleteTripId, setConfirmDeleteTripId] = useState<string | null>(null);
+  const [deletingTripId, setDeletingTripId] = useState<string | null>(null);
+
+  const handleDeleteRecentTrip = async (trip: Trip) => {
+    setDeletingTripId(trip.id);
+    try {
+      const tripTolls = tolls.filter((t) => t.tripId === trip.id);
+      await deleteTripWithTollsAdmin({ user, authorizedUids, trip, tripTolls });
+      onTripSaved(`Viagem ${trip.tripNumber} excluída.`);
+      setConfirmDeleteTripId(null);
+    } catch (err) {
+      onTripSaved(err instanceof Error ? err.message : 'Erro ao excluir viagem.');
+    } finally {
+      setDeletingTripId(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -1524,7 +1548,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
             <span>
               {trips.length} {trips.length === 1 ? 'registro' : 'registros'} no histórico
             </span>
-            {trips.length > 6 && onViewAllTrips && (
+            {trips.length > 0 && onViewAllTrips && (
               <button
                 type="button"
                 onClick={onViewAllTrips}
@@ -1562,7 +1586,8 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   <th className="px-4 py-3 text-right">Agregado</th>
                   <th className="px-4 py-3 text-right">Lucro Bruto</th>
                   <th className="px-4 py-3 text-right">Pedágios</th>
-                  <th className="px-6 py-3 text-right">Resultado</th>
+                  <th className="px-4 py-3 text-right">Resultado</th>
+                  <th className="px-6 py-3 text-right">Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
@@ -1598,8 +1623,51 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <td className="px-4 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
                       {formatBRL(trip.tollsTotal)}
                     </td>
-                    <td className="px-6 py-3 text-right font-mono text-xs font-semibold text-[#007AFF] dark:text-[#0A84FF]">
+                    <td className="px-4 py-3 text-right font-mono text-xs font-semibold text-[#007AFF] dark:text-[#0A84FF]">
                       {formatBRL(trip.netResult)}
+                    </td>
+                    <td className="px-6 py-3 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        {canEdit && onEditTrip && (trip.paymentStatus !== 'pago' || isAdmin) && (
+                          <button
+                            type="button"
+                            onClick={() => onEditTrip(trip)}
+                            className="rounded-lg p-1.5 text-[#007AFF] hover:bg-[#007AFF]/10 dark:text-[#0A84FF] dark:hover:bg-[#0A84FF]/20"
+                            title="Editar rota/viagem"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {isAdmin &&
+                          (confirmDeleteTripId === trip.id ? (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={deletingTripId === trip.id}
+                                onClick={() => handleDeleteRecentTrip(trip)}
+                                className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                              >
+                                {deletingTripId === trip.id ? '...' : 'Excluir'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteTripId(null)}
+                                className="ios-btn-secondary px-2 py-1 text-[11px]"
+                              >
+                                Não
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteTripId(trip.id)}
+                              className="rounded-lg p-1.5 text-[#D92D20] hover:bg-red-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
+                              title="Excluir rota/viagem"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          ))}
+                      </div>
                     </td>
                   </tr>
                 ))}

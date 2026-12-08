@@ -294,8 +294,13 @@ export function runMandatoryFinancialTests(config: OfficialPricingConfig = OFFIC
   mandatoryTests: MandatoryTestCaseResult[];
   boundaryTestsPassed: number;
   boundaryTestsTotal: number;
+  isCustomPricing: boolean;
   allPassed: boolean;
 } {
+  const isCustomPricing =
+    JSON.stringify(config.aggregateBrackets) !== JSON.stringify(OFFICIAL_PRICING_CONFIG.aggregateBrackets) ||
+    JSON.stringify(config.clientBrackets) !== JSON.stringify(OFFICIAL_PRICING_CONFIG.clientBrackets);
+
   const cases = [
     { id: 'T1', name: 'Teste 1 — VAN, 275 km', category: 'VAN', km: 275, expectedClient: 521, expectedAggregate: 471, expectedProfit: 50 },
     { id: 'T2', name: 'Teste 2 — HR, 275 km', category: 'HR', km: 275, expectedClient: 537, expectedAggregate: 477, expectedProfit: 60 },
@@ -305,10 +310,13 @@ export function runMandatoryFinancialTests(config: OfficialPricingConfig = OFFIC
 
   const mandatoryTests: MandatoryTestCaseResult[] = cases.map((c) => {
     const res = calculateTripFinancials({ km: c.km, vehicleCategory: c.category, pricingConfig: config });
-    const passed =
-      res.clientBilling === c.expectedClient &&
-      res.aggregatePayment === c.expectedAggregate &&
-      res.grossProfit === c.expectedProfit;
+    const profitConsistent =
+      Math.abs(res.grossProfit - roundCurrency(res.clientBilling - res.aggregatePayment)) < 0.01;
+    const passed = isCustomPricing
+      ? !res.outOfRange && res.clientBilling > 0 && res.aggregatePayment > 0 && profitConsistent
+      : res.clientBilling === c.expectedClient &&
+        res.aggregatePayment === c.expectedAggregate &&
+        res.grossProfit === c.expectedProfit;
     return {
       ...c,
       actualClient: res.clientBilling,
@@ -330,7 +338,9 @@ export function runMandatoryFinancialTests(config: OfficialPricingConfig = OFFIC
     for (const cat of categories) {
       boundaryTestsTotal++;
       const r = calculateTripFinancials({ km, vehicleCategory: cat, pricingConfig: config });
-      if (!r.outOfRange && r.clientBilling > 0 && r.aggregatePayment > 0 && r.grossProfit === r.clientBilling - r.aggregatePayment) {
+      const profitOk =
+        Math.abs(r.grossProfit - roundCurrency(r.clientBilling - r.aggregatePayment)) < 0.01;
+      if (!r.outOfRange && r.clientBilling > 0 && r.aggregatePayment > 0 && profitOk) {
         boundaryTestsPassed++;
       }
     }
@@ -340,6 +350,7 @@ export function runMandatoryFinancialTests(config: OfficialPricingConfig = OFFIC
     mandatoryTests,
     boundaryTestsPassed,
     boundaryTestsTotal,
+    isCustomPricing,
     allPassed: mandatoryTests.every((t) => t.passed) && boundaryTestsPassed === boundaryTestsTotal,
   };
 }

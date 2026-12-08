@@ -46,6 +46,7 @@ interface DriversViewProps {
   isAdmin: boolean;
   openModalSignal?: number;
   onQuickLaunchTrip?: (driverId: string) => void;
+  onEditTrip?: (trip: Trip) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -60,6 +61,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
   isAdmin,
   openModalSignal,
   onQuickLaunchTrip,
+  onEditTrip,
   onNotify,
 }) => {
   const [search, setSearch] = useState('');
@@ -298,23 +300,54 @@ export const DriversView: React.FC<DriversViewProps> = ({
 
   const handleDeleteDriver = async (driver: Driver) => {
     if (!isAdmin) return;
-    const hasHistory =
-      trips.some((t) => t.driverId === driver.id) ||
-      payments.some((p) => p.driverId === driver.id);
-    if (hasHistory) {
-      onNotify(
-        `Motorista ${driver.name} possui viagens/pagamentos registrados. Altere para Inativo para preservar o histórico.`
-      );
-      setConfirmDeleteDriverId(null);
-      return;
-    }
     setDeletingDriverId(driver.id);
     try {
       await deleteDriverWithPIIAdmin({ user, authorizedUids, driver });
       onNotify(`Cadastro do motorista ${driver.name} excluído.`);
       setConfirmDeleteDriverId(null);
+      if (editingDriver?.id === driver.id) {
+        setModalOpen(false);
+        setEditingDriver(null);
+      }
+      if (selectedDriverHistory?.id === driver.id) {
+        setSelectedDriverHistory(null);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao excluir motorista.');
+    } finally {
+      setDeletingDriverId(null);
+    }
+  };
+
+  const handleInactivateDriver = async (driver: Driver) => {
+    if (!canEdit) return;
+    setDeletingDriverId(driver.id);
+    try {
+      let pii = revealedPII[driver.id];
+      if (!pii) {
+        try {
+          const fetched = await revealDriverPII(user, authorizedUids, driver);
+          if (fetched) pii = fetched;
+        } catch {
+          // ignore if unavailable
+        }
+      }
+      await saveDriverWithPII({
+        user,
+        authorizedUids,
+        existingDriver: driver,
+        name: driver.name,
+        cpf: pii?.cpf && pii.cpf !== 'Não informado' ? pii.cpf : '',
+        phone: pii?.phone && pii.phone !== 'Não informado' ? pii.phone : '',
+        pixKey: pii?.pixKey || '',
+        vehicles: driver.vehicles,
+        status: 'inativo',
+        notes: driver.notes,
+      });
+      onNotify(`Motorista ${driver.name} marcado como Inativo.`);
+      setConfirmDeleteDriverId(null);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao inativar motorista.');
     } finally {
       setDeletingDriverId(null);
     }
@@ -452,23 +485,34 @@ export const DriversView: React.FC<DriversViewProps> = ({
                       <button
                         type="button"
                         onClick={() => openEdit(driver)}
-                        className="rounded-lg p-1.5 text-[#636366] hover:bg-[#007AFF]/10 hover:text-[#007AFF] dark:text-[#AEAEB2] dark:hover:bg-[#0A84FF]/20 dark:hover:text-[#0A84FF]"
+                        className="ios-btn-secondary px-2.5 py-1.5 text-[#007AFF] dark:text-[#0A84FF]"
                         title="Editar motorista"
                       >
-                        <Edit3 className="h-4 w-4" />
+                        <Edit3 className="h-3.5 w-3.5" />
+                        <span>Editar</span>
                       </button>
                     )}
                     {isAdmin &&
                       (confirmDeleteDriverId === driver.id ? (
-                        <div className="inline-flex items-center gap-1">
+                        <div className="inline-flex flex-wrap items-center gap-1">
                           <button
                             type="button"
                             disabled={deletingDriverId === driver.id}
                             onClick={() => handleDeleteDriver(driver)}
-                            className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                            className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
                           >
-                            {deletingDriverId === driver.id ? '...' : 'Excluir'}
+                            {deletingDriverId === driver.id ? '...' : 'Confirmar Exclusão'}
                           </button>
+                          {(st.tripCount > 0 || st.paidAmount > 0) && driver.status === 'ativo' && (
+                            <button
+                              type="button"
+                              disabled={deletingDriverId === driver.id}
+                              onClick={() => handleInactivateDriver(driver)}
+                              className="ios-btn-secondary px-2 py-1 text-[11px] text-[#B45309] dark:text-[#FF9F0A]"
+                            >
+                              Inativar
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteDriverId(null)}
@@ -481,10 +525,11 @@ export const DriversView: React.FC<DriversViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteDriverId(driver.id)}
-                          className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                          className="ios-btn-secondary px-2.5 py-1.5 text-[#D92D20] dark:text-[#FF453A]"
                           title="Excluir motorista"
                         >
-                          <Trash2 className="h-4 w-4" />
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Excluir</span>
                         </button>
                       ))}
                   </div>
@@ -778,21 +823,55 @@ export const DriversView: React.FC<DriversViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="ios-btn-secondary px-4 py-2.5"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="ios-btn-primary px-5 py-2.5 text-sm"
-              >
-                {saving ? 'Salvando...' : 'Salvar Motorista'}
-              </button>
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                {editingDriver && isAdmin && (
+                  confirmDeleteDriverId === editingDriver.id ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={deletingDriverId === editingDriver.id}
+                        onClick={() => handleDeleteDriver(editingDriver)}
+                        className="rounded-[10px] bg-[#D92D20] px-3 py-2 text-xs font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                      >
+                        {deletingDriverId === editingDriver.id ? 'Excluindo...' : 'Confirmar Exclusão'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteDriverId(null)}
+                        className="ios-btn-secondary px-3 py-2 text-xs"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteDriverId(editingDriver.id)}
+                      className="ios-btn-secondary px-3.5 py-2.5 text-[#D92D20] dark:text-[#FF453A]"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      Excluir Motorista
+                    </button>
+                  )
+                )}
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="ios-btn-secondary px-4 py-2.5"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="ios-btn-primary px-5 py-2.5 text-sm"
+                >
+                  {saving ? 'Salvando...' : 'Salvar Motorista'}
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -844,7 +923,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
                 trips
                   .filter((t) => t.driverId === selectedDriverHistory.id)
                   .map((t) => (
-                    <div key={t.id} className="flex items-center justify-between py-3 text-xs">
+                    <div key={t.id} className="flex items-center justify-between gap-3 py-3 text-xs">
                       <div>
                         <p className="font-semibold text-[#1D1D1F] dark:text-white">
                           {t.tripNumber} · {t.tripDate} · {t.vehicleCategory} ({t.vehiclePlate})
@@ -853,25 +932,40 @@ export const DriversView: React.FC<DriversViewProps> = ({
                           {t.km} km · Faixa agregado: {t.aggregateBracketLabel}
                         </p>
                       </div>
-                      <div className="text-right font-mono">
-                        <p className="font-bold text-[#1D1D1F] dark:text-white">
-                          {formatBRL(t.aggregatePayment)}
-                        </p>
-                        <p
-                          className={
-                            t.paymentStatus === 'pago'
-                              ? 'text-[#15803D] dark:text-[#30D158]'
+                      <div className="flex items-center gap-3">
+                        <div className="text-right font-mono">
+                          <p className="font-bold text-[#1D1D1F] dark:text-white">
+                            {formatBRL(t.aggregatePayment)}
+                          </p>
+                          <p
+                            className={
+                              t.paymentStatus === 'pago'
+                                ? 'text-[#15803D] dark:text-[#30D158]'
+                                : t.paymentStatus === 'cancelada'
+                                ? 'text-[#D92D20] dark:text-[#FF453A]'
+                                : 'text-[#B45309] dark:text-[#FF9F0A]'
+                            }
+                          >
+                            {t.paymentStatus === 'pago'
+                              ? 'Pago'
                               : t.paymentStatus === 'cancelada'
-                              ? 'text-[#D92D20] dark:text-[#FF453A]'
-                              : 'text-[#B45309] dark:text-[#FF9F0A]'
-                          }
-                        >
-                          {t.paymentStatus === 'pago'
-                            ? 'Pago'
-                            : t.paymentStatus === 'cancelada'
-                            ? 'Cancelada'
-                            : 'Pendente'}
-                        </p>
+                              ? 'Cancelada'
+                              : 'Pendente'}
+                          </p>
+                        </div>
+                        {canEdit && onEditTrip && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDriverHistory(null);
+                              onEditTrip(t);
+                            }}
+                            className="rounded-lg p-1.5 text-[#636366] hover:bg-[#007AFF]/10 hover:text-[#007AFF] dark:text-[#AEAEB2] dark:hover:bg-[#0A84FF]/20 dark:hover:text-[#0A84FF]"
+                            title="Editar rota/viagem"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))

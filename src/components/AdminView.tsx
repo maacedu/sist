@@ -165,11 +165,49 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [aggBrackets, setAggBrackets] = useState<PricingBracket[]>(pricingConfig.aggregateBrackets);
   const [cliBrackets, setCliBrackets] = useState<PricingBracket[]>(pricingConfig.clientBrackets);
   const [savingTables, setSavingTables] = useState(false);
+  const [confirmRestoreFactory, setConfirmRestoreFactory] = useState(false);
   const [newBracketMin, setNewBracketMin] = useState<number>(501);
   const [newBracketMax, setNewBracketMax] = useState<number>(550);
   const [newBracketTarget, setNewBracketTarget] = useState<'both' | 'aggregate' | 'client'>('both');
 
+  const savedPricingSignature = useMemo(
+    () =>
+      JSON.stringify({
+        agg: pricingConfig.aggregateBrackets,
+        cli: pricingConfig.clientBrackets,
+      }),
+    [pricingConfig]
+  );
+
+  const editorPricingSignature = useMemo(
+    () =>
+      JSON.stringify({
+        agg: aggBrackets,
+        cli: cliBrackets,
+      }),
+    [aggBrackets, cliBrackets]
+  );
+
+  const factoryPricingSignature = useMemo(
+    () =>
+      JSON.stringify({
+        agg: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
+        cli: OFFICIAL_PRICING_CONFIG.clientBrackets,
+      }),
+    []
+  );
+
+  const lastSyncedSignatureRef = useRef<string>(savedPricingSignature);
+
   React.useEffect(() => {
+    if (savedPricingSignature === lastSyncedSignatureRef.current) {
+      return;
+    }
+    const editorWasClean = editorPricingSignature === lastSyncedSignatureRef.current;
+    lastSyncedSignatureRef.current = savedPricingSignature;
+    if (!editorWasClean) {
+      return;
+    }
     setAggBrackets(pricingConfig.aggregateBrackets);
     setCliBrackets(pricingConfig.clientBrackets);
     const maxExisting = Math.max(
@@ -179,7 +217,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
     );
     setNewBracketMin(maxExisting + 1);
     setNewBracketMax(maxExisting + 50);
-  }, [pricingConfig]);
+  }, [pricingConfig, savedPricingSignature, editorPricingSignature]);
+
+  const hasUnsavedTableChanges = editorPricingSignature !== savedPricingSignature;
+  const isCustomDefaultActive =
+    (pricingTableDoc?.version ?? 1) > 1 ||
+    (Boolean(pricingTableDoc?.updatedBy) && pricingTableDoc?.updatedBy !== 'Sistema') ||
+    savedPricingSignature !== factoryPricingSignature;
 
   // Settings Form
   const [companyName, setCompanyName] = useState(settings?.companyName || 'El Nathan Transportes');
@@ -358,17 +402,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
   };
 
   const handleSaveTables = async () => {
-    if (!pricingTableDoc) return;
     setSavingTables(true);
     try {
-      await savePricingTable({
+      const nextVersion = await savePricingTable({
         user,
         authorizedUids,
         tableDoc: pricingTableDoc,
         aggregateBrackets: aggBrackets,
         clientBrackets: cliBrackets,
       });
-      onNotify('Tabelas atualizadas. Viagens antigas mantiveram seus valores originais.');
+      lastSyncedSignatureRef.current = editorPricingSignature;
+      setConfirmRestoreFactory(false);
+      onNotify(
+        `Tabela salva e definida como padrão na Administração (Versão ${nextVersion}). Todas as novas rotas usarão esses valores.`
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao salvar tabelas.');
     } finally {
@@ -376,10 +423,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
+  const handleDiscardUnsavedTableChanges = () => {
+    setAggBrackets(pricingConfig.aggregateBrackets);
+    setCliBrackets(pricingConfig.clientBrackets);
+    lastSyncedSignatureRef.current = savedPricingSignature;
+    onNotify('Alterações não salvas descartadas. Valores do padrão atual restaurados.');
+  };
+
   const handleRestoreOfficialTables = () => {
     setAggBrackets(OFFICIAL_PRICING_CONFIG.aggregateBrackets);
     setCliBrackets(OFFICIAL_PRICING_CONFIG.clientBrackets);
-    onNotify('Valores oficiais carregados no editor. Clique em "Salvar Tabelas" para persistir.');
+    setConfirmRestoreFactory(false);
+    onNotify(
+      'Valores originais de fábrica carregados no editor. Clique em "Salvar e Manter como Padrão" para aplicar.'
+    );
   };
 
   const handleDeleteClient = async (cli: Client) => {
@@ -858,23 +915,72 @@ export const AdminView: React.FC<AdminViewProps> = ({
         <div className="space-y-6">
           <div className="ios-card flex flex-wrap items-center justify-between gap-4 p-5">
             <div>
-              <h2 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
-                Tabelas Oficiais Independentes (Versão {pricingTableDoc?.version ?? 1})
-              </h2>
-              <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
-                Alterações futuras afetam somente novas viagens. Todas as viagens antigas preservam seus snapshots originais.
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
+                  Tabelas de Preços (Versão {pricingTableDoc?.version ?? 1})
+                </h2>
+                {hasUnsavedTableChanges ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                    · Alterações não salvas
+                  </span>
+                ) : isCustomDefaultActive ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#15803D] dark:text-[#30D158]">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Padrão Personalizado Ativo
+                  </span>
+                ) : (
+                  <span className="text-xs font-medium text-[#636366] dark:text-[#AEAEB2]">
+                    · Padrão Inicial
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Qualquer alteração salva aqui passa a ser o padrão permanente da Administração para todas as novas viagens e simulações. Viagens antigas mantêm seus valores originais.
               </p>
             </div>
             {isAdmin && (
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleRestoreOfficialTables}
-                  className="ios-btn-secondary"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Restaurar Padrão Oficial
-                </button>
+                {hasUnsavedTableChanges && (
+                  <button
+                    type="button"
+                    disabled={savingTables}
+                    onClick={handleDiscardUnsavedTableChanges}
+                    className="ios-btn-secondary"
+                  >
+                    Descartar Edições
+                  </button>
+                )}
+                {!confirmRestoreFactory ? (
+                  <button
+                    type="button"
+                    disabled={savingTables}
+                    onClick={() => setConfirmRestoreFactory(true)}
+                    className="ios-btn-secondary"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Restaurar Fábrica
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5 rounded-[10px] border border-amber-300/70 bg-amber-50 px-2.5 py-1 text-xs dark:border-amber-800/60 dark:bg-amber-950/35">
+                    <span className="font-semibold text-amber-900 dark:text-amber-200">
+                      Carregar original de fábrica?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleRestoreOfficialTables}
+                      className="rounded-md bg-amber-600 px-2 py-1 font-semibold text-white hover:bg-amber-700"
+                    >
+                      Sim
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRestoreFactory(false)}
+                      className="px-1.5 py-1 font-medium text-[#636366] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:text-white"
+                    >
+                      Não
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
                   disabled={savingTables}
@@ -882,7 +988,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   className="ios-btn-primary"
                 >
                   <Save className="h-3.5 w-3.5" />
-                  {savingTables ? 'Salvando...' : 'Salvar Tabelas'}
+                  {savingTables ? 'Salvando...' : 'Salvar e Manter como Padrão'}
                 </button>
               </div>
             )}
@@ -985,10 +1091,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
                             <td key={code} className="px-2 py-1.5 text-right">
                               <input
                                 type="number"
+                                min={0}
+                                step="any"
                                 disabled={!isAdmin}
                                 value={b.rates[code] ?? 0}
                                 onChange={(e) => {
-                                  const val = Number(e.target.value);
+                                  const raw = Number(e.target.value);
+                                  const val = Number.isFinite(raw) && raw >= 0 ? raw : 0;
                                   setAggBrackets((prev) =>
                                     prev.map((row, idx) =>
                                       idx === bIdx
@@ -1057,10 +1166,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
                             <td key={code} className="px-2 py-1.5 text-right">
                               <input
                                 type="number"
+                                min={0}
+                                step="any"
                                 disabled={!isAdmin}
                                 value={b.rates[code] ?? 0}
                                 onChange={(e) => {
-                                  const val = Number(e.target.value);
+                                  const raw = Number(e.target.value);
+                                  const val = Number.isFinite(raw) && raw >= 0 ? raw : 0;
                                   setCliBrackets((prev) =>
                                     prev.map((row, idx) =>
                                       idx === bIdx
@@ -1097,6 +1209,33 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             </div>
           </div>
+
+          {isAdmin && hasUnsavedTableChanges && (
+            <div className="ios-card flex flex-wrap items-center justify-between gap-3 border border-amber-300/70 bg-amber-50/90 p-4 dark:border-amber-800/60 dark:bg-amber-950/35">
+              <p className="text-xs font-medium text-amber-900 dark:text-amber-200">
+                Você fez alterações na tabela. Salve para gravar e manter esses valores como padrão na Administração.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingTables}
+                  onClick={handleDiscardUnsavedTableChanges}
+                  className="ios-btn-secondary"
+                >
+                  Descartar
+                </button>
+                <button
+                  type="button"
+                  disabled={savingTables}
+                  onClick={handleSaveTables}
+                  className="ios-btn-primary"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {savingTables ? 'Salvando...' : 'Salvar e Manter como Padrão'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1466,7 +1605,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
               <div className="mt-4 rounded-[14px] border border-red-300/70 bg-red-50 p-4 text-xs text-red-900 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-200">
                 <p className="font-bold">Confirmar limpeza completa?</p>
                 <p className="mt-1 leading-relaxed">
-                  Isso apaga motoristas, clientes, viagens, pedágios, pagamentos e faturas locais, mantendo apenas as categorias e tabelas oficiais de preço.
+                  Isso apaga motoristas, clientes, viagens, pedágios, pagamentos e faturas locais, mantendo suas tabelas de preço padrão e categorias de veículos.
                 </p>
                 <div className="mt-3 flex flex-wrap gap-2">
                   <button
@@ -1799,8 +1938,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   Verificação dos Testes Financeiros Obrigatórios
                 </h3>
                 <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
-                  Cruzamento independente das duas tabelas oficiais + {testResults.boundaryTestsTotal}{' '}
-                  limites de faixas (1–500 km).
+                  {testResults.isCustomPricing
+                    ? `Validação da Tabela Padrão Personalizada em ${testResults.boundaryTestsTotal} limites de faixas (1–500 km).`
+                    : `Cruzamento independente das duas tabelas oficiais + ${testResults.boundaryTestsTotal} limites de faixas (1–500 km).`}
                 </p>
               </div>
               <span

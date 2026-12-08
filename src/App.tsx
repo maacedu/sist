@@ -31,6 +31,7 @@ import {
 import { formatBRL, OFFICIAL_PRICING_CONFIG, type OfficialPricingConfig } from './lib/pricing';
 import {
   bootstrapWorkspaceForUser,
+  resolveActivePricingTable,
   stopFirestoreSync,
   subscribeWorkspace,
 } from './lib/dataService';
@@ -143,6 +144,10 @@ function MainApp() {
   const [manualDraftSignal, setManualDraftSignal] = useState(0);
   const [preselectDriverRequest, setPreselectDriverRequest] = useState<{
     driverId: string;
+    nonce: number;
+  } | null>(null);
+  const [editTripRequest, setEditTripRequest] = useState<{
+    tripId: string;
     nonce: number;
   } | null>(null);
 
@@ -424,7 +429,10 @@ function MainApp() {
     setPinInput((prev) => prev.slice(0, -1));
   };
 
-  const activePricingDoc = pricingTables[0] ?? null;
+  const activePricingDoc = useMemo(
+    () => resolveActivePricingTable(pricingTables),
+    [pricingTables]
+  );
   const activePricingConfig: OfficialPricingConfig = useMemo(() => {
     if (!activePricingDoc) return OFFICIAL_PRICING_CONFIG;
     return {
@@ -940,9 +948,11 @@ function MainApp() {
                 clients={clients}
                 categories={categories}
                 trips={trips}
+                tolls={tolls}
                 settings={activeSettings}
                 pricingConfig={activePricingConfig}
                 canEdit={canEdit}
+                isAdmin={isAdmin}
                 preselectDriverRequest={preselectDriverRequest}
                 manualDraftSignal={manualDraftSignal}
                 onOpenDriverModal={() => {
@@ -950,6 +960,10 @@ function MainApp() {
                   setDriverModalSignal((s) => s + 1);
                 }}
                 onTripSaved={notify}
+                onEditTrip={(trip) => {
+                  setEditTripRequest({ tripId: trip.id, nonce: Date.now() });
+                  setActiveModule('viagens');
+                }}
                 onViewAllTrips={() => setActiveModule('viagens')}
               />
             )}
@@ -979,6 +993,7 @@ function MainApp() {
                 pricingConfig={activePricingConfig}
                 canEdit={canEdit}
                 isAdmin={isAdmin}
+                editTripRequest={editTripRequest}
                 onNotify={notify}
               />
             )}
@@ -1008,6 +1023,10 @@ function MainApp() {
                 onQuickLaunchTrip={(driverId) => {
                   setActiveModule('assistente');
                   setPreselectDriverRequest({ driverId, nonce: Date.now() });
+                }}
+                onEditTrip={(trip) => {
+                  setEditTripRequest({ tripId: trip.id, nonce: Date.now() });
+                  setActiveModule('viagens');
                 }}
                 onNotify={notify}
               />

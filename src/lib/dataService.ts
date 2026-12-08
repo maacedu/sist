@@ -50,6 +50,79 @@ import type {
 export const ROOT_ADMIN_EMAIL = 'elnathan.transportes@gmail.com';
 const LEGACY_STORAGE_KEY = 'elnathan_local_workspace_v1';
 const STORAGE_KEY = 'elnathan_local_workspace_v2';
+const CUSTOM_DEFAULT_PRICING_KEY = 'elnathan_custom_default_pricing_v1';
+
+interface SavedDefaultPricing {
+  version: number;
+  name: string;
+  aggregateBrackets: PricingTableDoc['aggregateBrackets'];
+  clientBrackets: PricingTableDoc['clientBrackets'];
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+function loadSavedDefaultPricing(): SavedDefaultPricing | null {
+  try {
+    const raw = localStorage.getItem(CUSTOM_DEFAULT_PRICING_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedDefaultPricing>;
+    if (
+      Array.isArray(parsed.aggregateBrackets) &&
+      parsed.aggregateBrackets.length > 0 &&
+      Array.isArray(parsed.clientBrackets) &&
+      parsed.clientBrackets.length > 0
+    ) {
+      return {
+        version: typeof parsed.version === 'number' && parsed.version > 0 ? parsed.version : 2,
+        name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : 'Tabela Padrão Personalizada',
+        aggregateBrackets: parsed.aggregateBrackets,
+        clientBrackets: parsed.clientBrackets,
+        updatedBy: parsed.updatedBy || 'Administração',
+        updatedAt: parsed.updatedAt,
+      };
+    }
+  } catch {
+    // Ignore invalid storage cache
+  }
+  return null;
+}
+
+function saveCustomDefaultPricing(table: {
+  version: number;
+  name?: string;
+  aggregateBrackets: PricingTableDoc['aggregateBrackets'];
+  clientBrackets: PricingTableDoc['clientBrackets'];
+  updatedBy?: string;
+  updatedAt?: string;
+}): void {
+  try {
+    const payload: SavedDefaultPricing = {
+      version: table.version,
+      name: table.name || 'Tabela Padrão Personalizada',
+      aggregateBrackets: table.aggregateBrackets,
+      clientBrackets: table.clientBrackets,
+      updatedBy: table.updatedBy || 'Administração',
+      updatedAt: table.updatedAt || nowIso(),
+    };
+    localStorage.setItem(CUSTOM_DEFAULT_PRICING_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function resolveActivePricingTable(pricingTables: PricingTableDoc[]): PricingTableDoc | null {
+  if (!Array.isArray(pricingTables) || pricingTables.length === 0) return null;
+  const official = pricingTables.find((t) => t.id === 'official_v1');
+  if (official && pricingTables.length === 1) return official;
+  const sorted = [...pricingTables].sort((a, b) => {
+    const vDiff = (Number(b.version) || 0) - (Number(a.version) || 0);
+    if (vDiff !== 0) return vDiff;
+    if (a.id === 'official_v1') return -1;
+    if (b.id === 'official_v1') return 1;
+    return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+  });
+  return sorted[0] ?? official ?? null;
+}
 
 export interface WorkspaceSnapshot {
   drivers: Driver[];
@@ -292,6 +365,29 @@ function startFirestoreSync() {
           existingDocs.length > 0
         ) {
           return;
+        }
+        if (cfg.storeKey === 'pricingTables') {
+          const incomingTop = resolveActivePricingTable(docs as unknown as PricingTableDoc[]);
+          const existingTop = resolveActivePricingTable(
+            existingDocs as unknown as PricingTableDoc[]
+          );
+          if (
+            existingTop &&
+            incomingTop &&
+            (Number(existingTop.version) || 0) > (Number(incomingTop.version) || 0)
+          ) {
+            return;
+          }
+          if (incomingTop && (incomingTop.version > 1 || incomingTop.updatedBy !== 'Sistema')) {
+            saveCustomDefaultPricing({
+              version: incomingTop.version,
+              name: incomingTop.name,
+              aggregateBrackets: incomingTop.aggregateBrackets,
+              clientBrackets: incomingTop.clientBrackets,
+              updatedBy: incomingTop.updatedBy,
+              updatedAt: typeof incomingTop.updatedAt === 'string' ? incomingTop.updatedAt : undefined,
+            });
+          }
         }
         (current as unknown as Record<string, unknown>)[cfg.storeKey] = docs;
         persistWorkspace(current, { syncToCloud: false });
@@ -546,21 +642,67 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
     }));
   }
 
+  const savedDefaultPricing = loadSavedDefaultPricing();
+  const currentCloudPricing = resolveActivePricingTable(store.pricingTables);
+  let shouldPushCustomPricingToCloud = false;
+
   if (store.pricingTables.length === 0) {
+    const basePricing = savedDefaultPricing ?? {
+      version: OFFICIAL_PRICING_CONFIG.version,
+      name: 'Tabelas Oficiais El Nathan Transportes',
+      aggregateBrackets: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
+      clientBrackets: OFFICIAL_PRICING_CONFIG.clientBrackets,
+      updatedBy: 'Sistema',
+    };
     store.pricingTables = [
       {
         id: 'official_v1',
         ownerId: effectiveUid,
         authorizedUids,
-        name: 'Tabelas Oficiais El Nathan Transportes',
-        version: OFFICIAL_PRICING_CONFIG.version,
-        aggregateBrackets: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
-        clientBrackets: OFFICIAL_PRICING_CONFIG.clientBrackets,
-        updatedBy: 'Sistema',
+        name: basePricing.name,
+        version: basePricing.version,
+        aggregateBrackets: basePricing.aggregateBrackets,
+        clientBrackets: basePricing.clientBrackets,
+        updatedBy: basePricing.updatedBy,
         createdAt: stamp,
         updatedAt: stamp,
       },
     ];
+  } else if (
+    savedDefaultPricing &&
+    currentCloudPricing &&
+    (savedDefaultPricing.version > currentCloudPricing.version ||
+      (currentCloudPricing.updatedBy === 'Sistema' &&
+        currentCloudPricing.version <= 1 &&
+        savedDefaultPricing.updatedBy !== 'Sistema'))
+  ) {
+    store.pricingTables = [
+      {
+        ...currentCloudPricing,
+        id: currentCloudPricing.id || 'official_v1',
+        ownerId: effectiveUid,
+        authorizedUids,
+        name: savedDefaultPricing.name,
+        version: savedDefaultPricing.version,
+        aggregateBrackets: savedDefaultPricing.aggregateBrackets,
+        clientBrackets: savedDefaultPricing.clientBrackets,
+        updatedBy: savedDefaultPricing.updatedBy || 'Administração',
+        updatedAt: stamp,
+      },
+    ];
+    shouldPushCustomPricingToCloud = true;
+  } else if (
+    currentCloudPricing &&
+    (currentCloudPricing.version > 1 || currentCloudPricing.updatedBy !== 'Sistema')
+  ) {
+    saveCustomDefaultPricing({
+      version: currentCloudPricing.version,
+      name: currentCloudPricing.name,
+      aggregateBrackets: currentCloudPricing.aggregateBrackets,
+      clientBrackets: currentCloudPricing.clientBrackets,
+      updatedBy: currentCloudPricing.updatedBy,
+      updatedAt: typeof currentCloudPricing.updatedAt === 'string' ? currentCloudPricing.updatedAt : stamp,
+    });
   }
 
   if (store.settingsList.length === 0) {
@@ -581,7 +723,10 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
 
   persistWorkspace(store, { syncToCloud: false });
 
-  if (cloudReachable && (!cloudHasCategories || !cloudHasPricing || !cloudHasSettings)) {
+  if (
+    cloudReachable &&
+    (!cloudHasCategories || !cloudHasPricing || !cloudHasSettings || shouldPushCustomPricingToCloud)
+  ) {
     const seedOps: SyncOp[] = [];
     if (!cloudHasCategories) {
       for (const cat of store.categories) {
@@ -592,7 +737,7 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
         });
       }
     }
-    if (!cloudHasPricing) {
+    if (!cloudHasPricing || shouldPushCustomPricingToCloud) {
       for (const pt of store.pricingTables) {
         seedOps.push({
           kind: 'set',
@@ -1860,35 +2005,68 @@ export async function deleteDriverWithPIIAdmin(params: {
 export async function savePricingTable(params: {
   user: AppSessionUser;
   authorizedUids: string[];
-  tableDoc: PricingTableDoc;
+  tableDoc?: PricingTableDoc | null;
   aggregateBrackets: PricingTableDoc['aggregateBrackets'];
   clientBrackets: PricingTableDoc['clientBrackets'];
-}): Promise<void> {
+  name?: string;
+}): Promise<number> {
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
   const store = cloneStore(loadWorkspace());
-  const idx = store.pricingTables.findIndex((p) => p.id === params.tableDoc.id);
+  const existingDoc =
+    (params.tableDoc
+      ? store.pricingTables.find((p) => p.id === params.tableDoc?.id)
+      : null) ??
+    resolveActivePricingTable(store.pricingTables) ??
+    params.tableDoc ??
+    null;
+
+  const targetId = existingDoc?.id || 'official_v1';
+  const nextVersion = Math.max(1, Number(existingDoc?.version ?? 1)) + 1;
+  const stamp = nowIso();
+  const updatedBy = params.user.displayName || 'Administração';
+  const tableName =
+    params.name || existingDoc?.name || 'Tabela Padrão El Nathan Transportes';
+
+  const nextDoc: PricingTableDoc = {
+    id: targetId,
+    ownerId: existingDoc?.ownerId || params.user.uid,
+    authorizedUids: uids,
+    name: tableName,
+    version: nextVersion,
+    aggregateBrackets: params.aggregateBrackets,
+    clientBrackets: params.clientBrackets,
+    updatedBy,
+    createdAt: existingDoc?.createdAt || stamp,
+    updatedAt: stamp,
+  };
+
+  const idx = store.pricingTables.findIndex((p) => p.id === targetId);
   if (idx >= 0) {
-    store.pricingTables[idx] = {
-      ...store.pricingTables[idx],
-      version: params.tableDoc.version + 1,
-      aggregateBrackets: params.aggregateBrackets,
-      clientBrackets: params.clientBrackets,
-      updatedBy: params.user.displayName || 'Admin',
-      authorizedUids: uids,
-      updatedAt: nowIso(),
-    };
+    store.pricingTables[idx] = nextDoc;
+  } else {
+    store.pricingTables = [nextDoc, ...store.pricingTables];
   }
+
+  saveCustomDefaultPricing({
+    version: nextVersion,
+    name: tableName,
+    aggregateBrackets: params.aggregateBrackets,
+    clientBrackets: params.clientBrackets,
+    updatedBy,
+    updatedAt: stamp,
+  });
 
   appendAuditEntry(store, {
     user: params.user,
     authorizedUids: uids,
     entityType: 'pricing_table',
-    entityId: params.tableDoc.id,
+    entityId: targetId,
     action: 'update',
-    summary: `Atualizou tabelas de preços para versão ${params.tableDoc.version + 1} (viagens antigas preservam snapshot)`,
+    summary: `Atualizou e definiu como padrão a tabela de preços v${nextVersion} (viagens antigas preservam snapshot)`,
   });
 
   persistWorkspace(store);
+  return nextVersion;
 }
 
 export async function updateAppSettings(params: {
@@ -2002,38 +2180,87 @@ export async function syncTeamAuthorizedUids(params: {
   return updated;
 }
 
-export async function resetWorkspaceForFreshStart(user: AppSessionUser): Promise<void> {
+export async function resetWorkspaceForFreshStart(
+  user: AppSessionUser,
+  options?: { resetPricingToFactory?: boolean }
+): Promise<void> {
   const stamp = nowIso();
   const authorizedUids = [user.uid];
+  const currentStore = loadWorkspace();
+  const currentPricing = resolveActivePricingTable(currentStore.pricingTables);
+  const savedDefaultPricing = loadSavedDefaultPricing();
+
+  const preservedPricing = options?.resetPricingToFactory
+    ? null
+    : currentPricing ??
+      (savedDefaultPricing
+        ? {
+            id: 'official_v1',
+            ownerId: user.uid,
+            authorizedUids,
+            name: savedDefaultPricing.name,
+            version: savedDefaultPricing.version,
+            aggregateBrackets: savedDefaultPricing.aggregateBrackets,
+            clientBrackets: savedDefaultPricing.clientBrackets,
+            updatedBy: savedDefaultPricing.updatedBy || 'Administração',
+            createdAt: stamp,
+            updatedAt: stamp,
+          }
+        : null);
+
+  if (options?.resetPricingToFactory) {
+    try {
+      localStorage.removeItem(CUSTOM_DEFAULT_PRICING_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
   const fresh: WorkspaceSnapshot = {
     drivers: [],
     driverPii: {},
     clients: [],
-    categories: INITIAL_VEHICLE_CATEGORIES.map((cat) => ({
-      id: `cat_${cat.code.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`,
-      ownerId: user.uid,
-      authorizedUids,
-      code: cat.code,
-      label: cat.label,
-      description: cat.description,
-      isOfficial: cat.isOfficial,
-      active: cat.active,
-      createdAt: stamp,
-      updatedAt: stamp,
-    })),
+    categories:
+      currentStore.categories.length > 0
+        ? currentStore.categories.map((cat) => ({
+            ...cat,
+            ownerId: user.uid,
+            authorizedUids,
+            updatedAt: stamp,
+          }))
+        : INITIAL_VEHICLE_CATEGORIES.map((cat) => ({
+            id: `cat_${cat.code.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`,
+            ownerId: user.uid,
+            authorizedUids,
+            code: cat.code,
+            label: cat.label,
+            description: cat.description,
+            isOfficial: cat.isOfficial,
+            active: cat.active,
+            createdAt: stamp,
+            updatedAt: stamp,
+          })),
     pricingTables: [
-      {
-        id: 'official_v1',
-        ownerId: user.uid,
-        authorizedUids,
-        name: 'Tabelas Oficiais El Nathan Transportes',
-        version: OFFICIAL_PRICING_CONFIG.version,
-        aggregateBrackets: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
-        clientBrackets: OFFICIAL_PRICING_CONFIG.clientBrackets,
-        updatedBy: 'Sistema',
-        createdAt: stamp,
-        updatedAt: stamp,
-      },
+      preservedPricing
+        ? {
+            ...preservedPricing,
+            id: preservedPricing.id || 'official_v1',
+            ownerId: user.uid,
+            authorizedUids,
+            updatedAt: stamp,
+          }
+        : {
+            id: 'official_v1',
+            ownerId: user.uid,
+            authorizedUids,
+            name: 'Tabelas Oficiais El Nathan Transportes',
+            version: OFFICIAL_PRICING_CONFIG.version,
+            aggregateBrackets: OFFICIAL_PRICING_CONFIG.aggregateBrackets,
+            clientBrackets: OFFICIAL_PRICING_CONFIG.clientBrackets,
+            updatedBy: 'Sistema',
+            createdAt: stamp,
+            updatedAt: stamp,
+          },
     ],
     trips: [],
     tolls: [],
