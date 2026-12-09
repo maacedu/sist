@@ -264,7 +264,7 @@ export function buildReportData(
         title: 'Lucro por Viagem',
         subtitle: `Período: ${periodLabel}`,
         filename: 'lucro_por_viagem',
-        headers: ['Viagem', 'Data', 'Motorista', 'Veículo', 'KM', 'Faturamento', 'Agregado', 'Lucro Bruto', 'Comissão Agenc.', 'Pedágios', 'Resultado Final'],
+        headers: ['Viagem', 'Data', 'Motorista', 'Veículo', 'KM', 'Faturamento', 'Agregado', 'Lucro Bruto', 'Comissão Agenc.', 'Pedágios', 'Lucro (Resultado Final)'],
         rows,
         totalsRow: [
           'TOTAL',
@@ -307,7 +307,7 @@ export function buildReportData(
         title: 'Lucro por Categoria de Veículo',
         subtitle: `Período: ${periodLabel}`,
         filename: 'lucro_por_veiculo',
-        headers: ['Categoria', 'Viagens', 'KM Total', 'Faturamento', 'Agregados', 'Lucro Bruto', 'Resultado Final'],
+        headers: ['Categoria', 'Viagens', 'KM Total', 'Faturamento', 'Agregados', 'Lucro Bruto', 'Lucro (Resultado Final)'],
         rows,
         totalsRow: [
           'TOTAL',
@@ -445,7 +445,7 @@ export function buildReportData(
         title: 'Resumo Financeiro Mensal',
         subtitle: `Período: ${periodLabel}`,
         filename: 'resumo_financeiro_mensal',
-        headers: ['Mês', 'Viagens', 'KM', 'Faturamento', 'Agregados', 'Lucro Bruto', 'Pedágios', 'Despesas Emp.', 'Agenciadores', 'Resultado Final'],
+        headers: ['Mês', 'Viagens', 'KM', 'Faturamento', 'Agregados', 'Lucro Bruto', 'Pedágios', 'Despesas Emp.', 'Agenciadores', 'Lucro (Resultado Final)'],
         rows,
         totalsRow: [
           'TOTAL',

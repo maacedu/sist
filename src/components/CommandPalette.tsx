@@ -225,7 +225,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           list.push({
             id: `trp_${t.id}`,
             label: `${t.tripNumber} — ${t.driverName} (${t.km} km)`,
-            subtitle: `${t.tripDate} · Fat. ${formatBRL(t.clientBilling)} · Lucro ${formatBRL(t.grossProfit)}`,
+            subtitle: `${t.tripDate} · Fat. ${formatBRL(t.clientBilling)} · Lucro ${formatBRL(t.netResult)}`,
             group: 'Viagens',
             icon: ClipboardList,
             onSelect: () => {

@@ -990,7 +990,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
             label: `${matchedDriver.name} · ${vehicleCategory} (${km} km)`,
             detail: `${tripDate} · Fat. ${formatBRL(calc.clientBilling)} · Agreg. ${formatBRL(
               calc.aggregatePayment
-            )}${calc.driverBonusAmount > 0 ? ` (incl. bonif. ${formatBRL(calc.driverBonusAmount)})` : ''} · Lucro ${formatBRL(calc.grossProfit)}`,
+            )}${calc.driverBonusAmount > 0 ? ` (incl. bonif. ${formatBRL(calc.driverBonusAmount)})` : ''} · Lucro ${formatBRL(calc.netResult)}`,
             status: 'ready',
             payload: {
               driver: matchedDriver,
@@ -1817,7 +1817,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                       </div>
                       <div>
                         <span className="text-[#636366] dark:text-[#AEAEB2]">
-                          Impacto no Lucro Bruto
+                          Impacto no Lucro (Res. Final)
                         </span>
                         <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
                           {c.clientBonusAmount === c.driverBonusAmount

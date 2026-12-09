@@ -204,7 +204,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
       count: todayTrips.length,
       km: todayTrips.reduce((s, t) => s + t.km, 0),
       billing: todayTrips.reduce((s, t) => s + t.clientBilling, 0),
-      profit: todayTrips.reduce((s, t) => s + t.grossProfit, 0),
+      profit: todayTrips.reduce((s, t) => s + t.netResult, 0),
     };
   }, [trips]);
 
@@ -735,7 +735,13 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
               <span aria-hidden="true">·</span>
               <span className="font-mono">{todaySummary.km.toLocaleString('pt-BR')} km</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono font-semibold text-[#15803D] dark:text-[#30D158]">
+              <span
+                className={`font-mono font-semibold ${
+                  todaySummary.profit >= 0
+                    ? 'text-[#15803D] dark:text-[#30D158]'
+                    : 'text-[#D92D20] dark:text-[#FF453A]'
+                }`}
+              >
                 Lucro {formatBRL(todaySummary.profit)}
               </span>
             </div>
@@ -898,7 +904,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   )}
                   <div>
                     <span className="text-[#636366] dark:text-[#AEAEB2]">
-                      {simWithAgent ? 'Resultado Líquido' : 'Lucro Bruto'}
+                      Lucro da Empresa (Res. Final)
                     </span>
                     <p
                       className={`font-mono text-sm font-bold ${
@@ -1583,15 +1589,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
                       Lucro Bruto
                     </p>
-                    <p
-                      className={`mt-1 font-mono text-base font-bold ${
-                        calc.grossProfit > 0
-                          ? 'text-[#15803D] dark:text-[#30D158]'
-                          : calc.grossProfit < 0
-                          ? 'text-[#D92D20] dark:text-[#FF453A]'
-                          : 'text-[#B45309] dark:text-[#FF9F0A]'
-                      }`}
-                    >
+                    <p className="mt-1 font-mono text-base font-bold text-[#1D1D1F] dark:text-white">
                       {formatBRL(calc.grossProfit)}
                     </p>
                   </div>
@@ -1676,12 +1674,12 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   </div>
                   <div>
                     <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
-                      Resultado Final
+                      Lucro (Res. Final)
                     </p>
                     <p
                       className={`mt-1 font-mono text-base font-bold ${
                         calc.netResult >= 0
-                          ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                          ? 'text-[#15803D] dark:text-[#30D158]'
                           : 'text-[#D92D20] dark:text-[#FF453A]'
                       }`}
                     >
@@ -1952,7 +1950,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   <th className="px-4 py-3 text-right">Agregado</th>
                   <th className="px-4 py-3 text-right">Lucro Bruto</th>
                   <th className="px-4 py-3 text-right">Pedágios</th>
-                  <th className="px-4 py-3 text-right">Resultado</th>
+                  <th className="px-4 py-3 text-right">Lucro (Res. Final)</th>
                   <th className="px-6 py-3 text-right">Ações</th>
                 </tr>
               </thead>
@@ -1998,19 +1996,19 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                         </span>
                       )}
                     </td>
-                    <td
-                      className={`px-4 py-3 text-right font-mono text-xs font-semibold ${
-                        trip.grossProfit >= 0
-                          ? 'text-[#15803D] dark:text-[#30D158]'
-                          : 'text-[#D92D20] dark:text-[#FF453A]'
-                      }`}
-                    >
+                    <td className="px-4 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
                       {formatBRL(trip.grossProfit)}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
                       {formatBRL(trip.tollsTotal)}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs font-semibold text-[#007AFF] dark:text-[#0A84FF]">
+                    <td
+                      className={`px-4 py-3 text-right font-mono text-xs font-semibold ${
+                        trip.netResult >= 0
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : 'text-[#D92D20] dark:text-[#FF453A]'
+                      }`}
+                    >
                       <span>{formatBRL(trip.netResult)}</span>
                       {(trip.agentCommissionAmount ?? 0) > 0 && (
                         <span className="block text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">

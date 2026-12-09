@@ -486,8 +486,14 @@ export const TripsView: React.FC<TripsViewProps> = ({
               Fat. {formatBRL(filteredTotals.billing)}
             </span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono font-semibold text-[#15803D] dark:text-[#30D158]">
-              Lucro {formatBRL(filteredTotals.gross)}
+            <span
+              className={`font-mono font-semibold ${
+                filteredTotals.net >= 0
+                  ? 'text-[#15803D] dark:text-[#30D158]'
+                  : 'text-[#D92D20] dark:text-[#FF453A]'
+              }`}
+            >
+              Lucro (Res. Final) {formatBRL(filteredTotals.net)}
             </span>
           </div>
         </div>
@@ -519,7 +525,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   <th className="px-3 py-3 text-right">Agregado</th>
                   <th className="px-3 py-3 text-right">Lucro Bruto</th>
                   <th className="px-3 py-3 text-right">Pedágios</th>
-                  <th className="px-3 py-3 text-right">Resultado</th>
+                  <th className="px-3 py-3 text-right">Lucro (Res. Final)</th>
                   <th className="px-3 py-3">Status</th>
                   <th className="px-5 py-3 text-right">Ações</th>
                 </tr>
@@ -567,19 +573,19 @@ export const TripsView: React.FC<TripsViewProps> = ({
                         </span>
                       )}
                     </td>
-                    <td
-                      className={`px-3 py-3 text-right font-mono text-xs font-semibold ${
-                        trip.grossProfit >= 0
-                          ? 'text-[#15803D] dark:text-[#30D158]'
-                          : 'text-[#D92D20] dark:text-[#FF453A]'
-                      }`}
-                    >
+                    <td className="px-3 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
                       {formatBRL(trip.grossProfit)}
                     </td>
                     <td className="px-3 py-3 text-right font-mono text-xs">
                       {formatBRL(trip.tollsTotal)}
                     </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs font-semibold text-[#007AFF] dark:text-[#0A84FF]">
+                    <td
+                      className={`px-3 py-3 text-right font-mono text-xs font-semibold ${
+                        trip.netResult >= 0
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : 'text-[#D92D20] dark:text-[#FF453A]'
+                      }`}
+                    >
                       <span>{formatBRL(trip.netResult)}</span>
                       {(trip.agentCommissionAmount ?? 0) > 0 && (
                         <span className="block text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
@@ -773,13 +779,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
               </div>
               <div>
                 <span className="text-[#636366] dark:text-[#AEAEB2]">Lucro Bruto</span>
-                <p
-                  className={`mt-0.5 font-mono font-semibold ${
-                    selectedTrip.grossProfit >= 0
-                      ? 'text-[#15803D] dark:text-[#30D158]'
-                      : 'text-[#D92D20] dark:text-[#FF453A]'
-                  }`}
-                >
+                <p className="mt-0.5 font-mono font-semibold text-[#1D1D1F] dark:text-white">
                   {formatBRL(selectedTrip.grossProfit)}
                 </p>
               </div>
@@ -807,8 +807,14 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </div>
               )}
               <div>
-                <span className="text-[#636366] dark:text-[#AEAEB2]">Resultado Final</span>
-                <p className="mt-0.5 font-mono font-semibold text-[#007AFF] dark:text-[#0A84FF]">
+                <span className="text-[#636366] dark:text-[#AEAEB2]">Lucro (Resultado Final)</span>
+                <p
+                  className={`mt-0.5 font-mono font-bold ${
+                    selectedTrip.netResult >= 0
+                      ? 'text-[#15803D] dark:text-[#30D158]'
+                      : 'text-[#D92D20] dark:text-[#FF453A]'
+                  }`}
+                >
                   {formatBRL(selectedTrip.netResult)}
                 </p>
               </div>
@@ -1451,22 +1457,18 @@ export const TripsView: React.FC<TripsViewProps> = ({
                     </div>
                     <div>
                       <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Lucro Bruto</span>
-                      <p
-                        className={`font-mono font-bold ${
-                          previewGross >= 0
-                            ? 'text-[#15803D] dark:text-[#30D158]'
-                            : 'text-[#D92D20] dark:text-[#FF453A]'
-                        }`}
-                      >
+                      <p className="font-mono font-bold text-[#636366] dark:text-[#AEAEB2]">
                         {formatBRL(previewGross)}
                       </p>
                     </div>
                     <div>
-                      <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Resultado Final</span>
+                      <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                        Lucro (Res. Final)
+                      </span>
                       <p
                         className={`font-mono font-bold ${
                           previewNet >= 0
-                            ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                            ? 'text-[#15803D] dark:text-[#30D158]'
                             : 'text-[#D92D20] dark:text-[#FF453A]'
                         }`}
                       >

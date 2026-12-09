@@ -346,7 +346,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const collectedClientsPct =
       totalClientBase > 0 ? Math.round((collectedClientAmount / totalClientBase) * 100) : 0;
 
-    const marginPct = totalBilling > 0 ? (grossProfit / totalBilling) * 100 : 0;
+    const marginPct = totalBilling > 0 ? (netResult / totalBilling) * 100 : 0;
     const avgTicket = filteredTrips.length > 0 ? totalBilling / filteredTrips.length : 0;
     const revenuePerKm = totalKm > 0 ? totalBilling / totalKm : 0;
 
@@ -380,7 +380,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const cur = map.get(t.vehicleCategory) || { trips: 0, billing: 0, profit: 0 };
       cur.trips += 1;
       cur.billing += t.clientBilling;
-      cur.profit += t.grossProfit;
+      cur.profit += t.netResult;
       map.set(t.vehicleCategory, cur);
     }
     return Array.from(map.entries())
@@ -523,8 +523,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-4 text-xs text-[#636366] dark:text-[#AEAEB2]">
             <span>
-              Margem Bruta:{' '}
-              <strong className="font-mono text-[#15803D] dark:text-[#30D158]">
+              Margem Líquida (Lucro):{' '}
+              <strong
+                className={`font-mono ${
+                  metrics.marginPct >= 0
+                    ? 'text-[#15803D] dark:text-[#30D158]'
+                    : 'text-[#D92D20] dark:text-[#FF453A]'
+                }`}
+              >
                 {metrics.marginPct.toFixed(1)}%
               </strong>
             </span>
@@ -663,7 +669,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="mt-5">
-              <p className="text-[11px] font-medium text-white/75">Resultado Final Líquido</p>
+              <p className="text-[11px] font-medium text-white/75">
+                Lucro da Empresa (Resultado Final)
+              </p>
               <p className="mt-0.5 font-mono text-2xl font-bold tracking-tight text-white">
                 {formatBRL(metrics.netResult)}
               </p>
@@ -849,10 +857,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="flex items-center justify-between gap-3 rounded-[15px] bg-[#F2F6FC] px-3.5 py-2.5 dark:bg-[#202632]">
               <div className="flex items-center gap-3">
                 <RadialRing
-                  percent={Math.min(100, Math.round(metrics.marginPct))}
+                  percent={Math.max(0, Math.min(100, Math.round(metrics.marginPct)))}
                   size={44}
                   strokeWidth={4}
-                  color="#EF4444"
+                  color={metrics.marginPct >= 0 ? '#22C55E' : '#EF4444'}
                   label={`${Math.round(metrics.marginPct)}%`}
                 />
                 <div className="text-xs">
@@ -860,7 +868,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     Margem vs. Faturamento
                   </p>
                   <p className="font-mono text-[11px] text-[#636366] dark:text-[#AEAEB2]">
-                    Lucro {formatBRL(metrics.grossProfit)} / {formatBRL(metrics.totalBilling)}
+                    Lucro {formatBRL(metrics.netResult)} / {formatBRL(metrics.totalBilling)}
                   </p>
                 </div>
               </div>
@@ -885,20 +893,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="flex items-start justify-between gap-2">
               <div>
                 <p className="text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
-                  Lucro Bruto (Tendência)
+                  Lucro da Empresa (Resultado Final)
                 </p>
-                <p className="mt-1 font-mono text-xl font-bold text-[#15803D] dark:text-[#30D158]">
-                  {formatBRL(metrics.grossProfit)}
+                <p
+                  className={`mt-1 font-mono text-xl font-bold ${
+                    metrics.netResult >= 0
+                      ? 'text-[#15803D] dark:text-[#30D158]'
+                      : 'text-[#D92D20] dark:text-[#FF453A]'
+                  }`}
+                >
+                  {formatBRL(metrics.netResult)}
                 </p>
               </div>
-              <span className="inline-flex items-center gap-1 font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
-                ▲ {metrics.marginPct.toFixed(1)}%
+              <span
+                className={`inline-flex items-center gap-1 font-mono text-xs font-bold ${
+                  metrics.marginPct >= 0
+                    ? 'text-[#15803D] dark:text-[#30D158]'
+                    : 'text-[#D92D20] dark:text-[#FF453A]'
+                }`}
+              >
+                {metrics.marginPct >= 0 ? '▲' : '▼'} {metrics.marginPct.toFixed(1)}%
               </span>
             </div>
             <div className="mt-2">
               <AreaSparkline
-                values={dailySeries.map((d) => d.gross)}
-                tone="green"
+                values={dailySeries.map((d) => d.net)}
+                tone={metrics.netResult >= 0 ? 'green' : 'red'}
                 gradId="dashProfitGrad"
               />
             </div>
@@ -1017,11 +1037,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </span>
                 <span>Fat. {formatBRL(hoveredPoint.billing)}</span>
                 <span>Agreg. {formatBRL(hoveredPoint.aggregate)}</span>
-                <span className="font-semibold text-[#15803D] dark:text-[#30D158]">
-                  Lucro {formatBRL(hoveredPoint.gross)}
+                <span className="text-[#636366] dark:text-[#AEAEB2]">
+                  Bruto {formatBRL(hoveredPoint.gross)}
                 </span>
-                <span className="font-semibold text-[#007AFF] dark:text-[#0A84FF]">
-                  Líq. {formatBRL(hoveredPoint.net)}
+                <span
+                  className={`font-semibold ${
+                    hoveredPoint.net >= 0
+                      ? 'text-[#15803D] dark:text-[#30D158]'
+                      : 'text-[#D92D20] dark:text-[#FF453A]'
+                  }`}
+                >
+                  Lucro (Res. Final) {formatBRL(hoveredPoint.net)}
                 </span>
               </div>
             ) : (
@@ -1186,7 +1212,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       </span>
                       <span className="font-mono text-[#636366] dark:text-[#AEAEB2]">
                         Fat. {formatBRL(item.billing)} ·{' '}
-                        <strong className="text-[#15803D] dark:text-[#30D158]">
+                        <strong
+                          className={
+                            item.profit >= 0
+                              ? 'text-[#15803D] dark:text-[#30D158]'
+                              : 'text-[#D92D20] dark:text-[#FF453A]'
+                          }
+                        >
                           Lucro {formatBRL(item.profit)}
                         </strong>
                       </span>
