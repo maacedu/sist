@@ -61,6 +61,37 @@
       },
       "required": ["ownerId", "cpf", "phone", "createdAt", "updatedAt"]
     },
+    "Agent": {
+      "title": "Agent",
+      "description": "Agenciador de cargas/rotas com comissão por categoria de veículo.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "phonePreview": { "type": "string", "maxLength": 30 },
+        "cpfMasked": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["ativo", "inativo"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "name", "status", "createdAt", "updatedAt"]
+    },
+    "AgentPrivatePII": {
+      "title": "AgentPrivatePII",
+      "description": "Dados sensíveis do agenciador (CPF completo, telefone completo, chave PIX) com acesso restrito.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "cpf": { "type": "string", "maxLength": 20 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "pixKey": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "cpf", "phone", "createdAt", "updatedAt"]
+    },
     "Client": {
       "title": "Client",
       "description": "Cliente embarcador atendido pela El Nathan Transportes.",
@@ -147,6 +178,11 @@
         "tollsSeparateSettlement": { "type": "number" },
         "tollsCount": { "type": "number" },
         "companyExpenses": { "type": "number" },
+        "agentId": { "type": "string", "maxLength": 128 },
+        "agentName": { "type": "string", "maxLength": 140 },
+        "agentCommissionAmount": { "type": "number" },
+        "agentCommissionStatus": { "type": "string", "enum": ["pendente", "pago"] },
+        "agentPaymentId": { "type": "string", "maxLength": 128 },
         "netResult": { "type": "number" },
         "paymentStatus": { "type": "string", "enum": ["pendente", "pago", "cancelada"] },
         "paymentId": { "type": "string", "maxLength": 128 },
@@ -245,6 +281,30 @@
       },
       "required": ["ownerId", "authorizedUids", "driverId", "driverName", "tripIds", "tripsAmount", "tollReimbursementAmount", "adjustmentsAmount", "totalPaid", "paymentDate", "paymentMethod", "status", "createdAt", "updatedAt"]
     },
+    "AgentCommissionPayment": {
+      "title": "AgentCommissionPayment",
+      "description": "Lote de pagamento de comissões liquidado para um agenciador.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorizedUids": { "type": "array" },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "agentName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "tripIds": { "type": "array" },
+        "commissionsAmount": { "type": "number" },
+        "adjustmentsAmount": { "type": "number" },
+        "totalPaid": { "type": "number" },
+        "paymentDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "paymentMethod": { "type": "string", "enum": ["PIX", "TED", "Dinheiro", "Outro"] },
+        "receiptRef": { "type": "string", "maxLength": 300 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["confirmado", "estornado"] },
+        "createdBy": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "authorizedUids", "agentId", "agentName", "tripIds", "commissionsAmount", "adjustmentsAmount", "totalPaid", "paymentDate", "paymentMethod", "status", "createdAt", "updatedAt"]
+    },
     "ClientInvoice": {
       "title": "ClientInvoice",
       "description": "Fatura / conta a receber agrupando viagens faturadas para um cliente embarcador.",
@@ -296,7 +356,7 @@
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "authorizedUids": { "type": "array" },
-        "entityType": { "type": "string", "enum": ["trip", "toll", "driver", "driver_pii", "client", "payment", "client_invoice", "pricing_table", "vehicle_category", "settings", "user"] },
+        "entityType": { "type": "string", "enum": ["trip", "toll", "driver", "driver_pii", "agent", "agent_pii", "agent_payment", "client", "payment", "client_invoice", "pricing_table", "vehicle_category", "settings", "user"] },
         "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "action": { "type": "string", "enum": ["create", "update", "delete", "reveal_pii", "payment_settle"] },
         "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
@@ -318,6 +378,8 @@
         "requireConfirmationBeforeSave": { "type": "boolean" },
         "autoReceiveClientOnDriverPay": { "type": "boolean" },
         "defaultClientName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "agentCommissionByCategory": { "type": "object" },
+        "defaultAgentId": { "type": "string", "maxLength": 128 },
         "nextTripSeq": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -342,6 +404,14 @@
       "schema": { "$ref": "#/entities/DriverPrivatePII" },
       "description": "Dados sensíveis (CPF, telefone completo, PIX) protegidos por acesso restrito."
     },
+    "/agents/{agentId}": {
+      "schema": { "$ref": "#/entities/Agent" },
+      "description": "Agenciadores cadastrados e status operacional."
+    },
+    "/agents/{agentId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/AgentPrivatePII" },
+      "description": "Dados sensíveis do agenciador (CPF, telefone completo, PIX) protegidos por acesso restrito."
+    },
     "/clients/{clientId}": {
       "schema": { "$ref": "#/entities/Client" },
       "description": "Clientes embarcadores e regras padrão de pedágio."
@@ -365,6 +435,10 @@
     "/payments/{paymentId}": {
       "schema": { "$ref": "#/entities/Payment" },
       "description": "Lotes de pagamentos efetuados aos motoristas agregados."
+    },
+    "/agentPayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/AgentCommissionPayment" },
+      "description": "Lotes de pagamentos de comissões efetuados aos agenciadores."
     },
     "/clientInvoices/{invoiceId}": {
       "schema": { "$ref": "#/entities/ClientInvoice" },

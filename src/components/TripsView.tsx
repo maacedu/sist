@@ -4,6 +4,7 @@ import { useEscapeKey } from '../hooks/useEscapeKey';
 import {
   calculateTripFinancials,
   formatBRL,
+  resolveDefaultAgentCommission,
   resolveTripBonus,
   type OfficialPricingConfig,
 } from '../lib/pricing';
@@ -12,7 +13,7 @@ import {
   deleteTripWithTollsAdmin,
   updateTripFinancialsAndRecalcTolls,
 } from '../lib/dataService';
-import type { AppSessionUser, AuditLog, Client, Driver, Toll, Trip } from '../types';
+import type { Agent, AppSessionUser, AppSettings, AuditLog, Client, Driver, Toll, Trip } from '../types';
 
 interface TripsViewProps {
   user: AppSessionUser;
@@ -20,8 +21,10 @@ interface TripsViewProps {
   trips: Trip[];
   tolls: Toll[];
   drivers: Driver[];
+  agents?: Agent[];
   clients: Client[];
   auditLogs: AuditLog[];
+  settings?: AppSettings | null;
   pricingConfig: OfficialPricingConfig;
   canEdit: boolean;
   isAdmin: boolean;
@@ -54,8 +57,10 @@ export const TripsView: React.FC<TripsViewProps> = ({
   trips,
   tolls,
   drivers,
+  agents = [],
   clients,
   auditLogs,
+  settings,
   pricingConfig,
   canEdit,
   isAdmin,
@@ -77,6 +82,8 @@ export const TripsView: React.FC<TripsViewProps> = ({
     vehicleCategory: '',
     vehiclePlate: '',
     clientId: '',
+    agentId: '',
+    agentCommissionAmount: 0,
     km: 0,
     companyExpenses: 0,
     driverExtraPayment: 0,
@@ -170,6 +177,8 @@ export const TripsView: React.FC<TripsViewProps> = ({
       vehicleCategory: trip.vehicleCategory,
       vehiclePlate: trip.vehiclePlate,
       clientId: trip.clientId || '',
+      agentId: trip.agentId || '',
+      agentCommissionAmount: trip.agentCommissionAmount ?? 0,
       km: trip.km,
       companyExpenses: trip.companyExpenses,
       driverExtraPayment: trip.driverExtraPayment ?? 0,
@@ -203,6 +212,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
         .map((t) => ({ amount: t.amount, reimbursementStatus: t.reimbursementStatus })),
       companyExpenses: Number(editForm.companyExpenses || 0),
       driverExtraPayment: Number(editForm.driverExtraPayment || 0),
+      agentCommissionAmount: Number(editForm.agentCommissionAmount || 0),
       bonusOverride: {
         clientBonusAmount: Number(editForm.clientBonusAmount || 0),
         driverBonusAmount: Number(editForm.driverBonusAmount || 0),
@@ -237,6 +247,19 @@ export const TripsView: React.FC<TripsViewProps> = ({
       return;
     }
     const client = clients.find((c) => c.id === editForm.clientId) ?? null;
+    const agent =
+      agents.find((a) => a.id === editForm.agentId) ??
+      (editForm.agentId && editForm.agentId === editingTrip.agentId
+        ? ({
+            id: editingTrip.agentId,
+            ownerId: editingTrip.ownerId,
+            authorizedUids: editingTrip.authorizedUids,
+            name: editingTrip.agentName || 'Agenciador',
+            status: 'inativo',
+            createdAt: editingTrip.createdAt,
+            updatedAt: editingTrip.updatedAt,
+          } as Agent)
+        : null);
 
     setSaving(true);
     setErrorMsg(null);
@@ -261,6 +284,8 @@ export const TripsView: React.FC<TripsViewProps> = ({
           vehicleCategory: editForm.vehicleCategory,
           vehiclePlate: editForm.vehiclePlate,
           client,
+          agent,
+          agentCommissionAmount: Math.max(0, Number(editForm.agentCommissionAmount || 0)),
           km: Number(editForm.km),
           companyExpenses: Number(editForm.companyExpenses),
           driverExtraPayment: Math.max(0, Number(editForm.driverExtraPayment || 0)),
@@ -555,7 +580,13 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       {formatBRL(trip.tollsTotal)}
                     </td>
                     <td className="px-3 py-3 text-right font-mono text-xs font-semibold text-[#007AFF] dark:text-[#0A84FF]">
-                      {formatBRL(trip.netResult)}
+                      <span>{formatBRL(trip.netResult)}</span>
+                      {(trip.agentCommissionAmount ?? 0) > 0 && (
+                        <span className="block text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
+                          -{formatBRL(trip.agentCommissionAmount ?? 0)}{' '}
+                          {trip.agentName ? trip.agentName.split(' ')[0] : 'agenc.'}
+                        </span>
+                      )}
                     </td>
                     <td className="px-3 py-3 text-xs font-semibold">
                       <span
@@ -764,6 +795,17 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   {formatBRL(selectedTrip.companyExpenses + selectedTrip.tollsPaidByCompany)}
                 </p>
               </div>
+              {(selectedTrip.agentCommissionAmount ?? 0) > 0 && (
+                <div>
+                  <span className="text-[#636366] dark:text-[#AEAEB2]">
+                    Agenciador ({selectedTrip.agentName || 'Avulso'})
+                  </span>
+                  <p className="mt-0.5 font-mono font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                    -{formatBRL(selectedTrip.agentCommissionAmount ?? 0)} (
+                    {selectedTrip.agentCommissionStatus === 'pago' ? 'Pago' : 'Pendente'})
+                  </p>
+                </div>
+              )}
               <div>
                 <span className="text-[#636366] dark:text-[#AEAEB2]">Resultado Final</span>
                 <p className="mt-0.5 font-mono font-semibold text-[#007AFF] dark:text-[#0A84FF]">
@@ -1026,9 +1068,17 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 <input
                   type="text"
                   value={editForm.vehicleCategory}
-                  onChange={(e) =>
-                    setEditForm((f) => ({ ...f, vehicleCategory: e.target.value.toUpperCase() }))
-                  }
+                  onChange={(e) => {
+                    const nextCat = e.target.value.toUpperCase();
+                    setEditForm((f) => ({
+                      ...f,
+                      vehicleCategory: nextCat,
+                      agentCommissionAmount:
+                        f.recalculateFromTable && (f.agentCommissionAmount > 0 || Boolean(f.agentId))
+                          ? resolveDefaultAgentCommission(nextCat, settings?.agentCommissionByCategory)
+                          : f.agentCommissionAmount,
+                    }));
+                  }}
                   required
                   className="ios-input mt-1 w-full py-2"
                 />
@@ -1171,6 +1221,62 @@ export const TripsView: React.FC<TripsViewProps> = ({
                     </option>
                   ))}
                 </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Agenciador
+                </label>
+                <select
+                  disabled={editingTrip?.agentCommissionStatus === 'pago'}
+                  value={editForm.agentId}
+                  onChange={(e) => {
+                    const nextAgentId = e.target.value;
+                    setEditForm((f) => ({
+                      ...f,
+                      agentId: nextAgentId,
+                      agentCommissionAmount:
+                        nextAgentId && f.agentCommissionAmount === 0
+                          ? resolveDefaultAgentCommission(
+                              f.vehicleCategory,
+                              settings?.agentCommissionByCategory
+                            )
+                          : f.agentCommissionAmount,
+                    }));
+                  }}
+                  className="ios-input mt-1 w-full py-2 disabled:opacity-60"
+                >
+                  <option value="">Sem vínculo / Avulso</option>
+                  {editingTrip?.agentId && !agents.some((a) => a.id === editingTrip.agentId) && (
+                    <option value={editingTrip.agentId}>{editingTrip.agentName}</option>
+                  )}
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  Comissão Agenciador (R$)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  disabled={editingTrip?.agentCommissionStatus === 'pago'}
+                  value={editForm.agentCommissionAmount}
+                  onChange={(e) =>
+                    setEditForm((f) => ({
+                      ...f,
+                      agentCommissionAmount: Math.max(0, Number(e.target.value) || 0),
+                    }))
+                  }
+                  className="ios-input mt-1 w-full py-2 font-mono disabled:opacity-60"
+                />
+                <p className="mt-0.5 text-[10px] text-[#636366] dark:text-[#AEAEB2]">
+                  Abate do resultado líquido
+                </p>
               </div>
               <div className="sm:col-span-2">
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
@@ -1322,11 +1428,13 @@ export const TripsView: React.FC<TripsViewProps> = ({
                           (editingTrip.driverExtraPayment ?? 0)
                       );
                 const previewAgg = baseAgg + drvBonus + extraPay;
+                const agentCommPay = Math.max(0, Number(editForm.agentCommissionAmount || 0));
                 const previewGross = previewClient - previewAgg;
                 const previewNet =
                   previewGross -
                   (editBaseCalc?.tollsPaidByCompany ?? editingTrip.tollsPaidByCompany) -
-                  expPay;
+                  expPay -
+                  agentCommPay;
                 return (
                   <div className="grid grid-cols-2 gap-3 rounded-[12px] bg-[#F2F2F7] p-3 text-xs sm:col-span-2 sm:grid-cols-4 dark:bg-[#2C2C2E]">
                     <div>

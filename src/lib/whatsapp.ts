@@ -1,5 +1,5 @@
 import { formatBRL } from './pricing';
-import type { ClientInvoice, Payment, Trip } from '../types';
+import type { AgentCommissionPayment, ClientInvoice, Payment, Trip } from '../types';
 
 export function normalizeBrazilWhatsAppPhone(phone?: string): string | null {
   if (!phone) return null;
@@ -124,6 +124,67 @@ export function buildClientInvoiceWhatsAppMessage(params: {
     inv.adjustmentsAmount !== 0 ? `Ajustes: ${formatBRL(inv.adjustmentsAmount)}` : '',
     `*Valor total da fatura: ${formatBRL(inv.totalBilled)}*`,
     inv.notes ? `Obs.: ${inv.notes}` : '',
+  ].filter(Boolean);
+
+  return lines.join('\n');
+}
+
+export function buildAgentPendingCommissionMessage(params: {
+  agentName: string;
+  trips: Trip[];
+  adjustments: number;
+  total: number;
+  pixKey?: string;
+}): string {
+  const lines = [
+    `*EL NATHAN TRANSPORTES — Prévia de Comissão (Agenciador)*`,
+    `Agenciador: *${params.agentName}*`,
+    ``,
+    `*Rotas agenciadas (${params.trips.length}):*`,
+    ...params.trips.slice(0, 25).map(
+      (t) =>
+        `• ${t.tripNumber} (${t.tripDate}) · ${t.driverName} · ${t.vehicleCategory} · ${formatBRL(
+          Number(t.agentCommissionAmount ?? 0)
+        )}`
+    ),
+  ];
+  if (params.trips.length > 25) {
+    lines.push(`... e mais ${params.trips.length - 25} rota(s).`);
+  }
+  if (params.adjustments !== 0) {
+    lines.push(`Ajustes: ${formatBRL(params.adjustments)}`);
+  }
+  lines.push(``);
+  lines.push(`*Total a receber: ${formatBRL(params.total)}*`);
+  if (params.pixKey) {
+    lines.push(`Chave PIX cadastrada: ${params.pixKey}`);
+  }
+  return lines.join('\n');
+}
+
+export function buildAgentCommissionReceiptMessage(params: {
+  payment: AgentCommissionPayment;
+  linkedTrips: Trip[];
+}): string {
+  const p = params.payment;
+  const lines = [
+    `*EL NATHAN TRANSPORTES — Comprovante de Comissão (Agenciador)*`,
+    `Agenciador: *${p.agentName}*`,
+    `Data: ${p.paymentDate} · Forma: ${p.paymentMethod}`,
+    p.receiptRef ? `Referência: ${p.receiptRef}` : '',
+    ``,
+    `*Rotas quitadas (${p.tripIds.length}):*`,
+    ...params.linkedTrips.slice(0, 25).map(
+      (t) =>
+        `• ${t.tripNumber} (${t.tripDate}) · ${t.driverName} · ${t.vehicleCategory} · ${formatBRL(
+          Number(t.agentCommissionAmount ?? 0)
+        )}`
+    ),
+    params.linkedTrips.length > 25 ? `... e mais ${params.linkedTrips.length - 25} rota(s).` : '',
+    ``,
+    `Comissões: ${formatBRL(p.commissionsAmount)}`,
+    p.adjustmentsAmount !== 0 ? `Ajustes: ${formatBRL(p.adjustmentsAmount)}` : '',
+    `*Total pago: ${formatBRL(p.totalPaid)}*`,
   ].filter(Boolean);
 
   return lines.join('\n');

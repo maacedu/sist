@@ -3,6 +3,7 @@ import {
   ArrowRight,
   BarChart3,
   Bot,
+  Briefcase,
   ClipboardList,
   CreditCard,
   FileSpreadsheet,
@@ -25,6 +26,7 @@ export type PaletteModule =
   | 'viagens'
   | 'pedagios'
   | 'motoristas'
+  | 'agenciadores'
   | 'pagamentos'
   | 'receber'
   | 'relatorios'
@@ -142,6 +144,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         label: 'Motoristas & Frota',
         subtitle: 'Cadastros, veículos e CPF protegido',
         icon: Users,
+      },
+      {
+        id: 'agenciadores',
+        label: 'Agenciadores e Comissões',
+        subtitle: 'Cadastro (CPF/Tel), R$ 5 VAN/HR, R$ 10 VUC/MÉDIO e acertos',
+        icon: Briefcase,
       },
       {
         id: 'pagamentos',

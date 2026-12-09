@@ -140,7 +140,9 @@ interface DashboardViewProps {
   categories: VehicleCategory[];
   invoices?: ClientInvoice[];
   onGoToAssistant?: () => void;
-  onNavigate?: (module: 'assistente' | 'receber' | 'pagamentos' | 'viagens') => void;
+  onNavigate?: (
+    module: 'assistente' | 'receber' | 'pagamentos' | 'viagens' | 'agenciadores'
+  ) => void;
 }
 
 type DatePreset = 'all' | 'today' | '7d' | 'month' | 'prev_month' | 'custom';
@@ -309,6 +311,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const companyTollExpenses = filteredTrips.reduce((s, t) => s + t.tollsPaidByCompany, 0);
     const otherExpenses = filteredTrips.reduce((s, t) => s + t.companyExpenses, 0);
     const totalExpenses = companyTollExpenses + otherExpenses;
+    const totalAgentCommissions = filteredTrips.reduce(
+      (s, t) => s + Number(t.agentCommissionAmount ?? 0),
+      0
+    );
+    const pendingAgentCommissions = filteredTrips
+      .filter(
+        (t) =>
+          Number(t.agentCommissionAmount ?? 0) > 0 &&
+          t.agentCommissionStatus !== 'pago' &&
+          !t.agentPaymentId
+      )
+      .reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0);
     const netResult = filteredTrips.reduce((s, t) => s + t.netResult, 0);
     const totalKm = filteredTrips.reduce((s, t) => s + t.km, 0);
     const activeDriversCount = drivers.filter((d) => d.status === 'ativo').length;
@@ -342,6 +356,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       grossProfit,
       totalTolls,
       totalExpenses,
+      totalAgentCommissions,
+      pendingAgentCommissions,
       netResult,
       tripCount: filteredTrips.length,
       totalKm,
@@ -383,7 +399,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       cur.aggregate += t.aggregatePayment;
       cur.gross += t.grossProfit;
       cur.net += t.netResult;
-      cur.costs += t.tollsTotal + t.companyExpenses;
+      cur.costs += t.tollsTotal + t.companyExpenses + Number(t.agentCommissionAmount ?? 0);
       map.set(t.tripDate, cur);
     }
     return Array.from(map.entries())
@@ -701,7 +717,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </span>
             </div>
 
-            <div className="flex items-center justify-between pt-2.5 text-xs">
+            <div className="flex items-center justify-between py-2.5 text-xs">
               <span className="flex items-center gap-2.5 font-medium text-[#1D1D1F] dark:text-white">
                 <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#D92D20] text-white">
                   <ArrowUp className="h-3.5 w-3.5" />
@@ -711,6 +727,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span className="font-mono font-semibold text-[#D92D20] dark:text-[#FF453A]">
                 -{formatBRL(metrics.totalExpenses)}
               </span>
+            </div>
+
+            <div className="flex items-center justify-between pt-2.5 text-xs">
+              <span className="flex items-center gap-2.5 font-medium text-[#1D1D1F] dark:text-white">
+                <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#AF52DE] text-white">
+                  <ArrowUp className="h-3.5 w-3.5" />
+                </span>
+                <span>
+                  Comissões Agenciadores
+                  {metrics.pendingAgentCommissions > 0 && (
+                    <span className="block font-mono text-[10px] text-[#B45309] dark:text-[#FF9F0A]">
+                      {formatBRL(metrics.pendingAgentCommissions)} a pagar
+                    </span>
+                  )}
+                </span>
+              </span>
+              {onNavigate && metrics.totalAgentCommissions > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('agenciadores')}
+                  className="font-mono font-semibold text-[#AF52DE] hover:underline dark:text-[#BF5AF2]"
+                >
+                  -{formatBRL(metrics.totalAgentCommissions)}
+                </button>
+              ) : (
+                <span className="font-mono font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                  -{formatBRL(metrics.totalAgentCommissions)}
+                </span>
+              )}
             </div>
           </div>
         </div>

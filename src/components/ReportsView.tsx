@@ -6,20 +6,23 @@ import {
   exportReportToPDF,
   type ReportType,
 } from '../lib/reports';
-import type { ClientInvoice, Payment, Toll, Trip } from '../types';
+import type { Agent, AgentCommissionPayment, ClientInvoice, Payment, Toll, Trip } from '../types';
 
 interface ReportsViewProps {
   trips: Trip[];
   tolls: Toll[];
   payments: Payment[];
   invoices?: ClientInvoice[];
+  agents?: Agent[];
+  agentPayments?: AgentCommissionPayment[];
 }
 
 const REPORT_OPTIONS: Array<{ id: ReportType; label: string; description: string }> = [
   { id: 'billing_by_client', label: 'Faturamento por Cliente', description: 'Totais faturados e pedágios reembolsáveis por embarcador.' },
   { id: 'client_receivables', label: 'Contas a Receber (Faturas)', description: 'Faturas emitidas, vencimentos e recebimentos de clientes.' },
   { id: 'payments_by_driver', label: 'Pagamentos por Motorista', description: 'Valores a pagar e já pagos por motorista agregado.' },
-  { id: 'profit_by_trip', label: 'Lucro por Viagem', description: 'Detalhamento completo de faturamento, agregado, lucro e pedágios.' },
+  { id: 'commissions_by_agent', label: 'Comissões por Agenciador', description: 'Rotas agenciadas (VAN/HR vs VUC/MÉDIO), saldo a receber e pago.' },
+  { id: 'profit_by_trip', label: 'Lucro por Viagem', description: 'Detalhamento completo de faturamento, agregado, comissão, lucro e pedágios.' },
   { id: 'profit_by_vehicle', label: 'Lucro por Veículo', description: 'Desempenho consolidado por categoria (VAN, HR, VUC, MÉDIO 3/4).' },
   { id: 'tolls_by_driver', label: 'Pedágios por Motorista', description: 'Totais de pedágio adiantados, reembolsáveis e pagos pela empresa.' },
   { id: 'tolls_by_period', label: 'Pedágios por Período', description: 'Extrato detalhado de praças, rodovias e operadoras de tag.' },
@@ -33,6 +36,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   tolls,
   payments,
   invoices = [],
+  agents = [],
+  agentPayments = [],
 }) => {
   const [selectedReport, setSelectedReport] = useState<ReportType>('profit_by_trip');
   const [dateFrom, setDateFrom] = useState('');
@@ -89,9 +94,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         tolls: filteredTolls,
         payments: filteredPayments,
         invoices: filteredInvoices,
+        agents,
+        agentPayments,
         periodLabel,
       }),
-    [selectedReport, filteredTrips, filteredTolls, filteredPayments, filteredInvoices, periodLabel]
+    [
+      selectedReport,
+      filteredTrips,
+      filteredTolls,
+      filteredPayments,
+      filteredInvoices,
+      agents,
+      agentPayments,
+      periodLabel,
+    ]
   );
 
   return (

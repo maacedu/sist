@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_AGENT_COMMISSION_BY_CATEGORY,
   DEFAULT_BONUS_CAMPAIGNS,
   OFFICIAL_PRICING_CONFIG,
   calculateTripFinancials,
@@ -54,6 +55,8 @@ import {
   pickRowField,
 } from '../lib/importers';
 import type {
+  Agent,
+  AgentCommissionPayment,
   AppSessionUser,
   AppSettings,
   AuditLog,
@@ -84,9 +87,11 @@ interface AdminViewProps {
   usersList: UserProfile[];
   auditLogs: AuditLog[];
   drivers: Driver[];
+  agents?: Agent[];
   trips: Trip[];
   tolls: Toll[];
   payments: Payment[];
+  agentPayments?: AgentCommissionPayment[];
   clientInvoices: ClientInvoice[];
   onNotify: (msg: string) => void;
 }
@@ -115,9 +120,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
   usersList,
   auditLogs,
   drivers,
+  agents = [],
   trips,
   tolls,
   payments,
+  agentPayments = [],
   clientInvoices,
   onNotify,
 }) => {
@@ -275,6 +282,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [defaultClientName, setDefaultClientName] = useState(
     settings?.defaultClientName?.trim() || 'DHL'
   );
+  const [defaultAgentId, setDefaultAgentId] = useState(settings?.defaultAgentId || '');
+  const [agentRates, setAgentRates] = useState<Record<string, number>>(() => ({
+    ...DEFAULT_AGENT_COMMISSION_BY_CATEGORY,
+    ...(settings?.agentCommissionByCategory ?? {}),
+  }));
 
   React.useEffect(() => {
     if (settings) {
@@ -283,6 +295,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setRequireConfirm(settings.requireConfirmationBeforeSave);
       setAutoReceiveClient(settings.autoReceiveClientOnDriverPay ?? true);
       setDefaultClientName(settings.defaultClientName?.trim() || 'DHL');
+      setDefaultAgentId(settings.defaultAgentId || '');
+      setAgentRates({
+        ...DEFAULT_AGENT_COMMISSION_BY_CATEGORY,
+        ...(settings.agentCommissionByCategory ?? {}),
+      });
     }
   }, [settings]);
 
@@ -685,6 +702,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
           requireConfirmationBeforeSave: requireConfirm,
           autoReceiveClientOnDriverPay: autoReceiveClient,
           defaultClientName,
+          defaultAgentId,
+          agentCommissionByCategory: agentRates,
         },
       });
       onNotify('Configurações operacionais salvas.');
@@ -704,6 +723,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         user,
         teamUids,
         drivers,
+        agents,
         clients,
         categories,
         pricingTables,
@@ -711,6 +731,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         trips,
         tolls,
         payments,
+        agentPayments,
         clientInvoices,
       });
       onNotify(`Permissões da equipe sincronizadas em ${count} registros.`);
@@ -726,12 +747,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
       exportedAt: new Date().toISOString(),
       app: 'EL NATHAN INTELIGENTE',
       drivers,
+      agents,
       clients,
       vehicleCategories: categories,
       pricingTable: pricingTableDoc,
       trips,
       tolls,
       payments,
+      agentPayments,
       clientInvoices,
       settings,
     };
@@ -2156,6 +2179,66 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   />
                 </button>
               </div>
+
+              <div className="rounded-[14px] border border-black/[0.06] bg-[#F2F2F7]/70 p-4 dark:border-white/[0.08] dark:bg-[#2C2C2E]/70">
+                <p className="text-xs font-bold text-[#1D1D1F] dark:text-white">
+                  Comissão do Agenciador (desconto padrão do lucro)
+                </p>
+                <p className="mt-0.5 text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                  Define quanto é abatido do lucro líquido por rota executada (padrão: R$ 5 VAN/HR e R$ 10 VUC/MÉDIO 3/4).
+                </p>
+
+                <div className="mt-3">
+                  <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Agenciador Padrão nos Lançamentos
+                  </label>
+                  <select
+                    disabled={!isAdmin}
+                    value={defaultAgentId}
+                    onChange={(e) => setDefaultAgentId(e.target.value)}
+                    className="ios-input mt-1 w-full py-2 text-xs"
+                  >
+                    <option value="">Automático (se houver apenas 1 ativo, ou comissão avulsa)</option>
+                    {agents
+                      .filter((a) => a.status === 'ativo')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  {Array.from(
+                    new Set([
+                      ...Object.keys(DEFAULT_AGENT_COMMISSION_BY_CATEGORY),
+                      ...activeCategoryCodes.map((c) => normalizeCategoryKey(c)),
+                    ])
+                  ).map((catKey) => (
+                    <div key={catKey}>
+                      <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                        {catKey} (R$)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        disabled={!isAdmin}
+                        value={agentRates[catKey] ?? DEFAULT_AGENT_COMMISSION_BY_CATEGORY[catKey] ?? 0}
+                        onChange={(e) =>
+                          setAgentRates((prev) => ({
+                            ...prev,
+                            [catKey]: Math.max(0, Number(e.target.value || 0)),
+                          }))
+                        }
+                        className="ios-input mt-1 w-full py-1.5 font-mono text-xs"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
               {isAdmin && (
                 <button type="submit" disabled={savingSettings} className="ios-btn-primary">
                   {savingSettings ? 'Salvando...' : 'Salvar Configurações'}

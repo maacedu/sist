@@ -3,12 +3,13 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { getLocalIsoDate } from './date';
 import { formatBRL, roundCurrency } from './pricing';
-import type { ClientInvoice, Payment, Toll, Trip } from '../types';
+import type { Agent, AgentCommissionPayment, ClientInvoice, Payment, Toll, Trip } from '../types';
 
 export type ReportType =
   | 'billing_by_client'
   | 'client_receivables'
   | 'payments_by_driver'
+  | 'commissions_by_agent'
   | 'profit_by_trip'
   | 'profit_by_vehicle'
   | 'tolls_by_driver'
@@ -40,6 +41,8 @@ export function buildReportData(
     tolls: Toll[];
     payments: Payment[];
     invoices?: ClientInvoice[];
+    agents?: Agent[];
+    agentPayments?: AgentCommissionPayment[];
     periodLabel: string;
   }
 ): ReportTableData {
@@ -163,6 +166,86 @@ export function buildReportData(
       };
     }
 
+    case 'commissions_by_agent': {
+      const map = new Map<
+        string,
+        {
+          name: string;
+          info: string;
+          routes: number;
+          vanHr: number;
+          vucMedio: number;
+          total: number;
+          pending: number;
+          paid: number;
+        }
+      >();
+      const agentLookup = new Map((params.agents ?? []).map((a) => [a.id, a]));
+      for (const t of activeTrips) {
+        const amt = roundCurrency(Number(t.agentCommissionAmount ?? 0));
+        if (amt <= 0) continue;
+        const key = t.agentId || t.agentName || 'avulso';
+        const linked = t.agentId ? agentLookup.get(t.agentId) : undefined;
+        const info = linked
+          ? [linked.cpfMasked, linked.phonePreview].filter((x) => x && x !== 'Não informado').join(' · ') || '-'
+          : '-';
+        const cur = map.get(key) || {
+          name: t.agentName || linked?.name || 'Comissão avulsa (sem vínculo)',
+          info,
+          routes: 0,
+          vanHr: 0,
+          vucMedio: 0,
+          total: 0,
+          pending: 0,
+          paid: 0,
+        };
+        cur.routes += 1;
+        const cat = t.vehicleCategory.toUpperCase();
+        if (cat === 'VAN' || cat === 'HR') cur.vanHr += 1;
+        else cur.vucMedio += 1;
+        cur.total = roundCurrency(cur.total + amt);
+        if (t.agentCommissionStatus === 'pago') cur.paid = roundCurrency(cur.paid + amt);
+        else cur.pending = roundCurrency(cur.pending + amt);
+        map.set(key, cur);
+      }
+      const commissionedTrips = activeTrips.filter((t) => Number(t.agentCommissionAmount ?? 0) > 0);
+      const rows = Array.from(map.values()).map((v) => [
+        v.name,
+        v.info,
+        v.routes,
+        v.vanHr,
+        v.vucMedio,
+        formatBRL(v.total),
+        formatBRL(v.pending),
+        formatBRL(v.paid),
+      ]);
+      return {
+        title: 'Comissões por Agenciador',
+        subtitle: `Período: ${periodLabel}`,
+        filename: 'comissoes_por_agenciador',
+        headers: ['Agenciador', 'CPF / Telefone', 'Rotas', 'VAN/HR', 'VUC/MÉDIO', 'Comissão Total', 'A Pagar', 'Já Pago'],
+        rows,
+        totalsRow: [
+          'TOTAL',
+          '-',
+          commissionedTrips.length,
+          commissionedTrips.filter((t) => ['VAN', 'HR'].includes(t.vehicleCategory.toUpperCase())).length,
+          commissionedTrips.filter((t) => !['VAN', 'HR'].includes(t.vehicleCategory.toUpperCase())).length,
+          formatBRL(commissionedTrips.reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0)),
+          formatBRL(
+            commissionedTrips
+              .filter((t) => t.agentCommissionStatus !== 'pago')
+              .reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0)
+          ),
+          formatBRL(
+            commissionedTrips
+              .filter((t) => t.agentCommissionStatus === 'pago')
+              .reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0)
+          ),
+        ],
+      };
+    }
+
     case 'profit_by_trip': {
       const rows = activeTrips.map((t) => [
         t.tripNumber,
@@ -173,6 +256,7 @@ export function buildReportData(
         formatBRL(t.clientBilling),
         formatBRL(t.aggregatePayment),
         formatBRL(t.grossProfit),
+        formatBRL(Number(t.agentCommissionAmount ?? 0)),
         formatBRL(t.tollsTotal),
         formatBRL(t.netResult),
       ]);
@@ -180,7 +264,7 @@ export function buildReportData(
         title: 'Lucro por Viagem',
         subtitle: `Período: ${periodLabel}`,
         filename: 'lucro_por_viagem',
-        headers: ['Viagem', 'Data', 'Motorista', 'Veículo', 'KM', 'Faturamento', 'Agregado', 'Lucro Bruto', 'Pedágios', 'Resultado Final'],
+        headers: ['Viagem', 'Data', 'Motorista', 'Veículo', 'KM', 'Faturamento', 'Agregado', 'Lucro Bruto', 'Comissão Agenc.', 'Pedágios', 'Resultado Final'],
         rows,
         totalsRow: [
           'TOTAL',
@@ -191,6 +275,7 @@ export function buildReportData(
           formatBRL(activeTrips.reduce((s, t) => s + t.clientBilling, 0)),
           formatBRL(activeTrips.reduce((s, t) => s + t.aggregatePayment, 0)),
           formatBRL(activeTrips.reduce((s, t) => s + t.grossProfit, 0)),
+          formatBRL(activeTrips.reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0)),
           formatBRL(activeTrips.reduce((s, t) => s + t.tollsTotal, 0)),
           formatBRL(activeTrips.reduce((s, t) => s + t.netResult, 0)),
         ],
@@ -327,10 +412,10 @@ export function buildReportData(
     }
 
     case 'monthly_summary': {
-      const map = new Map<string, { trips: number; km: number; billing: number; agg: number; gross: number; tolls: number; expenses: number; net: number }>();
+      const map = new Map<string, { trips: number; km: number; billing: number; agg: number; gross: number; tolls: number; expenses: number; agentComm: number; net: number }>();
       for (const t of activeTrips) {
         const month = t.tripDate.slice(0, 7);
-        const cur = map.get(month) || { trips: 0, km: 0, billing: 0, agg: 0, gross: 0, tolls: 0, expenses: 0, net: 0 };
+        const cur = map.get(month) || { trips: 0, km: 0, billing: 0, agg: 0, gross: 0, tolls: 0, expenses: 0, agentComm: 0, net: 0 };
         cur.trips += 1;
         cur.km += t.km;
         cur.billing += t.clientBilling;
@@ -338,6 +423,7 @@ export function buildReportData(
         cur.gross += t.grossProfit;
         cur.tolls += t.tollsTotal;
         cur.expenses += t.companyExpenses + t.tollsPaidByCompany;
+        cur.agentComm += Number(t.agentCommissionAmount ?? 0);
         cur.net += t.netResult;
         map.set(month, cur);
       }
@@ -352,13 +438,14 @@ export function buildReportData(
           formatBRL(v.gross),
           formatBRL(v.tolls),
           formatBRL(v.expenses),
+          formatBRL(v.agentComm),
           formatBRL(v.net),
         ]);
       return {
         title: 'Resumo Financeiro Mensal',
         subtitle: `Período: ${periodLabel}`,
         filename: 'resumo_financeiro_mensal',
-        headers: ['Mês', 'Viagens', 'KM', 'Faturamento', 'Agregados', 'Lucro Bruto', 'Pedágios', 'Despesas Emp.', 'Resultado Final'],
+        headers: ['Mês', 'Viagens', 'KM', 'Faturamento', 'Agregados', 'Lucro Bruto', 'Pedágios', 'Despesas Emp.', 'Agenciadores', 'Resultado Final'],
         rows,
         totalsRow: [
           'TOTAL',
@@ -369,6 +456,7 @@ export function buildReportData(
           formatBRL(activeTrips.reduce((s, t) => s + t.grossProfit, 0)),
           formatBRL(activeTrips.reduce((s, t) => s + t.tollsTotal, 0)),
           formatBRL(activeTrips.reduce((s, t) => s + t.companyExpenses + t.tollsPaidByCompany, 0)),
+          formatBRL(activeTrips.reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0)),
           formatBRL(activeTrips.reduce((s, t) => s + t.netResult, 0)),
         ],
       };

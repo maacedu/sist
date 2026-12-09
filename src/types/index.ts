@@ -54,6 +54,30 @@ export interface DriverPrivatePII {
   updatedAt?: unknown;
 }
 
+export interface Agent {
+  id: string;
+  ownerId: string;
+  authorizedUids: string[];
+  name: string;
+  phonePreview?: string;
+  cpfMasked?: string;
+  status: RecordStatus;
+  notes?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AgentPrivatePII {
+  ownerId: string;
+  cpf: string;
+  phone: string;
+  pixKey?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type AgentCommissionStatus = 'pendente' | 'pago';
+
 export interface Client {
   id: string;
   ownerId: string;
@@ -129,6 +153,11 @@ export interface Trip {
   tollsSeparateSettlement: number;
   tollsCount: number;
   companyExpenses: number;
+  agentId?: string;
+  agentName?: string;
+  agentCommissionAmount?: number;
+  agentCommissionStatus?: AgentCommissionStatus;
+  agentPaymentId?: string;
   netResult: number;
   paymentStatus: TripPaymentStatus;
   paymentId?: string;
@@ -206,6 +235,26 @@ export interface Payment {
   updatedAt?: unknown;
 }
 
+export interface AgentCommissionPayment {
+  id: string;
+  ownerId: string;
+  authorizedUids: string[];
+  agentId: string;
+  agentName: string;
+  tripIds: string[];
+  commissionsAmount: number;
+  adjustmentsAmount: number;
+  totalPaid: number;
+  paymentDate: string;
+  paymentMethod: SettlementMethod;
+  receiptRef?: string;
+  notes?: string;
+  status: 'confirmado' | 'estornado';
+  createdBy?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export type ReceivablePaymentMethod = 'Boleto' | 'PIX' | 'TED' | 'Carteira' | 'Outro';
 
 export interface ClientInvoice {
@@ -242,6 +291,9 @@ export interface AuditLog {
     | 'toll'
     | 'driver'
     | 'driver_pii'
+    | 'agent'
+    | 'agent_pii'
+    | 'agent_payment'
     | 'client'
     | 'payment'
     | 'client_invoice'
@@ -266,6 +318,8 @@ export interface AppSettings {
   requireConfirmationBeforeSave: boolean;
   autoReceiveClientOnDriverPay?: boolean;
   defaultClientName?: string;
+  agentCommissionByCategory?: Record<string, number>;
+  defaultAgentId?: string;
   nextTripSeq: number;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -299,6 +353,10 @@ export interface ParsedTripDraft {
   tolls: ParsedTollDraft[];
   companyExpenses: number;
   driverExtraPayment?: number;
+  agentId?: string;
+  agentName?: string;
+  agentCommissionAmount?: number;
+  agentCommissionManual?: boolean;
   bonusDisabled?: boolean;
   customClientBilling?: number;
   customAggregatePayment?: number;

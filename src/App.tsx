@@ -7,6 +7,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   Bot,
+  Briefcase,
   CheckCircle2,
   ClipboardList,
   CreditCard,
@@ -52,12 +53,15 @@ import { DashboardView } from './components/DashboardView';
 import { TripsView } from './components/TripsView';
 import { TollsView } from './components/TollsView';
 import { DriversView } from './components/DriversView';
+import { AgentsView } from './components/AgentsView';
 import { PaymentsView } from './components/PaymentsView';
 import { ReceivablesView } from './components/ReceivablesView';
 import { ReportsView } from './components/ReportsView';
 import { AdminView } from './components/AdminView';
 import { CommandPalette } from './components/CommandPalette';
 import type {
+  Agent,
+  AgentCommissionPayment,
   AppSessionUser,
   AppSettings,
   AuditLog,
@@ -78,6 +82,7 @@ type ActiveModule =
   | 'viagens'
   | 'pedagios'
   | 'motoristas'
+  | 'agenciadores'
   | 'pagamentos'
   | 'receber'
   | 'relatorios'
@@ -94,6 +99,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
       { id: 'viagens', label: 'Viagens', icon: ClipboardList },
       { id: 'pedagios', label: 'Pedágios', icon: Receipt },
       { id: 'motoristas', label: 'Motoristas', icon: Users },
+      { id: 'agenciadores', label: 'Agenciadores', icon: Briefcase },
     ],
   },
   {
@@ -158,12 +164,14 @@ function MainApp() {
 
   // Local workspace state
   const [drivers, setDrivers] = useState<Driver[]>([]);
+  const [agents, setAgents] = useState<Agent[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   const [categories, setCategories] = useState<VehicleCategory[]>([]);
   const [pricingTables, setPricingTables] = useState<PricingTableDoc[]>([]);
   const [trips, setTrips] = useState<Trip[]>([]);
   const [tolls, setTolls] = useState<Toll[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
+  const [agentPayments, setAgentPayments] = useState<AgentCommissionPayment[]>([]);
   const [clientInvoices, setClientInvoices] = useState<ClientInvoice[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [settingsList, setSettingsList] = useState<AppSettings[]>([]);
@@ -269,12 +277,14 @@ function MainApp() {
 
       unsub = subscribeWorkspace((snap) => {
         setDrivers(snap.drivers);
+        setAgents(snap.agents);
         setClients(snap.clients);
         setCategories(snap.categories);
         setPricingTables(snap.pricingTables);
         setTrips(snap.trips);
         setTolls(snap.tolls);
         setPayments(snap.payments);
+        setAgentPayments(snap.agentPayments);
         setClientInvoices(snap.clientInvoices);
         setAuditLogs(snap.auditLogs.slice(0, 120));
         setSettingsList(snap.settingsList);
@@ -482,6 +492,18 @@ function MainApp() {
           (!t.clientBillingStatus || t.clientBillingStatus === 'a_faturar')
       ).length + clientInvoices.filter((inv) => inv.status === 'aberta').length,
     [trips, clientInvoices]
+  );
+
+  const pendingAgentCommissionsCount = useMemo(
+    () =>
+      trips.filter(
+        (t) =>
+          t.paymentStatus !== 'cancelada' &&
+          Number(t.agentCommissionAmount ?? 0) > 0 &&
+          t.agentCommissionStatus !== 'pago' &&
+          !t.agentPaymentId
+      ).length,
+    [trips]
   );
 
   if (pinStatusLoading) {
@@ -798,6 +820,17 @@ function MainApp() {
                       {pendingPaymentsCount}
                     </span>
                   )}
+                  {item.id === 'agenciadores' && pendingAgentCommissionsCount > 0 && (
+                    <span
+                      className={`font-mono text-xs font-bold ${
+                        active
+                          ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                          : 'text-[#AF52DE] dark:text-[#BF5AF2]'
+                      }`}
+                    >
+                      {pendingAgentCommissionsCount}
+                    </span>
+                  )}
                   {item.id === 'receber' && pendingReceivablesCount > 0 && (
                     <span className="font-mono text-xs font-bold text-[#007AFF] dark:text-[#0A84FF]">
                       {pendingReceivablesCount}
@@ -958,6 +991,7 @@ function MainApp() {
                 user={user}
                 authorizedUids={authorizedUids}
                 drivers={drivers}
+                agents={agents}
                 clients={clients}
                 categories={categories}
                 trips={trips}
@@ -1001,8 +1035,10 @@ function MainApp() {
                 trips={trips}
                 tolls={tolls}
                 drivers={drivers}
+                agents={agents}
                 clients={clients}
                 auditLogs={auditLogs}
+                settings={activeSettings}
                 pricingConfig={activePricingConfig}
                 canEdit={canEdit}
                 isAdmin={isAdmin}
@@ -1045,6 +1081,20 @@ function MainApp() {
               />
             )}
 
+            {activeModule === 'agenciadores' && (
+              <AgentsView
+                user={user}
+                authorizedUids={authorizedUids}
+                agents={agents}
+                trips={trips}
+                agentPayments={agentPayments}
+                settings={activeSettings}
+                canEdit={canEdit}
+                isAdmin={isAdmin}
+                onNotify={notify}
+              />
+            )}
+
             {activeModule === 'pagamentos' && (
               <PaymentsView
                 user={user}
@@ -1079,6 +1129,8 @@ function MainApp() {
                 tolls={tolls}
                 payments={payments}
                 invoices={clientInvoices}
+                agents={agents}
+                agentPayments={agentPayments}
               />
             )}
 
@@ -1097,9 +1149,11 @@ function MainApp() {
                 usersList={usersList}
                 auditLogs={auditLogs}
                 drivers={drivers}
+                agents={agents}
                 trips={trips}
                 tolls={tolls}
                 payments={payments}
+                agentPayments={agentPayments}
                 clientInvoices={clientInvoices}
                 onNotify={notify}
               />

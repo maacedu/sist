@@ -127,6 +127,31 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAgent(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'name', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'name', 'phonePreview', 'cpfMasked', 'status', 'notes', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && (!('phonePreview' in data) || (data.phonePreview is string && data.phonePreview.size() <= 30))
+        && (!('cpfMasked' in data) || (data.cpfMasked is string && data.cpfMasked.size() <= 20))
+        && data.status in ['ativo', 'inativo']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentPrivatePII(data) {
+      return data.keys().hasAll(['ownerId', 'cpf', 'phone', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'cpf', 'phone', 'pixKey', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.cpf is string && data.cpf.size() <= 20
+        && data.phone is string && data.phone.size() <= 30
+        && (!('pixKey' in data) || (data.pixKey is string && data.pixKey.size() <= 140))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidClient(data) {
       return data.keys().hasAll(['ownerId', 'authorizedUids', 'name', 'defaultTollRule', 'status', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ownerId', 'authorizedUids', 'name', 'document', 'contactName', 'phone', 'defaultTollRule', 'status', 'notes', 'createdAt', 'updatedAt'])
@@ -188,7 +213,8 @@ service cloud.firestore {
           'driverBonusAmount', 'bonusCampaignLabel', 'driverExtraPayment',
           'aggregatePayment', 'grossProfit', 'tollsTotal', 'tollsReimbursedByClient',
           'tollsPaidByCompany', 'tollsAdvancedByDriver', 'tollsSeparateSettlement', 'tollsCount',
-          'companyExpenses', 'netResult', 'paymentStatus', 'paymentId',
+          'companyExpenses', 'agentId', 'agentName', 'agentCommissionAmount',
+          'agentCommissionStatus', 'agentPaymentId', 'netResult', 'paymentStatus', 'paymentId',
           'clientBillingStatus', 'clientInvoiceId', 'clientInvoiceNumber', 'customNegotiatedPricing',
           'receiptRef', 'notes', 'pricingSnapshot', 'source', 'createdBy', 'createdAt', 'updatedAt'
         ])
@@ -219,6 +245,11 @@ service cloud.firestore {
         && data.tollsSeparateSettlement is number && data.tollsSeparateSettlement >= 0
         && data.tollsCount is number && data.tollsCount >= 0
         && data.companyExpenses is number && data.companyExpenses >= 0
+        && (!('agentId' in data) || (data.agentId is string && data.agentId.size() <= 128))
+        && (!('agentName' in data) || (data.agentName is string && data.agentName.size() <= 140))
+        && (!('agentCommissionAmount' in data) || (data.agentCommissionAmount is number && data.agentCommissionAmount >= 0))
+        && (!('agentCommissionStatus' in data) || data.agentCommissionStatus in ['pendente', 'pago'])
+        && (!('agentPaymentId' in data) || (data.agentPaymentId is string && data.agentPaymentId.size() <= 128))
         && data.netResult is number
         && data.paymentStatus in ['pendente', 'pago', 'cancelada']
         && (!('paymentId' in data) || (data.paymentId is string && data.paymentId.size() <= 128))
@@ -282,6 +313,27 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAgentCommissionPayment(data) {
+      return data.keys().hasAll(['ownerId', 'authorizedUids', 'agentId', 'agentName', 'tripIds', 'commissionsAmount', 'adjustmentsAmount', 'totalPaid', 'paymentDate', 'paymentMethod', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'agentId', 'agentName', 'tripIds', 'commissionsAmount', 'adjustmentsAmount', 'totalPaid', 'paymentDate', 'paymentMethod', 'receiptRef', 'notes', 'status', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && hasValidAuthorizedUids(data)
+        && data.agentId is string && data.agentId.size() >= 1 && data.agentId.size() <= 128
+        && data.agentName is string && data.agentName.size() >= 1 && data.agentName.size() <= 140
+        && data.tripIds is list && data.tripIds.size() >= 1 && data.tripIds.size() <= 300 && data.tripIds[0] is string
+        && data.commissionsAmount is number && data.commissionsAmount >= 0
+        && data.adjustmentsAmount is number
+        && data.totalPaid is number && data.totalPaid >= 0
+        && isValidDateStr(data.paymentDate)
+        && data.paymentMethod in ['PIX', 'TED', 'Dinheiro', 'Outro']
+        && (!('receiptRef' in data) || (data.receiptRef is string && data.receiptRef.size() <= 300))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.status in ['confirmado', 'estornado']
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidClientInvoice(data) {
       return data.keys().hasAll([
           'ownerId', 'authorizedUids', 'invoiceNumber', 'clientName', 'tripIds',
@@ -322,7 +374,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['ownerId', 'authorizedUids', 'entityType', 'entityId', 'action', 'summary', 'actorEmail', 'actorUid', 'createdAt'])
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && hasValidAuthorizedUids(data)
-        && data.entityType in ['trip', 'toll', 'driver', 'driver_pii', 'client', 'payment', 'client_invoice', 'pricing_table', 'vehicle_category', 'settings', 'user']
+        && data.entityType in ['trip', 'toll', 'driver', 'driver_pii', 'agent', 'agent_pii', 'agent_payment', 'client', 'payment', 'client_invoice', 'pricing_table', 'vehicle_category', 'settings', 'user']
         && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
         && data.action in ['create', 'update', 'delete', 'reveal_pii', 'payment_settle']
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
@@ -333,7 +385,7 @@ service cloud.firestore {
 
     function isValidAppSettings(data) {
       return data.keys().hasAll(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'nextTripSeq', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'autoReceiveClientOnDriverPay', 'defaultClientName', 'nextTripSeq', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'autoReceiveClientOnDriverPay', 'defaultClientName', 'agentCommissionByCategory', 'defaultAgentId', 'nextTripSeq', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && hasValidAuthorizedUids(data)
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 140
@@ -341,6 +393,8 @@ service cloud.firestore {
         && data.requireConfirmationBeforeSave is bool
         && (!('autoReceiveClientOnDriverPay' in data) || data.autoReceiveClientOnDriverPay is bool)
         && (!('defaultClientName' in data) || (data.defaultClientName is string && data.defaultClientName.size() >= 1 && data.defaultClientName.size() <= 140))
+        && (!('agentCommissionByCategory' in data) || data.agentCommissionByCategory is map)
+        && (!('defaultAgentId' in data) || (data.defaultAgentId is string && data.defaultAgentId.size() <= 128))
         && data.nextTripSeq is number && data.nextTripSeq >= 1
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -441,6 +495,54 @@ service cloud.firestore {
       }
     }
 
+    match /agents/{agentId} {
+      allow get: if isAuthenticatedAccess() && isValidId(agentId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(agentId)
+        && isValidAgent(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(agentId)
+        && isValidAgent(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'phonePreview', 'cpfMasked', 'status', 'notes', 'updatedAt', 'authorizedUids'
+          ])
+        );
+      allow delete: if isAuthenticatedAccess() && isValidId(agentId) && (isAdmin() || isWorkspaceOwner(existing()));
+
+      match /private/{docId} {
+        allow get: if isAuthenticatedAccess() && isValidId(agentId) && isValidId(docId) && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow list: if isAuthenticatedAccess() && (isRootAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isEditor()
+          && isValidId(agentId)
+          && isValidId(docId)
+          && isValidAgentPrivatePII(incoming())
+          && incoming().ownerId == request.auth.uid
+          && existsAfter(/databases/$(database)/documents/agents/$(agentId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isEditor()
+          && isValidId(agentId)
+          && isValidId(docId)
+          && isValidAgentPrivatePII(incoming())
+          && (isAdmin() || existing().ownerId == request.auth.uid)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['cpf', 'phone', 'pixKey', 'updatedAt']);
+        allow delete: if isAuthenticatedAccess() && isValidId(agentId) && isValidId(docId) && (isAdmin() || isWorkspaceOwner(existing()));
+      }
+    }
+
     match /clients/{clientId} {
       allow get: if isAuthenticatedAccess() && isValidId(clientId) && (isAdmin() || isOwnerOrMember(existing()));
       allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
@@ -535,6 +637,12 @@ service cloud.firestore {
             ])
           ) ||
           (
+            existing().paymentStatus != 'cancelada' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'agentCommissionStatus', 'agentPaymentId', 'updatedAt'
+            ])
+          ) ||
+          (
             existing().paymentStatus != 'pago' &&
             existing().paymentStatus != 'cancelada' &&
             (
@@ -544,8 +652,9 @@ service cloud.firestore {
                 'clientBilling', 'clientBonusAmount', 'driverBonusAmount', 'bonusCampaignLabel',
                 'driverExtraPayment', 'aggregatePayment', 'grossProfit', 'tollsTotal',
                 'tollsReimbursedByClient', 'tollsPaidByCompany', 'tollsAdvancedByDriver',
-                'tollsSeparateSettlement', 'tollsCount', 'companyExpenses', 'netResult',
-                'customNegotiatedPricing', 'receiptRef', 'notes', 'pricingSnapshot', 'updatedAt'
+                'tollsSeparateSettlement', 'tollsCount', 'companyExpenses',
+                'agentId', 'agentName', 'agentCommissionAmount', 'agentCommissionStatus', 'agentPaymentId',
+                'netResult', 'customNegotiatedPricing', 'receiptRef', 'notes', 'pricingSnapshot', 'updatedAt'
               ]) ||
               incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentId', 'updatedAt']) ||
               incoming().diff(existing()).affectedKeys().hasOnly([
@@ -595,6 +704,30 @@ service cloud.firestore {
       allow update: if isEditor()
         && isValidId(paymentId)
         && isValidPayment(incoming())
+        && (isAdmin() || isOwnerOrMember(existing()))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          ((isAdmin() || isWorkspaceOwner(existing())) && incoming().diff(existing()).affectedKeys().hasOnly(['receiptRef', 'notes', 'status', 'authorizedUids', 'updatedAt'])) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'updatedAt'])
+        );
+      allow delete: if isAuthenticatedAccess() && isValidId(paymentId) && (isAdmin() || isWorkspaceOwner(existing()));
+    }
+
+    match /agentPayments/{paymentId} {
+      allow get: if isAuthenticatedAccess() && isValidId(paymentId) && (isAdmin() || isOwnerOrMember(existing()));
+      allow list: if isAuthenticatedAccess() && isOwnerOrMember(existing());
+      allow create: if isEditor()
+        && isValidId(paymentId)
+        && isValidAgentCommissionPayment(incoming())
+        && incoming().ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/agents/$(incoming().agentId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEditor()
+        && isValidId(paymentId)
+        && isValidAgentCommissionPayment(incoming())
         && (isAdmin() || isOwnerOrMember(existing()))
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt

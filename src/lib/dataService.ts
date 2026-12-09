@@ -17,6 +17,7 @@ import {
   OperationType,
 } from './firebase';
 import {
+  DEFAULT_AGENT_COMMISSION_BY_CATEGORY,
   DEFAULT_BONUS_CAMPAIGNS,
   INITIAL_VEHICLE_CATEGORIES,
   OFFICIAL_PRICING_CONFIG,
@@ -28,6 +29,9 @@ import {
   type TollReimbursementStatus,
 } from './pricing';
 import type {
+  Agent,
+  AgentCommissionPayment,
+  AgentPrivatePII,
   AppSessionUser,
   AppSettings,
   AuditLog,
@@ -134,12 +138,15 @@ export function resolveActivePricingTable(pricingTables: PricingTableDoc[]): Pri
 export interface WorkspaceSnapshot {
   drivers: Driver[];
   driverPii: Record<string, DriverPrivatePII>;
+  agents: Agent[];
+  agentPii: Record<string, AgentPrivatePII>;
   clients: Client[];
   categories: VehicleCategory[];
   pricingTables: PricingTableDoc[];
   trips: Trip[];
   tolls: Toll[];
   payments: Payment[];
+  agentPayments: AgentCommissionPayment[];
   clientInvoices: ClientInvoice[];
   auditLogs: AuditLog[];
   settingsList: AppSettings[];
@@ -150,12 +157,15 @@ function emptyWorkspace(): WorkspaceSnapshot {
   return {
     drivers: [],
     driverPii: {},
+    agents: [],
+    agentPii: {},
     clients: [],
     categories: [],
     pricingTables: [],
     trips: [],
     tolls: [],
     payments: [],
+    agentPayments: [],
     clientInvoices: [],
     auditLogs: [],
     settingsList: [],
@@ -180,12 +190,16 @@ function loadWorkspace(): WorkspaceSnapshot {
         drivers: Array.isArray(parsed.drivers) ? parsed.drivers : [],
         driverPii:
           parsed.driverPii && typeof parsed.driverPii === 'object' ? parsed.driverPii : {},
+        agents: Array.isArray(parsed.agents) ? parsed.agents : [],
+        agentPii:
+          parsed.agentPii && typeof parsed.agentPii === 'object' ? parsed.agentPii : {},
         clients: Array.isArray(parsed.clients) ? parsed.clients : [],
         categories: Array.isArray(parsed.categories) ? parsed.categories : [],
         pricingTables: Array.isArray(parsed.pricingTables) ? parsed.pricingTables : [],
         trips: Array.isArray(parsed.trips) ? parsed.trips : [],
         tolls: Array.isArray(parsed.tolls) ? parsed.tolls : [],
         payments: Array.isArray(parsed.payments) ? parsed.payments : [],
+        agentPayments: Array.isArray(parsed.agentPayments) ? parsed.agentPayments : [],
         clientInvoices: Array.isArray(parsed.clientInvoices) ? parsed.clientInvoices : [],
         auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
         settingsList: Array.isArray(parsed.settingsList) ? parsed.settingsList : [],
@@ -221,18 +235,20 @@ type SyncOp =
   | { kind: 'delete'; path: string[] };
 
 const COLLECTION_SYNC_MAP: Array<{
-  storeKey: Exclude<keyof WorkspaceSnapshot, 'driverPii'>;
+  storeKey: Exclude<keyof WorkspaceSnapshot, 'driverPii' | 'agentPii'>;
   colName: string;
   idField: 'id' | 'uid';
   limitCount: number;
 }> = [
   { storeKey: 'drivers', colName: 'drivers', idField: 'id', limitCount: 500 },
+  { storeKey: 'agents', colName: 'agents', idField: 'id', limitCount: 200 },
   { storeKey: 'clients', colName: 'clients', idField: 'id', limitCount: 500 },
   { storeKey: 'categories', colName: 'vehicleCategories', idField: 'id', limitCount: 50 },
   { storeKey: 'pricingTables', colName: 'pricingTables', idField: 'id', limitCount: 20 },
   { storeKey: 'trips', colName: 'trips', idField: 'id', limitCount: 500 },
   { storeKey: 'tolls', colName: 'tolls', idField: 'id', limitCount: 500 },
   { storeKey: 'payments', colName: 'payments', idField: 'id', limitCount: 500 },
+  { storeKey: 'agentPayments', colName: 'agentPayments', idField: 'id', limitCount: 500 },
   { storeKey: 'clientInvoices', colName: 'clientInvoices', idField: 'id', limitCount: 500 },
   { storeKey: 'auditLogs', colName: 'auditLogs', idField: 'id', limitCount: 120 },
   { storeKey: 'settingsList', colName: 'appSettings', idField: 'id', limitCount: 10 },
@@ -303,6 +319,9 @@ async function syncDiffToFirestore(prev: WorkspaceSnapshot, next: WorkspaceSnaps
         if (cfg.colName === 'drivers') {
           ops.push({ kind: 'delete', path: ['drivers', id, 'private', 'pii'] });
         }
+        if (cfg.colName === 'agents') {
+          ops.push({ kind: 'delete', path: ['agents', id, 'private', 'pii'] });
+        }
       }
     }
   }
@@ -327,10 +346,108 @@ async function syncDiffToFirestore(prev: WorkspaceSnapshot, next: WorkspaceSnaps
     }
   }
 
+  for (const [agentId, nextPii] of Object.entries(next.agentPii)) {
+    const prevPii = prev.agentPii[agentId];
+    if (!prevPii || JSON.stringify(prevPii) !== JSON.stringify(nextPii)) {
+      const payload = effectiveUid
+        ? { ...nextPii, ownerId: effectiveUid }
+        : (nextPii as unknown as Record<string, unknown>);
+      ops.push({
+        kind: 'set',
+        path: ['agents', agentId, 'private', 'pii'],
+        data: payload as Record<string, unknown>,
+      });
+    }
+  }
+
+  for (const agentId of Object.keys(prev.agentPii)) {
+    if (!next.agentPii[agentId]) {
+      ops.push({ kind: 'delete', path: ['agents', agentId, 'private', 'pii'] });
+    }
+  }
+
   await commitFirestoreOps(ops);
 }
 
 let activeCloudUnsubs: Unsubscribe[] = [];
+const attemptedReversedCleanupKeys = new Set<string>();
+
+function purgeReversedPaymentsInStore(store: WorkspaceSnapshot): {
+  deletedPaymentIds: string[];
+  deletedAgentPaymentIds: string[];
+  deletedInvoiceIds: string[];
+  updatedTrips: Trip[];
+} {
+  const reversedPayments = store.payments.filter((p) => p.status === 'estornado');
+  const reversedAgentPayments = store.agentPayments.filter((p) => p.status === 'estornado');
+
+  if (reversedPayments.length === 0 && reversedAgentPayments.length === 0) {
+    return {
+      deletedPaymentIds: [],
+      deletedAgentPaymentIds: [],
+      deletedInvoiceIds: [],
+      updatedTrips: [],
+    };
+  }
+
+  const reversedPayIds = new Set(reversedPayments.map((p) => p.id));
+  const reversedAgentPayIds = new Set(reversedAgentPayments.map((p) => p.id));
+  const deletedInvoiceIds: string[] = [];
+  const autoRevertedTripIds = new Set<string>();
+  const stamp = nowIso();
+
+  store.clientInvoices = store.clientInvoices.filter((inv) => {
+    if (inv.autoSettledPaymentId && reversedPayIds.has(inv.autoSettledPaymentId)) {
+      deletedInvoiceIds.push(inv.id);
+      for (const tid of inv.tripIds) autoRevertedTripIds.add(tid);
+      return false;
+    }
+    return true;
+  });
+
+  const deletedInvIdSet = new Set(deletedInvoiceIds);
+  const updatedTrips: Trip[] = [];
+
+  store.trips = store.trips.map((trip) => {
+    const revertDriverPay = Boolean(trip.paymentId && reversedPayIds.has(trip.paymentId));
+    const revertAgentPay = Boolean(
+      trip.agentPaymentId && reversedAgentPayIds.has(trip.agentPaymentId)
+    );
+    const revertAutoClient =
+      autoRevertedTripIds.has(trip.id) ||
+      Boolean(trip.clientInvoiceId && deletedInvIdSet.has(trip.clientInvoiceId));
+
+    if (!revertDriverPay && !revertAgentPay && !revertAutoClient) {
+      return trip;
+    }
+
+    const next: Trip = {
+      ...trip,
+      ...(revertDriverPay ? { paymentStatus: 'pendente' as const } : {}),
+      ...(revertAgentPay ? { agentCommissionStatus: 'pendente' as const } : {}),
+      ...(revertAutoClient ? { clientBillingStatus: 'a_faturar' as const } : {}),
+      updatedAt: stamp,
+    };
+    if (revertDriverPay) delete next.paymentId;
+    if (revertAgentPay) delete next.agentPaymentId;
+    if (revertAutoClient) {
+      delete next.clientInvoiceId;
+      delete next.clientInvoiceNumber;
+    }
+    updatedTrips.push(next);
+    return next;
+  });
+
+  store.payments = store.payments.filter((p) => p.status !== 'estornado');
+  store.agentPayments = store.agentPayments.filter((p) => p.status !== 'estornado');
+
+  return {
+    deletedPaymentIds: reversedPayments.map((p) => p.id),
+    deletedAgentPaymentIds: reversedAgentPayments.map((p) => p.id),
+    deletedInvoiceIds,
+    updatedTrips,
+  };
+}
 
 export function stopFirestoreSync() {
   for (const unsub of activeCloudUnsubs) {
@@ -408,6 +525,28 @@ function startFirestoreSync() {
           persistWorkspace(current, { syncToCloud: false });
           return;
         }
+        if (cfg.storeKey === 'payments' || cfg.storeKey === 'agentPayments') {
+          const cleanDocs: Array<Record<string, unknown>> = [];
+          const cleanupOps: SyncOp[] = [];
+          for (const d of docs) {
+            if (d.status === 'estornado') {
+              const docId = String(d[cfg.idField] || '');
+              const cacheKey = `${cfg.colName}:${docId}`;
+              if (docId && !attemptedReversedCleanupKeys.has(cacheKey)) {
+                attemptedReversedCleanupKeys.add(cacheKey);
+                cleanupOps.push({ kind: 'delete', path: [cfg.colName, docId] });
+              }
+            } else {
+              cleanDocs.push(d);
+            }
+          }
+          if (cleanupOps.length > 0) {
+            void commitFirestoreOps(cleanupOps);
+          }
+          (current as unknown as Record<string, unknown>)[cfg.storeKey] = cleanDocs;
+          persistWorkspace(current, { syncToCloud: false });
+          return;
+        }
         (current as unknown as Record<string, unknown>)[cfg.storeKey] = docs;
         persistWorkspace(current, { syncToCloud: false });
       },
@@ -451,12 +590,16 @@ function sortedSnapshot(store: WorkspaceSnapshot): WorkspaceSnapshot {
   return {
     ...store,
     drivers: [...store.drivers].sort((a, b) => a.name.localeCompare(b.name)),
+    agents: [...store.agents].sort((a, b) => a.name.localeCompare(b.name)),
     clients: [...store.clients].sort((a, b) => a.name.localeCompare(b.name)),
     trips: [...store.trips].sort(
       (a, b) => b.tripDate.localeCompare(a.tripDate) || b.tripNumber.localeCompare(a.tripNumber)
     ),
     tolls: [...store.tolls].sort((a, b) => b.tollDate.localeCompare(a.tollDate)),
     payments: [...store.payments].sort((a, b) => b.paymentDate.localeCompare(a.paymentDate)),
+    agentPayments: [...store.agentPayments].sort((a, b) =>
+      b.paymentDate.localeCompare(a.paymentDate)
+    ),
     clientInvoices: [...store.clientInvoices].sort((a, b) =>
       b.issueDate.localeCompare(a.issueDate)
     ),
@@ -479,12 +622,15 @@ function cloneStore(store: WorkspaceSnapshot): WorkspaceSnapshot {
   return {
     drivers: [...store.drivers],
     driverPii: { ...store.driverPii },
+    agents: [...store.agents],
+    agentPii: { ...store.agentPii },
     clients: [...store.clients],
     categories: [...store.categories],
     pricingTables: [...store.pricingTables],
     trips: [...store.trips],
     tolls: [...store.tolls],
     payments: [...store.payments],
+    agentPayments: [...store.agentPayments],
     clientInvoices: [...store.clientInvoices],
     auditLogs: [...store.auditLogs],
     settingsList: [...store.settingsList],
@@ -752,6 +898,7 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
         requireConfirmationBeforeSave: true,
         autoReceiveClientOnDriverPay: true,
         defaultClientName: 'DHL',
+        agentCommissionByCategory: { ...DEFAULT_AGENT_COMMISSION_BY_CATEGORY },
         nextTripSeq: 1,
         createdAt: stamp,
         updatedAt: stamp,
@@ -759,13 +906,40 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
     ];
   }
 
+  const purged = purgeReversedPaymentsInStore(store);
+  const cleanupOps: SyncOp[] = [];
+  for (const id of purged.deletedPaymentIds) {
+    const cacheKey = `payments:${id}`;
+    attemptedReversedCleanupKeys.add(cacheKey);
+    cleanupOps.push({ kind: 'delete', path: ['payments', id] });
+  }
+  for (const id of purged.deletedAgentPaymentIds) {
+    const cacheKey = `agentPayments:${id}`;
+    attemptedReversedCleanupKeys.add(cacheKey);
+    cleanupOps.push({ kind: 'delete', path: ['agentPayments', id] });
+  }
+  for (const id of purged.deletedInvoiceIds) {
+    cleanupOps.push({ kind: 'delete', path: ['clientInvoices', id] });
+  }
+  for (const trip of purged.updatedTrips) {
+    cleanupOps.push({
+      kind: 'set',
+      path: ['trips', trip.id],
+      data: trip as unknown as Record<string, unknown>,
+    });
+  }
+
   persistWorkspace(store, { syncToCloud: false });
 
   if (
     cloudReachable &&
-    (!cloudHasCategories || !cloudHasPricing || !cloudHasSettings || shouldPushCustomPricingToCloud)
+    (!cloudHasCategories ||
+      !cloudHasPricing ||
+      !cloudHasSettings ||
+      shouldPushCustomPricingToCloud ||
+      cleanupOps.length > 0)
   ) {
-    const seedOps: SyncOp[] = [];
+    const seedOps: SyncOp[] = [...cleanupOps];
     if (!cloudHasCategories) {
       for (const cat of store.categories) {
         seedOps.push({
@@ -904,6 +1078,146 @@ export async function revealDriverPII(
   return pii;
 }
 
+// --- Agents (Agenciadores) & Protected PII ---
+export async function saveAgentWithPII(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  existingAgent?: Agent;
+  name: string;
+  cpf: string;
+  phone: string;
+  pixKey?: string;
+  status: RecordStatus;
+  notes?: string;
+}): Promise<string> {
+  const store = cloneStore(loadWorkspace());
+  const agentId = params.existingAgent?.id ?? makeId('agt');
+  const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const stamp = nowIso();
+  const cleanName = params.name.trim();
+
+  const agentRecord = cleanObj({
+    id: agentId,
+    ownerId: params.existingAgent?.ownerId ?? params.user.uid,
+    authorizedUids: uids,
+    name: cleanName,
+    phonePreview: maskPhonePreview(params.phone),
+    cpfMasked: maskCpf(params.cpf),
+    status: params.status,
+    notes: params.notes?.trim() || undefined,
+    createdAt: params.existingAgent?.createdAt ?? stamp,
+    updatedAt: stamp,
+  }) as unknown as Agent;
+
+  const existingPii = store.agentPii[agentId];
+  const piiRecord = cleanObj({
+    ownerId: params.existingAgent?.ownerId ?? params.user.uid,
+    cpf: params.cpf.trim() || 'Não informado',
+    phone: params.phone.trim() || 'Não informado',
+    pixKey: params.pixKey?.trim() || undefined,
+    createdAt: existingPii?.createdAt ?? stamp,
+    updatedAt: stamp,
+  }) as unknown as AgentPrivatePII;
+
+  const idx = store.agents.findIndex((a) => a.id === agentId);
+  if (idx >= 0) store.agents[idx] = agentRecord;
+  else store.agents.push(agentRecord);
+
+  store.agentPii[agentId] = piiRecord;
+
+  // Keep agentName synced on pending trips if renamed
+  if (params.existingAgent && params.existingAgent.name !== cleanName) {
+    store.trips = store.trips.map((t) =>
+      t.agentId === agentId ? { ...t, agentName: cleanName, updatedAt: stamp } : t
+    );
+  }
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'agent',
+    entityId: agentId,
+    action: params.existingAgent ? 'update' : 'create',
+    summary: `${params.existingAgent ? 'Atualizou' : 'Cadastrou'} agenciador ${cleanName}`,
+  });
+
+  persistWorkspace(store);
+  return agentId;
+}
+
+export async function revealAgentPII(
+  user: AppSessionUser,
+  authorizedUids: string[],
+  agent: Agent
+): Promise<AgentPrivatePII | null> {
+  const store = cloneStore(loadWorkspace());
+  let pii = store.agentPii[agent.id] ?? null;
+  if (!pii) {
+    try {
+      await ensureFirebaseSession();
+      const snap = await getDoc(doc(db, 'agents', agent.id, 'private', 'pii'));
+      if (snap.exists()) {
+        pii = snap.data() as AgentPrivatePII;
+        store.agentPii[agent.id] = pii;
+      }
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.GET, `agents/${agent.id}/private/pii`);
+      } catch {
+        // Logged cleanly
+      }
+    }
+  }
+  appendAuditEntry(store, {
+    user,
+    authorizedUids,
+    entityType: 'agent_pii',
+    entityId: agent.id,
+    action: 'reveal_pii',
+    summary: `Visualizou CPF/telefone protegidos do agenciador ${agent.name}`,
+  });
+  persistWorkspace(store);
+  return pii;
+}
+
+export async function deleteAgentWithPIIAdmin(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  agent: Agent;
+}): Promise<void> {
+  const store = cloneStore(loadWorkspace());
+  const hasConfirmedPay = store.agentPayments.some(
+    (p) => p.agentId === params.agent.id && p.status !== 'estornado'
+  );
+  if (hasConfirmedPay) {
+    throw new Error(
+      'Este agenciador possui pagamentos de comissão confirmados. Estorne o pagamento primeiro ou altere a situação para Inativo.'
+    );
+  }
+  const hasPaidTrip = store.trips.some(
+    (t) => t.agentId === params.agent.id && t.agentCommissionStatus === 'pago'
+  );
+  if (hasPaidTrip) {
+    throw new Error(
+      'Este agenciador possui viagens com comissão já quitada. Inative o cadastro para preservar o histórico.'
+    );
+  }
+
+  store.agents = store.agents.filter((a) => a.id !== params.agent.id);
+  delete store.agentPii[params.agent.id];
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'agent',
+    entityId: params.agent.id,
+    action: 'delete',
+    summary: `Excluiu cadastro do agenciador ${params.agent.name}`,
+  });
+
+  persistWorkspace(store);
+}
+
 // --- Clients ---
 export async function saveClient(params: {
   user: AppSessionUser;
@@ -964,6 +1278,8 @@ export async function createTripWithTolls(params: {
   vehicleCategory: string;
   vehiclePlate: string;
   client?: Client | null;
+  agent?: Agent | null;
+  agentCommissionAmount?: number;
   km: number;
   tripDate: string;
   tolls: ParsedTollDraft[];
@@ -996,6 +1312,7 @@ export async function createTripWithTolls(params: {
     })),
     companyExpenses: params.companyExpenses,
     driverExtraPayment: params.driverExtraPayment,
+    agentCommissionAmount: params.agentCommissionAmount,
     bonusOverride: params.bonusOverride,
     pricingConfig: params.pricingConfig,
     customOverride: params.customOverride,
@@ -1046,6 +1363,10 @@ export async function createTripWithTolls(params: {
     tollsSeparateSettlement: calc.tollsSeparateSettlement,
     tollsCount: params.tolls.length,
     companyExpenses: calc.companyExpenses,
+    agentId: params.agent?.id || undefined,
+    agentName: params.agent?.name || undefined,
+    agentCommissionAmount: calc.agentCommissionAmount > 0 ? calc.agentCommissionAmount : undefined,
+    agentCommissionStatus: calc.agentCommissionAmount > 0 ? 'pendente' : undefined,
     netResult: calc.netResult,
     paymentStatus: 'pendente',
     clientBillingStatus: 'a_faturar',
@@ -1104,7 +1425,7 @@ export async function createTripWithTolls(params: {
     entityType: 'trip',
     entityId: tripId,
     action: 'create',
-    summary: `Lançou viagem ${tripNumber}: ${params.driver.name}, ${calc.vehicleCategory}, ${calc.km} km, Fat. R$ ${calc.clientBilling}, Agreg. R$ ${calc.aggregatePayment}${calc.driverBonusAmount > 0 ? ` (Bonif. R$ ${calc.driverBonusAmount})` : ''}${calc.driverExtraPayment > 0 ? ` (Adic. R$ ${calc.driverExtraPayment})` : ''}, Pedágios R$ ${calc.tollsTotal}`,
+    summary: `Lançou viagem ${tripNumber}: ${params.driver.name}, ${calc.vehicleCategory}, ${calc.km} km, Fat. R$ ${calc.clientBilling}, Agreg. R$ ${calc.aggregatePayment}${calc.driverBonusAmount > 0 ? ` (Bonif. R$ ${calc.driverBonusAmount})` : ''}${calc.driverExtraPayment > 0 ? ` (Adic. R$ ${calc.driverExtraPayment})` : ''}${calc.agentCommissionAmount > 0 ? ` (Agenc.${params.agent?.name ? ` ${params.agent.name}` : ''}: -R$ ${calc.agentCommissionAmount})` : ''}, Pedágios R$ ${calc.tollsTotal}`,
   });
 
   persistWorkspace(store);
@@ -1123,6 +1444,8 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     vehicleCategory: string;
     vehiclePlate: string;
     client?: Client | null;
+    agent?: Agent | null;
+    agentCommissionAmount?: number;
     km: number;
     companyExpenses: number;
     driverExtraPayment?: number;
@@ -1145,6 +1468,22 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     0,
     roundCurrency(Number(params.updates.driverExtraPayment ?? params.trip.driverExtraPayment ?? 0))
   );
+  const sanitizedAgentCommission = Math.max(
+    0,
+    roundCurrency(
+      Number(params.updates.agentCommissionAmount ?? params.trip.agentCommissionAmount ?? 0)
+    )
+  );
+
+  if (
+    params.trip.agentCommissionStatus === 'pago' &&
+    (sanitizedAgentCommission !== roundCurrency(Number(params.trip.agentCommissionAmount ?? 0)) ||
+      (params.updates.agent?.id || '') !== (params.trip.agentId || ''))
+  ) {
+    throw new Error(
+      'A comissão do agenciador desta viagem já foi quitada. Estorne o pagamento do agenciador antes de alterar comissão ou agenciador.'
+    );
+  }
 
   const existingBaseClient =
     typeof params.trip.pricingSnapshot?.clientBilling === 'number' &&
@@ -1176,6 +1515,7 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     })),
     companyExpenses: sanitizedExpenses,
     driverExtraPayment: sanitizedExtraPay,
+    agentCommissionAmount: sanitizedAgentCommission,
     pricingConfig: params.pricingConfig,
     customOverride: params.updates.customOverride,
   });
@@ -1232,7 +1572,9 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
   }
 
   const grossProfit = roundCurrency(clientBilling - aggregatePayment);
-  const netResult = roundCurrency(grossProfit - calc.tollsPaidByCompany - sanitizedExpenses);
+  const netResult = roundCurrency(
+    grossProfit - calc.tollsPaidByCompany - sanitizedExpenses - sanitizedAgentCommission
+  );
   const store = cloneStore(loadWorkspace());
   const stamp = nowIso();
 
@@ -1280,6 +1622,24 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     } else {
       delete nextTrip.driverExtraPayment;
     }
+
+    if (params.updates.agent?.id) {
+      nextTrip.agentId = params.updates.agent.id;
+      nextTrip.agentName = params.updates.agent.name;
+    } else {
+      delete nextTrip.agentId;
+      delete nextTrip.agentName;
+    }
+
+    if (sanitizedAgentCommission > 0) {
+      nextTrip.agentCommissionAmount = sanitizedAgentCommission;
+      nextTrip.agentCommissionStatus = existingTrip.agentCommissionStatus || 'pendente';
+    } else {
+      delete nextTrip.agentCommissionAmount;
+      delete nextTrip.agentCommissionStatus;
+      delete nextTrip.agentPaymentId;
+    }
+
     if (params.updates.client?.id) {
       nextTrip.clientId = params.updates.client.id;
       nextTrip.clientName = params.updates.client.name;
@@ -1323,7 +1683,7 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     entityType: 'trip',
     entityId: params.trip.id,
     action: 'update',
-    summary: `Corrigiu viagem ${params.trip.tripNumber} (${params.updates.driver.name}, ${params.updates.km} km${driverBonusAmount > 0 ? `, Bonif. R$ ${driverBonusAmount.toFixed(2)}` : ''}${sanitizedExtraPay > 0 ? `, Adic. R$ ${sanitizedExtraPay.toFixed(2)}` : ''}, Lucro Bruto R$ ${grossProfit.toFixed(2)})`,
+    summary: `Corrigiu viagem ${params.trip.tripNumber} (${params.updates.driver.name}, ${params.updates.km} km${driverBonusAmount > 0 ? `, Bonif. R$ ${driverBonusAmount.toFixed(2)}` : ''}${sanitizedExtraPay > 0 ? `, Adic. R$ ${sanitizedExtraPay.toFixed(2)}` : ''}${sanitizedAgentCommission > 0 ? `, Agenc. -R$ ${sanitizedAgentCommission.toFixed(2)}` : ''}, Lucro Bruto R$ ${grossProfit.toFixed(2)})`,
   });
 
   persistWorkspace(store);
@@ -1337,6 +1697,11 @@ export async function cancelTrip(params: {
 }): Promise<void> {
   if (params.trip.paymentStatus === 'pago') {
     throw new Error('Esta viagem já foi paga. Estorne o pagamento primeiro antes de cancelá-la.');
+  }
+  if (params.trip.agentCommissionStatus === 'pago') {
+    throw new Error(
+      'A comissão do agenciador desta viagem já foi paga. Estorne o pagamento ao agenciador primeiro.'
+    );
   }
   if (
     params.trip.clientBillingStatus === 'faturado' ||
@@ -1379,6 +1744,11 @@ export async function deleteTripWithTollsAdmin(params: {
 }): Promise<void> {
   if (params.trip.paymentStatus === 'pago') {
     throw new Error('Não é possível excluir uma viagem já liquidada. Estorne o pagamento primeiro.');
+  }
+  if (params.trip.agentCommissionStatus === 'pago') {
+    throw new Error(
+      'Não é possível excluir uma viagem com comissão do agenciador já quitada. Estorne o pagamento ao agenciador primeiro.'
+    );
   }
   if (
     params.trip.clientBillingStatus === 'faturado' ||
@@ -1428,7 +1798,10 @@ function summarizeTollsForTrip(
   }
 
   const paidByCompanyRounded = roundCurrency(tollsPaidByCompany);
-  const netResult = roundCurrency(trip.grossProfit - paidByCompanyRounded - trip.companyExpenses);
+  const agentCommission = Math.max(0, roundCurrency(Number(trip.agentCommissionAmount ?? 0)));
+  const netResult = roundCurrency(
+    trip.grossProfit - paidByCompanyRounded - trip.companyExpenses - agentCommission
+  );
 
   return {
     tollsTotal: roundCurrency(tollsTotal),
@@ -2018,47 +2391,46 @@ export async function reverseDriverPayment(params: {
   authorizedUids: string[];
   payment: Payment;
 }): Promise<void> {
-  if (params.payment.status === 'estornado') {
-    throw new Error('Este pagamento já foi estornado.');
-  }
-
   const store = cloneStore(loadWorkspace());
   const stamp = nowIso();
-  const payIdx = store.payments.findIndex((p) => p.id === params.payment.id);
-  if (payIdx >= 0) {
-    store.payments[payIdx] = {
-      ...store.payments[payIdx],
-      status: 'estornado',
-      updatedAt: stamp,
-    };
-  }
+  const wasConfirmed = params.payment.status !== 'estornado';
+
+  store.payments = store.payments.filter((p) => p.id !== params.payment.id);
 
   const tripIds = new Set(params.payment.tripIds);
   const autoRevertedTripIds = new Set<string>();
-  store.clientInvoices = store.clientInvoices.map((inv) => {
-    if (inv.autoSettledPaymentId !== params.payment.id || inv.status !== 'recebida') {
-      return inv;
+  const removedAutoInvoiceIds = new Set<string>();
+
+  store.clientInvoices = store.clientInvoices.filter((inv) => {
+    if (inv.autoSettledPaymentId === params.payment.id) {
+      removedAutoInvoiceIds.add(inv.id);
+      if (inv.status === 'recebida') {
+        for (const id of inv.tripIds) autoRevertedTripIds.add(id);
+      }
+      return false;
     }
-    for (const id of inv.tripIds) autoRevertedTripIds.add(id);
-    return {
-      ...inv,
-      status: 'cancelada',
-      updatedAt: stamp,
-    };
+    return true;
   });
 
   store.trips = store.trips.map((trip) => {
-    if (!tripIds.has(trip.id) && !autoRevertedTripIds.has(trip.id)) return trip;
+    const revertDriverPay =
+      (wasConfirmed && tripIds.has(trip.id)) || trip.paymentId === params.payment.id;
+    const revertClientAuto =
+      autoRevertedTripIds.has(trip.id) ||
+      Boolean(trip.clientInvoiceId && removedAutoInvoiceIds.has(trip.clientInvoiceId));
+
+    if (!revertDriverPay && !revertClientAuto) return trip;
+
     const next: Trip = {
       ...trip,
-      ...(tripIds.has(trip.id) ? { paymentStatus: 'pendente' as const } : {}),
-      ...(autoRevertedTripIds.has(trip.id) ? { clientBillingStatus: 'a_faturar' as const } : {}),
+      ...(revertDriverPay ? { paymentStatus: 'pendente' as const } : {}),
+      ...(revertClientAuto ? { clientBillingStatus: 'a_faturar' as const } : {}),
       updatedAt: stamp,
     };
-    if (tripIds.has(trip.id)) {
+    if (revertDriverPay) {
       delete next.paymentId;
     }
-    if (autoRevertedTripIds.has(trip.id)) {
+    if (revertClientAuto) {
       delete next.clientInvoiceId;
       delete next.clientInvoiceNumber;
     }
@@ -2070,8 +2442,133 @@ export async function reverseDriverPayment(params: {
     authorizedUids: params.authorizedUids,
     entityType: 'payment',
     entityId: params.payment.id,
-    action: 'update',
-    summary: `Estornou pagamento R$ ${params.payment.totalPaid.toFixed(2)} de ${params.payment.driverName} (${params.payment.tripIds.length} viagens retornaram para Pendente${autoRevertedTripIds.size > 0 ? ' e baixa automática do cliente estornada' : ''})`,
+    action: 'delete',
+    summary: `Estornou e excluiu pagamento R$ ${params.payment.totalPaid.toFixed(2)} de ${params.payment.driverName} (${params.payment.tripIds.length} viagem(ns) retornaram para Pendente${autoRevertedTripIds.size > 0 ? ' e baixa automática do cliente revertida' : ''})`,
+  });
+
+  persistWorkspace(store);
+}
+
+// --- Agent Commission Settlement ---
+export async function settleAgentCommissions(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  agent: Agent;
+  selectedTrips: Trip[];
+  adjustmentsAmount: number;
+  paymentDate: string;
+  paymentMethod: SettlementMethod;
+  receiptRef?: string;
+  notes?: string;
+}): Promise<string> {
+  if (params.selectedTrips.length === 0) {
+    throw new Error('Selecione ao menos uma rota com comissão pendente.');
+  }
+  const invalidTrip = params.selectedTrips.find(
+    (t) =>
+      t.paymentStatus === 'cancelada' ||
+      t.agentCommissionStatus === 'pago' ||
+      Boolean(t.agentPaymentId) ||
+      Number(t.agentCommissionAmount ?? 0) <= 0
+  );
+  if (invalidTrip) {
+    throw new Error(
+      `A viagem ${invalidTrip.tripNumber} não possui comissão pendente válida para fechamento.`
+    );
+  }
+
+  const paymentId = makeId('agpay');
+  const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const stamp = nowIso();
+
+  const commissionsAmount = roundCurrency(
+    params.selectedTrips.reduce((sum, t) => sum + Number(t.agentCommissionAmount ?? 0), 0)
+  );
+  const adjustmentsAmount = roundCurrency(Number(params.adjustmentsAmount || 0));
+  const totalPaid = roundCurrency(Math.max(0, commissionsAmount + adjustmentsAmount));
+
+  const record = cleanObj({
+    id: paymentId,
+    ownerId: params.user.uid,
+    authorizedUids: uids,
+    agentId: params.agent.id,
+    agentName: params.agent.name,
+    tripIds: params.selectedTrips.map((t) => t.id),
+    commissionsAmount,
+    adjustmentsAmount,
+    totalPaid,
+    paymentDate: params.paymentDate,
+    paymentMethod: params.paymentMethod,
+    receiptRef: params.receiptRef?.trim() || undefined,
+    notes: params.notes?.trim() || undefined,
+    status: 'confirmado',
+    createdBy: params.user.displayName || 'Financeiro',
+    createdAt: stamp,
+    updatedAt: stamp,
+  }) as unknown as AgentCommissionPayment;
+
+  const store = cloneStore(loadWorkspace());
+  store.agentPayments.push(record);
+
+  const selectedIds = new Set(params.selectedTrips.map((t) => t.id));
+  store.trips = store.trips.map((trip) =>
+    selectedIds.has(trip.id)
+      ? {
+          ...trip,
+          agentId: trip.agentId || params.agent.id,
+          agentName: trip.agentName || params.agent.name,
+          agentCommissionStatus: 'pago',
+          agentPaymentId: paymentId,
+          updatedAt: stamp,
+        }
+      : trip
+  );
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'agent_payment',
+    entityId: paymentId,
+    action: 'payment_settle',
+    summary: `Pagou comissão R$ ${totalPaid.toFixed(2)} ao agenciador ${params.agent.name} (${params.selectedTrips.length} rota(s) via ${params.paymentMethod})`,
+  });
+
+  persistWorkspace(store);
+  return paymentId;
+}
+
+export async function reverseAgentPayment(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  payment: AgentCommissionPayment;
+}): Promise<void> {
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  const wasConfirmed = params.payment.status !== 'estornado';
+
+  store.agentPayments = store.agentPayments.filter((p) => p.id !== params.payment.id);
+
+  const tripIds = new Set(params.payment.tripIds);
+  store.trips = store.trips.map((trip) => {
+    const shouldRevert =
+      (wasConfirmed && tripIds.has(trip.id)) || trip.agentPaymentId === params.payment.id;
+    if (!shouldRevert) return trip;
+    const next: Trip = {
+      ...trip,
+      agentCommissionStatus: 'pendente',
+      updatedAt: stamp,
+    };
+    delete next.agentPaymentId;
+    return next;
+  });
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'agent_payment',
+    entityId: params.payment.id,
+    action: 'delete',
+    summary: `Estornou e excluiu comissão R$ ${params.payment.totalPaid.toFixed(2)} de ${params.payment.agentName} (${params.payment.tripIds.length} rota(s) retornaram para Pendente)`,
   });
 
   persistWorkspace(store);
@@ -2604,13 +3101,14 @@ export async function applyBonusCampaignsToPendingTrips(params: {
           );
 
     const extraPay = Math.max(0, roundCurrency(Number(trip.driverExtraPayment ?? 0)));
+    const agentCommission = Math.max(0, roundCurrency(Number(trip.agentCommissionAmount ?? 0)));
     const nextClientBilling = roundCurrency(baseClientBilling + resolvedBonus.clientBonusAmount);
     const nextAggregatePayment = roundCurrency(
       baseAggregatePayment + resolvedBonus.driverBonusAmount + extraPay
     );
     const nextGrossProfit = roundCurrency(nextClientBilling - nextAggregatePayment);
     const nextNetResult = roundCurrency(
-      nextGrossProfit - trip.tollsPaidByCompany - trip.companyExpenses
+      nextGrossProfit - trip.tollsPaidByCompany - trip.companyExpenses - agentCommission
     );
 
     const prevClientBonus = roundCurrency(Number(trip.clientBonusAmount ?? 0));
@@ -2679,21 +3177,32 @@ export async function updateAppSettings(params: {
     requireConfirmationBeforeSave: boolean;
     autoReceiveClientOnDriverPay?: boolean;
     defaultClientName?: string;
+    agentCommissionByCategory?: Record<string, number>;
+    defaultAgentId?: string;
   };
 }): Promise<void> {
   const store = cloneStore(loadWorkspace());
   const idx = store.settingsList.findIndex((s) => s.id === params.settings.id);
   if (idx >= 0) {
     const cleanDefaultClient = params.updates.defaultClientName?.trim() || 'DHL';
-    store.settingsList[idx] = {
+    const nextSettings: AppSettings = {
       ...store.settingsList[idx],
       companyName: params.updates.companyName.trim(),
       defaultTollRule: params.updates.defaultTollRule,
       requireConfirmationBeforeSave: params.updates.requireConfirmationBeforeSave,
       autoReceiveClientOnDriverPay: params.updates.autoReceiveClientOnDriverPay ?? true,
       defaultClientName: cleanDefaultClient,
+      agentCommissionByCategory:
+        params.updates.agentCommissionByCategory ??
+        store.settingsList[idx].agentCommissionByCategory ?? { ...DEFAULT_AGENT_COMMISSION_BY_CATEGORY },
       updatedAt: nowIso(),
     };
+    if (params.updates.defaultAgentId?.trim()) {
+      nextSettings.defaultAgentId = params.updates.defaultAgentId.trim();
+    } else {
+      delete nextSettings.defaultAgentId;
+    }
+    store.settingsList[idx] = nextSettings;
   }
 
   appendAuditEntry(store, {
@@ -2742,6 +3251,7 @@ export async function syncTeamAuthorizedUids(params: {
   user: AppSessionUser;
   teamUids: string[];
   drivers: Driver[];
+  agents?: Agent[];
   clients: Client[];
   categories: VehicleCategory[];
   pricingTables: PricingTableDoc[];
@@ -2749,6 +3259,7 @@ export async function syncTeamAuthorizedUids(params: {
   trips: Trip[];
   tolls: Toll[];
   payments: Payment[];
+  agentPayments?: AgentCommissionPayment[];
   clientInvoices: ClientInvoice[];
 }): Promise<number> {
   const uids = Array.from(new Set([params.user.uid, ...params.teamUids])).slice(0, 25);
@@ -2763,6 +3274,7 @@ export async function syncTeamAuthorizedUids(params: {
     });
 
   store.drivers = stampList(store.drivers);
+  store.agents = stampList(store.agents);
   store.clients = stampList(store.clients);
   store.categories = stampList(store.categories);
   store.pricingTables = stampList(store.pricingTables);
@@ -2770,6 +3282,7 @@ export async function syncTeamAuthorizedUids(params: {
   store.trips = stampList(store.trips);
   store.tolls = stampList(store.tolls);
   store.payments = stampList(store.payments);
+  store.agentPayments = stampList(store.agentPayments);
   store.clientInvoices = stampList(store.clientInvoices);
 
   appendAuditEntry(store, {
@@ -2825,6 +3338,8 @@ export async function resetWorkspaceForFreshStart(
   const fresh: WorkspaceSnapshot = {
     drivers: [],
     driverPii: {},
+    agents: [],
+    agentPii: {},
     clients: [],
     categories:
       currentStore.categories.length > 0
@@ -2875,6 +3390,7 @@ export async function resetWorkspaceForFreshStart(
     trips: [],
     tolls: [],
     payments: [],
+    agentPayments: [],
     clientInvoices: [],
     auditLogs: [],
     settingsList: [
@@ -2887,6 +3403,7 @@ export async function resetWorkspaceForFreshStart(
         requireConfirmationBeforeSave: true,
         autoReceiveClientOnDriverPay: true,
         defaultClientName: 'DHL',
+        agentCommissionByCategory: { ...DEFAULT_AGENT_COMMISSION_BY_CATEGORY },
         nextTripSeq: 1,
         createdAt: stamp,
         updatedAt: stamp,

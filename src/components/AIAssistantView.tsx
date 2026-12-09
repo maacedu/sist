@@ -18,6 +18,7 @@ import {
 import {
   calculateTripFinancials,
   formatBRL,
+  resolveDefaultAgentCommission,
   resolveTripBonus,
   type OfficialPricingConfig,
   type TollReimbursementStatus,
@@ -25,6 +26,7 @@ import {
 import { getLocalIsoDate } from '../lib/date';
 import { createTripWithTolls, deleteTripWithTollsAdmin, makeId } from '../lib/dataService';
 import type {
+  Agent,
   AppSessionUser,
   AppSettings,
   Client,
@@ -43,6 +45,7 @@ interface AIAssistantViewProps {
   user: AppSessionUser;
   authorizedUids: string[];
   drivers: Driver[];
+  agents?: Agent[];
   clients: Client[];
   categories: VehicleCategory[];
   trips: Trip[];
@@ -77,6 +80,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   user,
   authorizedUids,
   drivers,
+  agents = [],
   clients,
   categories,
   trips,
@@ -109,6 +113,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   const [simKm, setSimKm] = useState<number>(275);
   const [simDate, setSimDate] = useState<string>(() => getLocalIsoDate());
   const [simExtraPay, setSimExtraPay] = useState<number>(0);
+  const [simWithAgent, setSimWithAgent] = useState<boolean>(true);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<unknown>(null);
@@ -119,6 +124,18 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     () => drivers.filter((d) => d.status === 'ativo'),
     [drivers]
   );
+  const activeAgents = useMemo(
+    () => agents.filter((a) => a.status === 'ativo'),
+    [agents]
+  );
+  const defaultAgentForDraft = useMemo(() => {
+    if (settings?.defaultAgentId) {
+      const configured = activeAgents.find((a) => a.id === settings.defaultAgentId);
+      if (configured) return configured;
+    }
+    if (activeAgents.length === 1) return activeAgents[0];
+    return null;
+  }, [activeAgents, settings?.defaultAgentId]);
   const activeClients = useMemo(
     () => clients.filter((c) => c.status === 'ativo'),
     [clients]
@@ -159,6 +176,14 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manualDraftSignal]);
 
+  const simAgentCommission = useMemo(
+    () =>
+      simWithAgent
+        ? resolveDefaultAgentCommission(simCategory, settings?.agentCommissionByCategory)
+        : 0,
+    [simWithAgent, simCategory, settings?.agentCommissionByCategory]
+  );
+
   const simCalc = useMemo(
     () =>
       calculateTripFinancials({
@@ -166,9 +191,10 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         vehicleCategory: simCategory,
         tripDate: simDate,
         driverExtraPayment: simExtraPay,
+        agentCommissionAmount: simAgentCommission,
         pricingConfig,
       }),
-    [simKm, simCategory, simDate, simExtraPay, pricingConfig]
+    [simKm, simCategory, simDate, simExtraPay, simAgentCommission, pricingConfig]
   );
 
   const todaySummary = useMemo(() => {
@@ -264,16 +290,18 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
             };
           });
 
+          const parsedCategory =
+            (typeof t.vehicleCategory === 'string' && t.vehicleCategory) ||
+            matchedDriver?.defaultVehicleCategory ||
+            'VAN';
+
           return {
             draftId: makeId('draft'),
             driverMatchId: matchedDriver?.id ?? null,
             driverMatchedName: matchedDriver?.name ?? null,
             driverMentionedName: String(t.driverMentionedName || ''),
             needsDriverClarification: Boolean(t.needsDriverClarification) || !matchedDriver,
-            vehicleCategory:
-              (typeof t.vehicleCategory === 'string' && t.vehicleCategory) ||
-              matchedDriver?.defaultVehicleCategory ||
-              'VAN',
+            vehicleCategory: parsedCategory,
             vehiclePlate:
               (typeof t.vehiclePlate === 'string' && t.vehiclePlate) ||
               matchedDriver?.defaultPlate ||
@@ -281,6 +309,13 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
             needsVehicleClarification: Boolean(t.needsVehicleClarification),
             clientId: matchedClient?.id ?? '',
             clientName: matchedClient?.name ?? '',
+            agentId: defaultAgentForDraft?.id ?? '',
+            agentName: defaultAgentForDraft?.name ?? '',
+            agentCommissionAmount: resolveDefaultAgentCommission(
+              parsedCategory,
+              settings?.agentCommissionByCategory
+            ),
+            agentCommissionManual: false,
             km: Number(t.km || 0),
             tripDate:
               typeof t.tripDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.tripDate)
@@ -469,13 +504,15 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     kmValue = 100,
     categoryOverride?: string,
     extraPayOverride = 0,
-    tripDateOverride?: string
+    tripDateOverride?: string,
+    withAgentOverride = true
   ) => {
     const todayDate = tripDateOverride || getLocalIsoDate();
     const chosenCat = categoryOverride || driver?.defaultVehicleCategory || 'VAN';
     const matchingVehicle = driver?.vehicles.find(
       (v) => v.category.toUpperCase() === chosenCat.toUpperCase()
     );
+    const defAgent = defaultAgentForDraft;
     setDrafts((prev) => [
       ...prev,
       {
@@ -489,6 +526,12 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         needsVehicleClarification: Boolean(driver && driver.vehicles.length > 1 && !categoryOverride),
         clientId: '',
         clientName: '',
+        agentId: withAgentOverride ? defAgent?.id ?? '' : '__none__',
+        agentName: withAgentOverride ? defAgent?.name ?? '' : '',
+        agentCommissionAmount: withAgentOverride
+          ? resolveDefaultAgentCommission(chosenCat, settings?.agentCommissionByCategory)
+          : 0,
+        agentCommissionManual: false,
         km: kmValue,
         tripDate: todayDate,
         tolls: [],
@@ -524,6 +567,12 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     }
 
     const client = activeClients.find((c) => c.id === draft.clientId) ?? null;
+    const agent =
+      draft.agentId && draft.agentId !== '__none__'
+        ? activeAgents.find((a) => a.id === draft.agentId) ?? null
+        : null;
+    const agentComm =
+      draft.agentId === '__none__' ? 0 : Math.max(0, Number(draft.agentCommissionAmount ?? 0));
 
     setSavingId(draft.draftId);
     setErrorMsg(null);
@@ -544,6 +593,8 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         vehicleCategory: draft.vehicleCategory,
         vehiclePlate: draft.vehiclePlate,
         client,
+        agent,
+        agentCommissionAmount: agentComm,
         km: draft.km,
         tripDate: draft.tripDate,
         tolls: draft.tolls,
@@ -603,6 +654,12 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         const driver = activeDrivers.find((d) => d.id === draft.driverMatchId);
         if (!driver) continue;
         const client = activeClients.find((c) => c.id === draft.clientId) ?? null;
+        const agent =
+          draft.agentId && draft.agentId !== '__none__'
+            ? activeAgents.find((a) => a.id === draft.agentId) ?? null
+            : null;
+        const agentComm =
+          draft.agentId === '__none__' ? 0 : Math.max(0, Number(draft.agentCommissionAmount ?? 0));
         const customOverride = draft.useCustomNegotiated
           ? {
               clientBilling: Number(draft.customClientBilling || 0),
@@ -618,6 +675,8 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
           vehicleCategory: draft.vehicleCategory,
           vehiclePlate: draft.vehiclePlate,
           client,
+          agent,
+          agentCommissionAmount: agentComm,
           km: draft.km,
           tripDate: draft.tripDate,
           tolls: draft.tolls,
@@ -782,6 +841,15 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     className="ios-input mt-1 w-32 bg-white py-2 font-mono text-xs font-semibold dark:bg-[#1C1C1E]"
                   />
                 </div>
+                <label className="inline-flex cursor-pointer items-center gap-2 pb-2 text-xs font-semibold text-[#1D1D1F] dark:text-white">
+                  <input
+                    type="checkbox"
+                    checked={simWithAgent}
+                    onChange={(e) => setSimWithAgent(e.target.checked)}
+                    className="h-4 w-4 accent-[#007AFF]"
+                  />
+                  Comissão Agenc. ({formatBRL(resolveDefaultAgentCommission(simCategory, settings?.agentCommissionByCategory))})
+                </label>
               </div>
 
               {simCalc.outOfRange ? (
@@ -820,18 +888,28 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                       </p>
                     )}
                   </div>
+                  {simWithAgent && (
+                    <div>
+                      <span className="text-[#636366] dark:text-[#AEAEB2]">Agenciador</span>
+                      <p className="font-mono text-sm font-bold text-[#B45309] dark:text-[#FF9F0A]">
+                        -{formatBRL(simCalc.agentCommissionAmount)}
+                      </p>
+                    </div>
+                  )}
                   <div>
-                    <span className="text-[#636366] dark:text-[#AEAEB2]">Lucro Bruto</span>
+                    <span className="text-[#636366] dark:text-[#AEAEB2]">
+                      {simWithAgent ? 'Resultado Líquido' : 'Lucro Bruto'}
+                    </span>
                     <p
                       className={`font-mono text-sm font-bold ${
-                        simCalc.grossProfit > 0
+                        simCalc.netResult > 0
                           ? 'text-[#15803D] dark:text-[#30D158]'
-                          : simCalc.grossProfit < 0
+                          : simCalc.netResult < 0
                           ? 'text-[#D92D20] dark:text-[#FF453A]'
                           : 'text-[#B45309] dark:text-[#FF9F0A]'
                       }`}
                     >
-                      {formatBRL(simCalc.grossProfit)}
+                      {formatBRL(simCalc.netResult)}
                     </p>
                   </div>
                   {canEdit && (
@@ -843,7 +921,8 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                           simKm,
                           simCategory,
                           simExtraPay,
-                          simDate
+                          simDate,
+                          simWithAgent
                         )
                       }
                       className="ios-btn-primary"
@@ -1092,6 +1171,19 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   aggregatePayment: Number(draft.customAggregatePayment || 0),
                 }
               : null;
+            const draftAgentComm =
+              draft.agentId === '__none__'
+                ? 0
+                : Math.max(
+                    0,
+                    Number(
+                      draft.agentCommissionAmount ??
+                        resolveDefaultAgentCommission(
+                          draft.vehicleCategory,
+                          settings?.agentCommissionByCategory
+                        )
+                    )
+                  );
             const calc = calculateTripFinancials({
               km: draft.km,
               vehicleCategory: draft.vehicleCategory,
@@ -1103,6 +1195,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
               })),
               companyExpenses: draft.companyExpenses,
               driverExtraPayment: draft.driverExtraPayment ?? 0,
+              agentCommissionAmount: draftAgentComm,
               bonusOverride: draft.bonusDisabled ? null : undefined,
               pricingConfig,
               customOverride,
@@ -1252,19 +1345,29 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                       value={draft.driverMatchId ?? ''}
                       onChange={(e) => {
                         const drv = activeDrivers.find((d) => d.id === e.target.value);
-                        updateDraft(draft.draftId, (cur) => ({
-                          ...cur,
-                          driverMatchId: drv?.id ?? null,
-                          driverMatchedName: drv?.name ?? null,
-                          needsDriverClarification: !drv,
-                          vehicleCategory: drv?.defaultVehicleCategory ?? cur.vehicleCategory,
-                          vehiclePlate: drv?.defaultPlate ?? '',
-                          needsVehicleClarification: (drv?.vehicles.length ?? 0) > 1,
-                          ambiguityReason:
-                            (drv?.vehicles.length ?? 0) > 1
-                              ? `${drv?.name} possui ${drv?.vehicles.length} veículos. Confirme qual foi usado.`
-                              : null,
-                        }));
+                        updateDraft(draft.draftId, (cur) => {
+                          const nextCat = drv?.defaultVehicleCategory ?? cur.vehicleCategory;
+                          return {
+                            ...cur,
+                            driverMatchId: drv?.id ?? null,
+                            driverMatchedName: drv?.name ?? null,
+                            needsDriverClarification: !drv,
+                            vehicleCategory: nextCat,
+                            vehiclePlate: drv?.defaultPlate ?? '',
+                            needsVehicleClarification: (drv?.vehicles.length ?? 0) > 1,
+                            agentCommissionAmount:
+                              !cur.agentCommissionManual && cur.agentId !== '__none__'
+                                ? resolveDefaultAgentCommission(
+                                    nextCat,
+                                    settings?.agentCommissionByCategory
+                                  )
+                                : cur.agentCommissionAmount,
+                            ambiguityReason:
+                              (drv?.vehicles.length ?? 0) > 1
+                                ? `${drv?.name} possui ${drv?.vehicles.length} veículos. Confirme qual foi usado.`
+                                : null,
+                          };
+                        });
                       }}
                       className="ios-input mt-1.5 w-full py-2"
                     >
@@ -1292,6 +1395,13 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                             vehiclePlate: plate,
                             needsVehicleClarification: false,
                             ambiguityReason: null,
+                            agentCommissionAmount:
+                              !cur.agentCommissionManual && cur.agentId !== '__none__'
+                                ? resolveDefaultAgentCommission(
+                                    cat,
+                                    settings?.agentCommissionByCategory
+                                  )
+                                : cur.agentCommissionAmount,
                           }));
                         }}
                         className="ios-input mt-1.5 w-full py-2"
@@ -1415,7 +1525,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                 )}
 
                 {/* Official Cross-Table Financial Breakdown */}
-                <div className="mt-5 grid grid-cols-2 gap-4 rounded-[16px] bg-[#F2F2F7]/85 p-4 sm:grid-cols-3 lg:grid-cols-7 dark:bg-[#2C2C2E]/80">
+                <div className="mt-5 grid grid-cols-2 gap-4 rounded-[16px] bg-[#F2F2F7]/85 p-4 sm:grid-cols-4 lg:grid-cols-8 dark:bg-[#2C2C2E]/80">
                   <div>
                     <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
                       Faixa Cliente ({calc.clientBracketLabel})
@@ -1483,6 +1593,59 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                       }`}
                     >
                       {formatBRL(calc.grossProfit)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
+                      Agenciador (Comissão)
+                    </p>
+                    <select
+                      value={draft.agentId ?? ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const matchedAgent = activeAgents.find((a) => a.id === val);
+                        updateDraft(draft.draftId, (cur) => ({
+                          ...cur,
+                          agentId: val,
+                          agentName: matchedAgent?.name ?? '',
+                          agentCommissionAmount:
+                            val === '__none__'
+                              ? 0
+                              : cur.agentCommissionManual
+                              ? cur.agentCommissionAmount
+                              : resolveDefaultAgentCommission(
+                                  cur.vehicleCategory,
+                                  settings?.agentCommissionByCategory
+                                ),
+                        }));
+                      }}
+                      className="ios-input mt-0.5 w-full bg-white py-1 text-[11px] dark:bg-[#1C1C1E]"
+                    >
+                      <option value="">Comissão avulsa</option>
+                      <option value="__none__">Sem agenciador (R$ 0)</option>
+                      {activeAgents.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      disabled={draft.agentId === '__none__'}
+                      value={draftAgentComm}
+                      onChange={(e) =>
+                        updateDraft(draft.draftId, (cur) => ({
+                          ...cur,
+                          agentCommissionAmount: Math.max(0, Number(e.target.value) || 0),
+                          agentCommissionManual: true,
+                        }))
+                      }
+                      className="ios-input mt-1 w-28 bg-white py-1 font-mono text-xs font-semibold disabled:opacity-50 dark:bg-[#1C1C1E]"
+                    />
+                    <p className="mt-0.5 text-[10px] text-[#636366] dark:text-[#AEAEB2]">
+                      Abate do lucro
                     </p>
                   </div>
                   <div>
@@ -1848,7 +2011,12 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                       {formatBRL(trip.tollsTotal)}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs font-semibold text-[#007AFF] dark:text-[#0A84FF]">
-                      {formatBRL(trip.netResult)}
+                      <span>{formatBRL(trip.netResult)}</span>
+                      {(trip.agentCommissionAmount ?? 0) > 0 && (
+                        <span className="block text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
+                          -{formatBRL(trip.agentCommissionAmount ?? 0)} agenc.
+                        </span>
+                      )}
                     </td>
                     <td className="px-6 py-3 text-right">
                       <div className="inline-flex items-center gap-1">

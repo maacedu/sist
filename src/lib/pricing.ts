@@ -90,6 +90,13 @@ export const OFFICIAL_PRICING_CONFIG: OfficialPricingConfig = {
   clientBrackets: OFFICIAL_CLIENT_BRACKETS,
 };
 
+export const DEFAULT_AGENT_COMMISSION_BY_CATEGORY: Record<string, number> = {
+  VAN: 5,
+  HR: 5,
+  VUC: 10,
+  'MÉDIO 3/4': 10,
+};
+
 export interface TollSummaryItem {
   amount: number;
   reimbursementStatus: TollReimbursementStatus;
@@ -117,6 +124,7 @@ export interface TripCalculationResult {
   tollsAdvancedByDriver: number;
   tollsSeparateSettlement: number;
   companyExpenses: number;
+  agentCommissionAmount: number;
   netResult: number;
   pricingSnapshot: {
     tableVersion: number;
@@ -154,6 +162,22 @@ export function findBracketForKm(brackets: PricingBracket[], km: number): Pricin
 export function roundCurrency(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+export function resolveDefaultAgentCommission(
+  vehicleCategory: string,
+  customRates?: Record<string, number>
+): number {
+  const cat = normalizeCategoryKey(vehicleCategory);
+  if (customRates) {
+    for (const [k, val] of Object.entries(customRates)) {
+      if (normalizeCategoryKey(k) === cat && Number.isFinite(Number(val))) {
+        return Math.max(0, roundCurrency(Number(val)));
+      }
+    }
+  }
+  const fallback = DEFAULT_AGENT_COMMISSION_BY_CATEGORY[cat] ?? 0;
+  return Math.max(0, roundCurrency(fallback));
 }
 
 export function resolveTripBonus(params: {
@@ -203,6 +227,7 @@ export function calculateTripFinancials(params: {
   tolls?: TollSummaryItem[];
   companyExpenses?: number;
   driverExtraPayment?: number;
+  agentCommissionAmount?: number;
   bonusOverride?: { clientBonusAmount: number; driverBonusAmount: number; label?: string } | null;
   pricingConfig?: OfficialPricingConfig;
   customOverride?: { clientBilling: number; aggregatePayment: number } | null;
@@ -214,6 +239,11 @@ export function calculateTripFinancials(params: {
   const companyExpenses = Math.max(0, Number.isFinite(rawExpenses) ? roundCurrency(rawExpenses) : 0);
   const rawExtraPay = Number(params.driverExtraPayment ?? 0);
   const driverExtraPayment = Math.max(0, Number.isFinite(rawExtraPay) ? roundCurrency(rawExtraPay) : 0);
+  const rawAgentComm = Number(params.agentCommissionAmount ?? 0);
+  const agentCommissionAmount = Math.max(
+    0,
+    Number.isFinite(rawAgentComm) ? roundCurrency(rawAgentComm) : 0
+  );
 
   const clientBracket = findBracketForKm(config.clientBrackets, km);
   const aggregateBracket = findBracketForKm(config.aggregateBrackets, km);
@@ -302,9 +332,11 @@ export function calculateTripFinancials(params: {
   tollsSeparateSettlement = roundCurrency(tollsSeparateSettlement);
 
   // Regra Seção 7:
-  // Resultado após despesas = lucro bruto - despesas que efetivamente pertencem à empresa
+  // Resultado após despesas = lucro bruto - despesas empresa - comissão do agenciador
   // (Pedágio pago pela empresa reduz o resultado; pedágio reembolsado pelo cliente ou acerto separado não reduz duas vezes)
-  const netResult = roundCurrency(grossProfit - tollsPaidByCompany - companyExpenses);
+  const netResult = roundCurrency(
+    grossProfit - tollsPaidByCompany - companyExpenses - agentCommissionAmount
+  );
 
   const maxConfiguredKm = Math.max(
     500,
@@ -353,6 +385,7 @@ export function calculateTripFinancials(params: {
     tollsAdvancedByDriver,
     tollsSeparateSettlement,
     companyExpenses,
+    agentCommissionAmount,
     netResult,
     pricingSnapshot: {
       tableVersion: config.version,

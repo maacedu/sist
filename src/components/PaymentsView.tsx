@@ -5,9 +5,9 @@ import {
   Eye,
   FileDown,
   MessageCircle,
-  RotateCcw,
   Search,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import { getLocalIsoDate } from '../lib/date';
 import { formatBRL } from '../lib/pricing';
@@ -228,10 +228,12 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     setReversingId(p.id);
     try {
       await reverseDriverPayment({ user, authorizedUids, payment: p });
-      onNotify(`Pagamento para ${p.driverName} estornado. As viagens voltaram para Pendente.`);
+      onNotify(
+        `Pagamento para ${p.driverName} estornado e excluído. As viagens voltaram para Pendente.`
+      );
       setConfirmReverseId(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao estornar pagamento.');
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao estornar e excluir pagamento.');
     } finally {
       setReversingId(null);
     }
@@ -733,7 +735,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             Histórico de Pagamentos Realizados
           </h3>
         </div>
-        {payments.length === 0 ? (
+        {payments.filter((p) => p.status !== 'estornado').length === 0 ? (
           <p className="px-6 py-8 text-center text-xs text-[#8E8E93]">
             Nenhum pagamento liquidado ainda.
           </p>
@@ -755,7 +757,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
-                {payments.map((p) => (
+                {payments
+                  .filter((p) => p.status !== 'estornado')
+                  .map((p) => (
                   <tr
                     key={p.id}
                     className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
@@ -774,15 +778,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                       {formatBRL(p.totalPaid)}
                     </td>
                     <td className="px-3 py-3 text-xs font-semibold">
-                      <span
-                        className={
-                          p.status === 'confirmado'
-                            ? 'text-[#15803D] dark:text-[#30D158]'
-                            : 'text-[#D92D20] dark:text-[#FF453A]'
-                        }
-                      >
-                        {p.status === 'confirmado' ? 'Confirmado' : 'Estornado'}
-                      </span>
+                      <span className="text-[#15803D] dark:text-[#30D158]">Confirmado</span>
                     </td>
                     <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
                       {p.receiptRef || '—'}
@@ -820,7 +816,6 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                           <FileDown className="h-3.5 w-3.5" />
                         </button>
                         {isAdmin &&
-                          p.status === 'confirmado' &&
                           (confirmReverseId === p.id ? (
                             <div className="inline-flex items-center gap-1">
                               <button
@@ -829,7 +824,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                                 onClick={() => handleReversePayment(p)}
                                 className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
                               >
-                                {reversingId === p.id ? '...' : 'Estornar'}
+                                {reversingId === p.id ? '...' : 'Estornar e Excluir'}
                               </button>
                               <button
                                 type="button"
@@ -844,9 +839,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                               type="button"
                               onClick={() => setConfirmReverseId(p.id)}
                               className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
-                              title="Estornar pagamento"
+                              title="Estornar e excluir pagamento"
                             >
-                              <RotateCcw className="h-3.5 w-3.5" />
+                              <Trash2 className="h-3.5 w-3.5" />
                             </button>
                           ))}
                       </div>
