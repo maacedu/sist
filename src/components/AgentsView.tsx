@@ -59,6 +59,7 @@ interface AgentsViewProps {
   canEdit: boolean;
   isAdmin: boolean;
   openModalSignal?: number;
+  selectAgentRequest?: { agentId: string; nonce: number } | null;
   onNotify: (msg: string) => void;
 }
 
@@ -72,10 +73,14 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
   canEdit,
   isAdmin,
   openModalSignal,
+  selectAgentRequest,
   onNotify,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ativo' | 'inativo'>('ativo');
+  const [stmtStatusFilter, setStmtStatusFilter] = useState<'all' | 'pendente' | 'pago'>('all');
+  const [stmtDateFrom, setStmtDateFrom] = useState('');
+  const [stmtDateTo, setStmtDateTo] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
   const [revealedPII, setRevealedPII] = useState<Record<string, AgentPrivatePII>>({});
@@ -121,6 +126,14 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openModalSignal]);
+
+  useEffect(() => {
+    if (!selectAgentRequest?.agentId) return;
+    if (agents.some((a) => a.id === selectAgentRequest.agentId)) {
+      setSelectedAgentId(selectAgentRequest.agentId);
+      setSelectedTripIds(new Set());
+    }
+  }, [selectAgentRequest, agents]);
 
   useEscapeKey(modalOpen, () => {
     if (!saving) setModalOpen(false);
@@ -446,12 +459,29 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
   };
 
   const handleExportAgentStatementPDF = (agent: Agent) => {
-    const agentTrips = activeTripsWithCommission.filter((t) => t.agentId === agent.id);
+    const agentTrips = activeTripsWithCommission.filter((t) => {
+      if (t.agentId !== agent.id) return false;
+      const isPaid = t.agentCommissionStatus === 'pago';
+      if (stmtStatusFilter === 'pendente' && isPaid) return false;
+      if (stmtStatusFilter === 'pago' && !isPaid) return false;
+      if (stmtDateFrom && t.tripDate < stmtDateFrom) return false;
+      if (stmtDateTo && t.tripDate > stmtDateTo) return false;
+      return true;
+    });
+
+    const filterParts: string[] = [];
+    if (stmtStatusFilter === 'pendente') filterParts.push('Somente Pendentes');
+    else if (stmtStatusFilter === 'pago') filterParts.push('Somente Pagas');
+    if (stmtDateFrom && stmtDateTo) filterParts.push(`${stmtDateFrom} a ${stmtDateTo}`);
+    else if (stmtDateFrom) filterParts.push(`A partir de ${stmtDateFrom}`);
+    else if (stmtDateTo) filterParts.push(`Até ${stmtDateTo}`);
+    const filterNote = filterParts.length > 0 ? ` · Filtro: ${filterParts.join(' · ')}` : '';
+
     exportReportToPDF({
       title: `Extrato de Comissões — Agenciador ${agent.name}`,
       subtitle: `CPF: ${revealedPII[agent.id]?.cpf || agent.cpfMasked || 'N/I'} · Tel: ${
         revealedPII[agent.id]?.phone || agent.phonePreview || 'N/I'
-      }`,
+      }${filterNote}`,
       filename: `comissoes_agenciador_${agent.name.toLowerCase().replace(/\s+/g, '_')}`,
       headers: ['Viagem', 'Data', 'Motorista', 'Categoria', 'KM', 'Comissão', 'Status'],
       rows: agentTrips.map((t) => [
@@ -695,6 +725,51 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-black/[0.06] pt-3 text-xs dark:border-white/[0.08]">
+          <span className="font-semibold text-[#636366] whitespace-nowrap dark:text-[#AEAEB2]">
+            Filtro do Extrato PDF:
+          </span>
+          <select
+            value={stmtStatusFilter}
+            onChange={(e) => setStmtStatusFilter(e.target.value as 'all' | 'pendente' | 'pago')}
+            className="ios-input py-1.5 text-xs"
+            aria-label="Status do extrato PDF"
+          >
+            <option value="all">Todas as rotas</option>
+            <option value="pendente">Somente Pendentes</option>
+            <option value="pago">Somente Pagas</option>
+          </select>
+          <input
+            type="date"
+            value={stmtDateFrom}
+            onChange={(e) => setStmtDateFrom(e.target.value)}
+            className="ios-input py-1.5 font-mono text-xs"
+            title="Extrato PDF: Data inicial"
+            aria-label="Data inicial do extrato PDF"
+          />
+          <input
+            type="date"
+            value={stmtDateTo}
+            onChange={(e) => setStmtDateTo(e.target.value)}
+            className="ios-input py-1.5 font-mono text-xs"
+            title="Extrato PDF: Data final"
+            aria-label="Data final do extrato PDF"
+          />
+          {(stmtStatusFilter !== 'all' || stmtDateFrom || stmtDateTo) && (
+            <button
+              type="button"
+              onClick={() => {
+                setStmtStatusFilter('all');
+                setStmtDateFrom('');
+                setStmtDateTo('');
+              }}
+              className="ios-btn-secondary px-2.5 py-1.5 text-xs"
+            >
+              Limpar PDF
+            </button>
+          )}
         </div>
       </div>
 
@@ -1031,8 +1106,46 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                 </span>
               </div>
 
-              <div className="max-h-64 overflow-y-auto rounded-[14px] bg-[#F2F2F7] dark:bg-[#2C2C2E]">
-                <table className="w-full text-left text-xs">
+              <div className="max-h-72 overflow-y-auto rounded-[14px] bg-[#F2F2F7] dark:bg-[#2C2C2E]">
+                {/* Mobile Pending Agent Commission Cards */}
+                <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+                  {pendingTripsForAgent.map((t) => (
+                    <div
+                      key={t.id}
+                      onClick={() => toggleTrip(t.id)}
+                      className="flex items-start justify-between gap-3 p-3.5 text-xs"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selectedTripIds.has(t.id)}
+                          onChange={() => toggleTrip(t.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="mt-0.5 h-4 w-4 accent-[#007AFF]"
+                        />
+                        <div>
+                          <p className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                            {t.tripNumber} · {t.tripDate}
+                            {!t.agentId && (
+                              <span className="ml-1.5 text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
+                                (avulsa)
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-[#636366] dark:text-[#AEAEB2]">
+                            {t.driverName} · {t.vehicleCategory} · {t.km} km
+                          </p>
+                        </div>
+                      </div>
+                      <span className="font-mono font-bold text-[#B45309] dark:text-[#FF9F0A]">
+                        {formatBRL(Number(t.agentCommissionAmount ?? 0))}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Desktop Pending Agent Commission Table */}
+                <table className="hidden w-full text-left text-xs md:table">
                   <thead>
                     <tr className="border-b border-black/[0.06] text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
                       <th className="px-3 py-2.5">Sel.</th>
@@ -1208,47 +1321,37 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
             Nenhum pagamento de comissão ao agenciador registrado ainda.
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
-                  <th className="px-5 py-3">Data</th>
-                  <th className="px-3 py-3">Agenciador</th>
-                  <th className="px-3 py-3">Forma</th>
-                  <th className="px-3 py-3 text-right">Rotas</th>
-                  <th className="px-3 py-3 text-right">Comissões</th>
-                  <th className="px-3 py-3 text-right">Total Pago</th>
-                  <th className="px-3 py-3">Status</th>
-                  <th className="px-3 py-3">Comprovante</th>
-                  <th className="px-5 py-3 text-right">Ações</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
-                {agentPayments
-                  .filter((p) => p.status !== 'estornado')
-                  .map((p) => (
-                  <tr
-                    key={p.id}
-                    className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-                  >
-                    <td className="px-5 py-3 font-mono text-xs">{p.paymentDate}</td>
-                    <td className="px-3 py-3 font-medium">{p.agentName}</td>
-                    <td className="px-3 py-3 text-xs">{p.paymentMethod}</td>
-                    <td className="px-3 py-3 text-right font-mono text-xs">{p.tripIds.length}</td>
-                    <td className="px-3 py-3 text-right font-mono text-xs">
-                      {formatBRL(p.commissionsAmount)}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
-                      {formatBRL(p.totalPaid)}
-                    </td>
-                    <td className="px-3 py-3 text-xs font-semibold">
-                      <span className="text-[#15803D] dark:text-[#30D158]">Confirmado</span>
-                    </td>
-                    <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {p.receiptRef || '—'}
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <div className="inline-flex items-center gap-1.5">
+          <>
+            {/* Mobile Agent Payment History Cards */}
+            <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+              {agentPayments
+                .filter((p) => p.status !== 'estornado')
+                .map((p) => (
+                  <div key={p.id} className="space-y-2.5 p-4 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="font-mono text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                          {p.paymentDate} · {p.paymentMethod} · {p.tripIds.length} rota(s)
+                        </p>
+                        <p className="mt-0.5 text-sm font-bold text-[#1D1D1F] dark:text-white">
+                          {p.agentName}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <p className="font-mono text-sm font-bold text-[#15803D] dark:text-[#30D158]">
+                          {formatBRL(p.totalPaid)}
+                        </p>
+                        <span className="text-[11px] font-semibold text-[#15803D] dark:text-[#30D158]">
+                          Confirmado
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                      <span className="font-mono">
+                        Comissões: {formatBRL(p.commissionsAmount)}
+                        {p.receiptRef ? ` · Ref: ${p.receiptRef}` : ''}
+                      </span>
+                      <div className="flex items-center gap-1.5">
                         <a
                           href={buildWhatsAppUrl(
                             buildAgentCommissionReceiptMessage({
@@ -1266,18 +1369,18 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                             });
                             void copyMessageSilently(msg, `Comprovante de ${p.agentName}`);
                           }}
-                          className="rounded-lg p-1.5 text-[#15803D] hover:bg-[#15803D]/10 dark:text-[#30D158] dark:hover:bg-[#30D158]/15"
-                          title="Enviar comprovante por WhatsApp"
+                          className="ios-btn-secondary px-2.5 py-1 text-[11px] text-[#15803D] dark:text-[#30D158]"
                         >
                           <MessageCircle className="h-3.5 w-3.5" />
+                          WhatsApp
                         </a>
                         <button
                           type="button"
                           onClick={() => handleExportSinglePaymentReceipt(p)}
-                          className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
-                          title="Baixar recibo em PDF"
+                          className="ios-btn-secondary px-2.5 py-1 text-[11px]"
                         >
                           <FileDown className="h-3.5 w-3.5" />
+                          PDF
                         </button>
                         {isAdmin &&
                           (confirmReverseId === p.id ? (
@@ -1288,7 +1391,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                                 onClick={() => handleReverse(p)}
                                 className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
                               >
-                                {reversingId === p.id ? '...' : 'Estornar e Excluir'}
+                                {reversingId === p.id ? '...' : 'Confirmar'}
                               </button>
                               <button
                                 type="button"
@@ -1302,19 +1405,129 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                             <button
                               type="button"
                               onClick={() => setConfirmReverseId(p.id)}
-                              className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                              className="ios-btn-secondary px-2 py-1 text-[11px] text-[#D92D20] dark:text-[#FF453A]"
                               title="Estornar e excluir pagamento"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
                           ))}
                       </div>
-                    </td>
-                  </tr>
+                    </div>
+                  </div>
                 ))}
-              </tbody>
-            </table>
-          </div>
+            </div>
+
+            {/* Desktop Agent Payment History Table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                    <th className="px-5 py-3">Data</th>
+                    <th className="px-3 py-3">Agenciador</th>
+                    <th className="px-3 py-3">Forma</th>
+                    <th className="px-3 py-3 text-right">Rotas</th>
+                    <th className="px-3 py-3 text-right">Comissões</th>
+                    <th className="px-3 py-3 text-right">Total Pago</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-3 py-3">Comprovante</th>
+                    <th className="px-5 py-3 text-right">Ações</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                  {agentPayments
+                    .filter((p) => p.status !== 'estornado')
+                    .map((p) => (
+                      <tr
+                        key={p.id}
+                        className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                      >
+                        <td className="px-5 py-3 font-mono text-xs">{p.paymentDate}</td>
+                        <td className="px-3 py-3 font-medium">{p.agentName}</td>
+                        <td className="px-3 py-3 text-xs">{p.paymentMethod}</td>
+                        <td className="px-3 py-3 text-right font-mono text-xs">
+                          {p.tripIds.length}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono text-xs">
+                          {formatBRL(p.commissionsAmount)}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
+                          {formatBRL(p.totalPaid)}
+                        </td>
+                        <td className="px-3 py-3 text-xs font-semibold">
+                          <span className="text-[#15803D] dark:text-[#30D158]">Confirmado</span>
+                        </td>
+                        <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                          {p.receiptRef || '—'}
+                        </td>
+                        <td className="px-5 py-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <a
+                              href={buildWhatsAppUrl(
+                                buildAgentCommissionReceiptMessage({
+                                  payment: p,
+                                  linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
+                                }),
+                                revealedPII[p.agentId]?.phone
+                              )}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => {
+                                const msg = buildAgentCommissionReceiptMessage({
+                                  payment: p,
+                                  linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
+                                });
+                                void copyMessageSilently(msg, `Comprovante de ${p.agentName}`);
+                              }}
+                              className="rounded-lg p-1.5 text-[#15803D] hover:bg-[#15803D]/10 dark:text-[#30D158] dark:hover:bg-[#30D158]/15"
+                              title="Enviar comprovante por WhatsApp"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => handleExportSinglePaymentReceipt(p)}
+                              className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
+                              title="Baixar recibo em PDF"
+                            >
+                              <FileDown className="h-3.5 w-3.5" />
+                            </button>
+                            {isAdmin &&
+                              (confirmReverseId === p.id ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={reversingId === p.id}
+                                    onClick={() => handleReverse(p)}
+                                    className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                                  >
+                                    {reversingId === p.id ? '...' : 'Estornar e Excluir'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmReverseId(null)}
+                                    className="ios-btn-secondary px-2 py-1 text-[11px]"
+                                  >
+                                    Não
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmReverseId(p.id)}
+                                  className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                                  title="Estornar e excluir pagamento"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              ))}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
 

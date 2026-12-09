@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import { formatBRL } from '../lib/pricing';
-import type { Driver, Trip } from '../types';
+import type { Agent, Client, ClientInvoice, Driver, Trip } from '../types';
 
 export type PaletteModule =
   | 'assistente'
@@ -36,12 +36,18 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   drivers: Driver[];
+  agents?: Agent[];
+  clients?: Client[];
+  invoices?: ClientInvoice[];
   trips: Trip[];
   canEdit: boolean;
   onNavigate: (module: PaletteModule) => void;
   onLaunchDriverTrip: (driverId: string) => void;
+  onViewTrip?: (tripId: string) => void;
+  onSelectAgent?: (agentId: string) => void;
   onNewManualTrip: () => void;
   onNewDriver: () => void;
+  onNewAgent?: () => void;
 }
 
 interface PaletteItem {
@@ -57,12 +63,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
   drivers,
+  agents = [],
+  clients = [],
+  invoices = [],
   trips,
   canEdit,
   onNavigate,
   onLaunchDriverTrip,
+  onViewTrip,
+  onSelectAgent,
   onNewManualTrip,
   onNewDriver,
+  onNewAgent,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
@@ -107,6 +119,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           },
         }
       );
+
+      if (onNewAgent) {
+        list.push({
+          id: 'act_agent',
+          label: 'Cadastrar Novo Agenciador',
+          subtitle: 'Registrar agenciador com CPF, telefone e PIX',
+          group: 'Ações Rápidas',
+          icon: Briefcase,
+          onSelect: () => {
+            onNewAgent();
+            onClose();
+          },
+        });
+      }
     }
 
     const navDefs: Array<{
@@ -215,13 +241,83 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         }
       }
 
-      for (const t of trips.slice(0, 80)) {
+      for (const a of agents) {
+        if (
+          a.name.toLowerCase().includes(q) ||
+          (a.cpfMasked ?? '').toLowerCase().includes(q) ||
+          (a.phonePreview ?? '').toLowerCase().includes(q)
+        ) {
+          list.push({
+            id: `agt_${a.id}`,
+            label: a.name,
+            subtitle: `${a.status === 'ativo' ? 'Ativo' : 'Inativo'} · Abrir fechamento de comissão`,
+            group: 'Agenciadores',
+            icon: Briefcase,
+            onSelect: () => {
+              if (onSelectAgent) onSelectAgent(a.id);
+              else onNavigate('agenciadores');
+              onClose();
+            },
+          });
+        }
+      }
+
+      let matchedInvoices = 0;
+      for (const inv of invoices) {
+        if (matchedInvoices >= 8) break;
+        if (
+          inv.invoiceNumber.toLowerCase().includes(q) ||
+          inv.clientName.toLowerCase().includes(q) ||
+          inv.issueDate.includes(q)
+        ) {
+          matchedInvoices += 1;
+          list.push({
+            id: `inv_${inv.id}`,
+            label: `${inv.invoiceNumber} — ${inv.clientName}`,
+            subtitle: `Venc. ${inv.dueDate} · ${formatBRL(inv.totalBilled)} (${inv.status === 'recebida' ? 'Recebida' : inv.status === 'aberta' ? 'Em aberto' : 'Cancelada'})`,
+            group: 'Faturas',
+            icon: Wallet,
+            onSelect: () => {
+              onNavigate('receber');
+              onClose();
+            },
+          });
+        }
+      }
+
+      for (const c of clients) {
+        if (
+          c.name.toLowerCase().includes(q) ||
+          (c.document ?? '').toLowerCase().includes(q) ||
+          (c.contactName ?? '').toLowerCase().includes(q)
+        ) {
+          list.push({
+            id: `cli_${c.id}`,
+            label: c.name,
+            subtitle: c.document
+              ? `Doc. ${c.document} · Ver em A Receber`
+              : 'Ver faturamento em A Receber',
+            group: 'Clientes',
+            icon: Wallet,
+            onSelect: () => {
+              onNavigate('receber');
+              onClose();
+            },
+          });
+        }
+      }
+
+      let matchedTrips = 0;
+      for (const t of trips) {
+        if (matchedTrips >= 10) break;
         if (
           t.tripNumber.toLowerCase().includes(q) ||
           t.driverName.toLowerCase().includes(q) ||
           t.vehiclePlate.toLowerCase().includes(q) ||
-          (t.clientName ?? '').toLowerCase().includes(q)
+          (t.clientName ?? '').toLowerCase().includes(q) ||
+          (t.agentName ?? '').toLowerCase().includes(q)
         ) {
+          matchedTrips += 1;
           list.push({
             id: `trp_${t.id}`,
             label: `${t.tripNumber} — ${t.driverName} (${t.km} km)`,
@@ -229,7 +325,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             group: 'Viagens',
             icon: ClipboardList,
             onSelect: () => {
-              onNavigate('viagens');
+              if (onViewTrip) onViewTrip(t.id);
+              else onNavigate('viagens');
               onClose();
             },
           });
@@ -241,6 +338,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     return list.filter(
       (item) =>
         item.group === 'Motoristas' ||
+        item.group === 'Agenciadores' ||
+        item.group === 'Faturas' ||
+        item.group === 'Clientes' ||
         item.group === 'Viagens' ||
         item.label.toLowerCase().includes(q) ||
         item.subtitle.toLowerCase().includes(q)
@@ -248,12 +348,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [
     query,
     drivers,
+    agents,
+    clients,
+    invoices,
     trips,
     canEdit,
     onNavigate,
     onLaunchDriverTrip,
+    onViewTrip,
+    onSelectAgent,
     onNewManualTrip,
     onNewDriver,
+    onNewAgent,
     onClose,
   ]);
 
@@ -298,7 +404,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Spotlight: módulo, motorista, placa ou viagem (ELN-...)..."
+            placeholder="Spotlight: módulo, motorista, agenciador, fatura ou viagem (ELN-...)..."
             className="w-full bg-transparent text-[15px] text-[#1D1D1F] placeholder:text-[#8E8E93] focus:outline-none dark:text-white"
           />
           <button

@@ -29,6 +29,7 @@ interface TripsViewProps {
   canEdit: boolean;
   isAdmin: boolean;
   editTripRequest?: { tripId: string; nonce: number } | null;
+  viewTripRequest?: { tripId: string; nonce: number } | null;
   onDuplicateTrip?: (trip: Trip) => void;
   onNotify: (msg: string) => void;
 }
@@ -66,6 +67,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
   canEdit,
   isAdmin,
   editTripRequest,
+  viewTripRequest,
   onDuplicateTrip,
   onNotify,
 }) => {
@@ -124,6 +126,15 @@ export const TripsView: React.FC<TripsViewProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editTripRequest]);
+
+  React.useEffect(() => {
+    if (!viewTripRequest?.tripId) return;
+    const target = trips.find((t) => t.id === viewTripRequest.tripId);
+    if (target) {
+      setConfirmAction(null);
+      setSelectedTrip(target);
+    }
+  }, [viewTripRequest, trips]);
 
   const clientFilterOptions = useMemo(() => {
     const names = new Map<string, string>();

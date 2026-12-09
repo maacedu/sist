@@ -1,12 +1,22 @@
 import React, { useMemo, useState } from 'react';
 import { FileSpreadsheet, FileText, RotateCcw } from 'lucide-react';
+import { addDaysLocalIso, getLocalIsoDate } from '../lib/date';
 import {
   buildReportData,
   exportReportToExcel,
   exportReportToPDF,
   type ReportType,
 } from '../lib/reports';
-import type { Agent, AgentCommissionPayment, ClientInvoice, Payment, Toll, Trip } from '../types';
+import type {
+  Agent,
+  AgentCommissionPayment,
+  Client,
+  ClientInvoice,
+  Driver,
+  Payment,
+  Toll,
+  Trip,
+} from '../types';
 
 interface ReportsViewProps {
   trips: Trip[];
@@ -15,6 +25,26 @@ interface ReportsViewProps {
   invoices?: ClientInvoice[];
   agents?: Agent[];
   agentPayments?: AgentCommissionPayment[];
+  drivers?: Driver[];
+  clients?: Client[];
+}
+
+type ReportDatePreset = 'all' | 'today' | '7d' | 'month' | 'prev_month' | 'custom';
+
+function getReportPresetRange(
+  preset: Exclude<ReportDatePreset, 'all' | 'custom'>
+): { from: string; to: string } {
+  const now = new Date();
+  const todayIso = getLocalIsoDate(now);
+  if (preset === 'today') return { from: todayIso, to: todayIso };
+  if (preset === '7d') return { from: addDaysLocalIso(todayIso, -6), to: todayIso };
+  if (preset === 'month') {
+    const start = new Date(now.getFullYear(), now.getMonth(), 1);
+    return { from: getLocalIsoDate(start), to: todayIso };
+  }
+  const start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const end = new Date(now.getFullYear(), now.getMonth(), 0);
+  return { from: getLocalIsoDate(start), to: getLocalIsoDate(end) };
 }
 
 const REPORT_OPTIONS: Array<{ id: ReportType; label: string; description: string }> = [
@@ -39,18 +69,66 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   invoices = [],
   agents = [],
   agentPayments = [],
+  drivers = [],
+  clients = [],
 }) => {
   const [selectedReport, setSelectedReport] = useState<ReportType>('profit_by_trip');
+  const [preset, setPreset] = useState<ReportDatePreset>('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [driverFilter, setDriverFilter] = useState('');
+  const [clientFilter, setClientFilter] = useState('');
+
+  const applyPreset = (p: Exclude<ReportDatePreset, 'custom'>) => {
+    setPreset(p);
+    if (p === 'all') {
+      setDateFrom('');
+      setDateTo('');
+    } else {
+      const r = getReportPresetRange(p);
+      setDateFrom(r.from);
+      setDateTo(r.to);
+    }
+  };
+
+  const clientOptions = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const c of clients) {
+      if (c.name.trim()) names.set(c.name.trim().toLowerCase(), c.name.trim());
+    }
+    for (const t of trips) {
+      const n = t.clientName?.trim();
+      if (n && !names.has(n.toLowerCase())) names.set(n.toLowerCase(), n);
+    }
+    return Array.from(names.values()).sort((a, b) => a.localeCompare(b));
+  }, [clients, trips]);
+
+  const entityScopedTripIds = useMemo(() => {
+    if (!driverFilter && !clientFilter) return null;
+    return new Set(
+      trips
+        .filter((t) => {
+          if (driverFilter && t.driverId !== driverFilter) return false;
+          if (clientFilter && (t.clientName ?? '').trim().toLowerCase() !== clientFilter.toLowerCase()) {
+            return false;
+          }
+          return true;
+        })
+        .map((t) => t.id)
+    );
+  }, [trips, driverFilter, clientFilter]);
 
   const filteredTrips = useMemo(() => {
     return trips.filter((t) => {
       if (dateFrom && t.tripDate < dateFrom) return false;
       if (dateTo && t.tripDate > dateTo) return false;
+      if (driverFilter && t.driverId !== driverFilter) return false;
+      if (clientFilter && (t.clientName ?? '').trim().toLowerCase() !== clientFilter.toLowerCase()) {
+        return false;
+      }
       return true;
     });
-  }, [trips, dateFrom, dateTo]);
+  }, [trips, dateFrom, dateTo, driverFilter, clientFilter]);
 
   const canceledTripIds = useMemo(() => {
     return new Set(trips.filter((t) => t.paymentStatus === 'cancelada').map((t) => t.id));
@@ -59,27 +137,35 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const filteredTolls = useMemo(() => {
     return tolls.filter((t) => {
       if (canceledTripIds.has(t.tripId)) return false;
+      if (entityScopedTripIds && !entityScopedTripIds.has(t.tripId)) return false;
       if (dateFrom && t.tollDate < dateFrom) return false;
       if (dateTo && t.tollDate > dateTo) return false;
       return true;
     });
-  }, [tolls, canceledTripIds, dateFrom, dateTo]);
+  }, [tolls, canceledTripIds, entityScopedTripIds, dateFrom, dateTo]);
 
   const filteredPayments = useMemo(() => {
     return payments.filter((p) => {
       if (dateFrom && p.paymentDate < dateFrom) return false;
       if (dateTo && p.paymentDate > dateTo) return false;
+      if (driverFilter && p.driverId !== driverFilter) return false;
+      if (clientFilter && entityScopedTripIds && !p.tripIds.some((id) => entityScopedTripIds.has(id))) {
+        return false;
+      }
       return true;
     });
-  }, [payments, dateFrom, dateTo]);
+  }, [payments, dateFrom, dateTo, driverFilter, clientFilter, entityScopedTripIds]);
 
   const filteredAgentPayments = useMemo(() => {
     return agentPayments.filter((ap) => {
       if (dateFrom && ap.paymentDate < dateFrom) return false;
       if (dateTo && ap.paymentDate > dateTo) return false;
+      if (entityScopedTripIds && !ap.tripIds.some((id) => entityScopedTripIds.has(id))) {
+        return false;
+      }
       return true;
     });
-  }, [agentPayments, dateFrom, dateTo]);
+  }, [agentPayments, dateFrom, dateTo, entityScopedTripIds]);
 
   const filteredInvoices = useMemo(() => {
     return invoices.filter((inv) => {
@@ -87,16 +173,32 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         selectedReport === 'cash_flow' ? inv.paidDate || inv.issueDate : inv.issueDate;
       if (dateFrom && refDate < dateFrom) return false;
       if (dateTo && refDate > dateTo) return false;
+      if (clientFilter && inv.clientName.trim().toLowerCase() !== clientFilter.toLowerCase()) {
+        return false;
+      }
+      if (driverFilter && entityScopedTripIds && !inv.tripIds.some((id) => entityScopedTripIds.has(id))) {
+        return false;
+      }
       return true;
     });
-  }, [invoices, dateFrom, dateTo, selectedReport]);
+  }, [invoices, dateFrom, dateTo, selectedReport, clientFilter, driverFilter, entityScopedTripIds]);
 
   const periodLabel = useMemo(() => {
-    if (dateFrom && dateTo) return `${dateFrom} a ${dateTo}`;
-    if (dateFrom) return `A partir de ${dateFrom}`;
-    if (dateTo) return `Até ${dateTo}`;
-    return 'Todo o histórico';
-  }, [dateFrom, dateTo]);
+    const parts: string[] = [];
+    if (dateFrom && dateTo) parts.push(`${dateFrom} a ${dateTo}`);
+    else if (dateFrom) parts.push(`A partir de ${dateFrom}`);
+    else if (dateTo) parts.push(`Até ${dateTo}`);
+    else parts.push('Todo o histórico');
+
+    if (driverFilter) {
+      const drv = drivers.find((d) => d.id === driverFilter);
+      if (drv) parts.push(`Motorista: ${drv.name}`);
+    }
+    if (clientFilter) {
+      parts.push(`Cliente: ${clientFilter}`);
+    }
+    return parts.join(' · ');
+  }, [dateFrom, dateTo, driverFilter, clientFilter, drivers]);
 
   const reportData = useMemo(
     () =>
@@ -121,53 +223,40 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     ]
   );
 
+  const hasAnyFilter = Boolean(dateFrom || dateTo || driverFilter || clientFilter);
+
   return (
     <div className="space-y-6">
-      <section className="ios-card p-5">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="flex flex-wrap items-end gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
-                Data Inicial
-              </label>
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                className="ios-input mt-1 py-2 font-mono text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
-                Data Final
-              </label>
-              <input
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-                className="ios-input mt-1 py-2 font-mono text-xs"
-              />
-            </div>
-            {(dateFrom || dateTo) && (
+      <section className="ios-card space-y-4 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] pb-4 dark:border-white/[0.08]">
+          <div className="ios-segmented">
+            {(
+              [
+                ['all', 'Todo Período'],
+                ['today', 'Hoje'],
+                ['7d', '7 dias'],
+                ['month', 'Este Mês'],
+                ['prev_month', 'Mês Anterior'],
+              ] as Array<[Exclude<ReportDatePreset, 'custom'>, string]>
+            ).map(([key, label]) => (
               <button
+                key={key}
                 type="button"
-                onClick={() => {
-                  setDateFrom('');
-                  setDateTo('');
-                }}
-                className="ios-btn-secondary py-2"
+                onClick={() => applyPreset(key)}
+                className={`ios-segmented-item ${
+                  preset === key ? 'ios-segmented-active' : 'ios-segmented-idle'
+                }`}
               >
-                <RotateCcw className="h-3.5 w-3.5" />
-                Limpar
+                {label}
               </button>
-            )}
+            ))}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => exportReportToExcel(reportData)}
-              className="ios-btn-secondary text-[#15803D] dark:text-[#30D158]"
+              className="ios-btn-secondary whitespace-nowrap text-[#15803D] dark:text-[#30D158]"
             >
               <FileSpreadsheet className="h-4 w-4" />
               Exportar Excel (.xlsx)
@@ -175,7 +264,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <button
               type="button"
               onClick={() => exportReportToPDF(reportData)}
-              className="ios-btn-primary"
+              className="ios-btn-primary whitespace-nowrap"
             >
               <FileText className="h-4 w-4" />
               Exportar PDF
@@ -183,7 +272,92 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           </div>
         </div>
 
-        <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+              Data Inicial
+            </label>
+            <input
+              type="date"
+              value={dateFrom}
+              onChange={(e) => {
+                setPreset('custom');
+                setDateFrom(e.target.value);
+              }}
+              className="ios-input mt-1 py-2 font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+              Data Final
+            </label>
+            <input
+              type="date"
+              value={dateTo}
+              onChange={(e) => {
+                setPreset('custom');
+                setDateTo(e.target.value);
+              }}
+              className="ios-input mt-1 py-2 font-mono text-xs"
+            />
+          </div>
+          {drivers.length > 0 && (
+            <div className="min-w-[170px] flex-1">
+              <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                Motorista
+              </label>
+              <select
+                value={driverFilter}
+                onChange={(e) => setDriverFilter(e.target.value)}
+                className="ios-input mt-1 w-full py-2 text-xs"
+              >
+                <option value="">Todos os motoristas</option>
+                {drivers.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          {clientOptions.length > 0 && (
+            <div className="min-w-[160px] flex-1">
+              <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                Cliente
+              </label>
+              <select
+                value={clientFilter}
+                onChange={(e) => setClientFilter(e.target.value)}
+                className="ios-input mt-1 w-full py-2 text-xs"
+              >
+                <option value="">Todos os clientes</option>
+                {clientOptions.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          {hasAnyFilter && (
+            <button
+              type="button"
+              onClick={() => {
+                setPreset('all');
+                setDateFrom('');
+                setDateTo('');
+                setDriverFilter('');
+                setClientFilter('');
+              }}
+              className="ios-btn-secondary py-2"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Limpar
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-3">
           {REPORT_OPTIONS.map((opt) => {
             const active = selectedReport === opt.id;
             return (

@@ -158,6 +158,7 @@ function MainApp() {
   });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [driverModalSignal, setDriverModalSignal] = useState(0);
+  const [agentModalSignal, setAgentModalSignal] = useState(0);
   const [manualDraftSignal, setManualDraftSignal] = useState(0);
   const [preselectDriverRequest, setPreselectDriverRequest] = useState<{
     driverId: string;
@@ -165,6 +166,14 @@ function MainApp() {
   } | null>(null);
   const [editTripRequest, setEditTripRequest] = useState<{
     tripId: string;
+    nonce: number;
+  } | null>(null);
+  const [viewTripRequest, setViewTripRequest] = useState<{
+    tripId: string;
+    nonce: number;
+  } | null>(null);
+  const [selectAgentRequest, setSelectAgentRequest] = useState<{
+    agentId: string;
     nonce: number;
   } | null>(null);
   const [duplicateTripRequest, setDuplicateTripRequest] = useState<{
@@ -1119,6 +1128,7 @@ function MainApp() {
                 canEdit={canEdit}
                 isAdmin={isAdmin}
                 editTripRequest={editTripRequest}
+                viewTripRequest={viewTripRequest}
                 onDuplicateTrip={(trip) => {
                   setDuplicateTripRequest({ trip, nonce: Date.now() });
                   setActiveModule('assistente');
@@ -1171,6 +1181,8 @@ function MainApp() {
                 settings={activeSettings}
                 canEdit={canEdit}
                 isAdmin={isAdmin}
+                openModalSignal={agentModalSignal}
+                selectAgentRequest={selectAgentRequest}
                 onNotify={notify}
               />
             )}
@@ -1211,6 +1223,8 @@ function MainApp() {
                 invoices={clientInvoices}
                 agents={agents}
                 agentPayments={agentPayments}
+                drivers={drivers}
+                clients={clients}
               />
             )}
 
@@ -1288,12 +1302,23 @@ function MainApp() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         drivers={drivers}
+        agents={agents}
+        clients={clients}
+        invoices={clientInvoices}
         trips={trips}
         canEdit={canEdit}
         onNavigate={(mod) => setActiveModule(mod)}
         onLaunchDriverTrip={(driverId) => {
           setActiveModule('assistente');
           setPreselectDriverRequest({ driverId, nonce: Date.now() });
+        }}
+        onViewTrip={(tripId) => {
+          setActiveModule('viagens');
+          setViewTripRequest({ tripId, nonce: Date.now() });
+        }}
+        onSelectAgent={(agentId) => {
+          setActiveModule('agenciadores');
+          setSelectAgentRequest({ agentId, nonce: Date.now() });
         }}
         onNewManualTrip={() => {
           setActiveModule('assistente');
@@ -1302,6 +1327,10 @@ function MainApp() {
         onNewDriver={() => {
           setActiveModule('motoristas');
           setDriverModalSignal((s) => s + 1);
+        }}
+        onNewAgent={() => {
+          setActiveModule('agenciadores');
+          setAgentModalSignal((s) => s + 1);
         }}
       />
 

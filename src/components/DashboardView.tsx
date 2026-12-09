@@ -222,6 +222,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const oldUnpaidDriverTrips = trips.filter(
       (t) => t.paymentStatus === 'pendente' && !t.paymentId && t.tripDate <= minus7Iso
     );
+    const oldUnpaidAgentTrips = trips.filter(
+      (t) =>
+        t.paymentStatus !== 'cancelada' &&
+        Number(t.agentCommissionAmount ?? 0) > 0 &&
+        t.agentCommissionStatus !== 'pago' &&
+        !t.agentPaymentId &&
+        t.tripDate <= minus7Iso
+    );
 
     const list: Array<{
       id: string;
@@ -229,7 +237,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       title: string;
       detail: string;
       actionLabel: string;
-      target: 'receber' | 'pagamentos';
+      target: 'receber' | 'pagamentos' | 'agenciadores';
     }> = [];
 
     if (overdueInvoices.length > 0) {
@@ -280,6 +288,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         detail: `${formatBRL(sum)} aguardando fechamento com agregado.`,
         actionLabel: 'Ir para Pagamentos',
         target: 'pagamentos',
+      });
+    }
+
+    if (oldUnpaidAgentTrips.length > 0) {
+      const sum = oldUnpaidAgentTrips.reduce(
+        (s, t) => s + Number(t.agentCommissionAmount ?? 0),
+        0
+      );
+      list.push({
+        id: 'old_unpaid_agt',
+        severity: 'info',
+        title: `${oldUnpaidAgentTrips.length} comissão(ões) de agenciador há > 7 dias`,
+        detail: `${formatBRL(sum)} aguardando acerto com agenciador.`,
+        actionLabel: 'Ir para Agenciadores',
+        target: 'agenciadores',
       });
     }
 
@@ -1055,22 +1078,54 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {formatBRL(metrics.totalAggregate)}
           </p>
         </div>
-        <div className="ios-card p-4">
-          <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
-            Pagamentos Pendentes
-          </p>
-          <p className="mt-1.5 font-mono text-base font-bold text-[#B45309] dark:text-[#FF9F0A]">
-            {formatBRL(metrics.pendingPayments)}
-          </p>
-        </div>
-        <div className="ios-card p-4">
-          <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
-            A Receber (Clientes)
-          </p>
-          <p className="mt-1.5 font-mono text-base font-bold text-[#007AFF] dark:text-[#0A84FF]">
-            {formatBRL(metrics.clientReceivable)}
-          </p>
-        </div>
+        {onNavigate ? (
+          <button
+            type="button"
+            onClick={() => onNavigate('pagamentos')}
+            className="ios-card ios-card-hover p-4 text-left"
+          >
+            <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
+              <span>Pagamentos Pendentes</span>
+              <ArrowRight className="h-3 w-3 shrink-0 text-[#B45309] dark:text-[#FF9F0A]" />
+            </div>
+            <p className="mt-1.5 font-mono text-base font-bold text-[#B45309] dark:text-[#FF9F0A]">
+              {formatBRL(metrics.pendingPayments)}
+            </p>
+          </button>
+        ) : (
+          <div className="ios-card p-4">
+            <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
+              Pagamentos Pendentes
+            </p>
+            <p className="mt-1.5 font-mono text-base font-bold text-[#B45309] dark:text-[#FF9F0A]">
+              {formatBRL(metrics.pendingPayments)}
+            </p>
+          </div>
+        )}
+        {onNavigate ? (
+          <button
+            type="button"
+            onClick={() => onNavigate('receber')}
+            className="ios-card ios-card-hover p-4 text-left"
+          >
+            <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
+              <span>A Receber (Clientes)</span>
+              <ArrowRight className="h-3 w-3 shrink-0 text-[#007AFF] dark:text-[#0A84FF]" />
+            </div>
+            <p className="mt-1.5 font-mono text-base font-bold text-[#007AFF] dark:text-[#0A84FF]">
+              {formatBRL(metrics.clientReceivable)}
+            </p>
+          </button>
+        ) : (
+          <div className="ios-card p-4">
+            <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
+              A Receber (Clientes)
+            </p>
+            <p className="mt-1.5 font-mono text-base font-bold text-[#007AFF] dark:text-[#0A84FF]">
+              {formatBRL(metrics.clientReceivable)}
+            </p>
+          </div>
+        )}
         <div className="ios-card p-4">
           <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
             Ticket Médio · KM
@@ -1082,12 +1137,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {formatBRL(metrics.revenuePerKm)}/km
           </p>
         </div>
-        <div className="ios-card p-4">
-          <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">Viagens</p>
-          <p className="mt-1.5 font-mono text-base font-bold text-[#1D1D1F] dark:text-white">
-            {metrics.tripCount}
-          </p>
-        </div>
+        {onNavigate ? (
+          <button
+            type="button"
+            onClick={() => onNavigate('viagens')}
+            className="ios-card ios-card-hover p-4 text-left"
+          >
+            <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
+              <span>Viagens</span>
+              <ArrowRight className="h-3 w-3 shrink-0 text-[#8E8E93]" />
+            </div>
+            <p className="mt-1.5 font-mono text-base font-bold text-[#1D1D1F] dark:text-white">
+              {metrics.tripCount}
+            </p>
+          </button>
+        ) : (
+          <div className="ios-card p-4">
+            <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">Viagens</p>
+            <p className="mt-1.5 font-mono text-base font-bold text-[#1D1D1F] dark:text-white">
+              {metrics.tripCount}
+            </p>
+          </div>
+        )}
         <div className="ios-card p-4">
           <p className="text-[11px] font-medium text-[#636366] dark:text-[#AEAEB2]">
             KM · Frota Ativa
