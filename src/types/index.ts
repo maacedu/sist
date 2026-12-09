@@ -321,8 +321,19 @@ export interface AppSettings {
   agentCommissionByCategory?: Record<string, number>;
   defaultAgentId?: string;
   nextTripSeq: number;
+  nextInvoiceSeq?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface CloudSyncStatus {
+  state: 'synced' | 'syncing' | 'offline' | 'error';
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  pendingCount: number;
+  firebaseUid: string | null;
+  firebaseEmail: string | null;
+  isAnonymous: boolean;
 }
 
 export interface ParsedTollDraft {

@@ -385,7 +385,7 @@ service cloud.firestore {
 
     function isValidAppSettings(data) {
       return data.keys().hasAll(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'nextTripSeq', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'autoReceiveClientOnDriverPay', 'defaultClientName', 'agentCommissionByCategory', 'defaultAgentId', 'nextTripSeq', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'authorizedUids', 'companyName', 'defaultTollRule', 'requireConfirmationBeforeSave', 'autoReceiveClientOnDriverPay', 'defaultClientName', 'agentCommissionByCategory', 'defaultAgentId', 'nextTripSeq', 'nextInvoiceSeq', 'createdAt', 'updatedAt'])
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && hasValidAuthorizedUids(data)
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 140
@@ -396,6 +396,7 @@ service cloud.firestore {
         && (!('agentCommissionByCategory' in data) || data.agentCommissionByCategory is map)
         && (!('defaultAgentId' in data) || (data.defaultAgentId is string && data.defaultAgentId.size() <= 128))
         && data.nextTripSeq is number && data.nextTripSeq >= 1
+        && (!('nextInvoiceSeq' in data) || (data.nextInvoiceSeq is number && data.nextInvoiceSeq >= 1))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -801,7 +802,9 @@ service cloud.firestore {
         && (
           isAdmin() ||
           isWorkspaceOwner(existing()) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['nextTripSeq', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['nextTripSeq', 'nextInvoiceSeq', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['nextTripSeq', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['nextInvoiceSeq', 'updatedAt'])
         );
       allow delete: if false;
     }

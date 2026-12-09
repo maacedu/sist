@@ -11,16 +11,68 @@ import { GoogleGenAI, Type } from '@google/genai';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Server-side session signing secret (in-memory fallback if SESSION_SECRET is unset)
-const SESSION_SIGNING_SECRET =
-  (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
-const SESSION_TTL_SECONDS = 60 * 60 * 24;
+const PIN_STATE_DIR = path.resolve(__dirname, '.data');
+const PIN_STATE_FILE = path.join(PIN_STATE_DIR, 'pin-auth.json');
 
 interface ClaimedPinRecord {
   salt: string;
   hash: string;
 }
-let claimedPinRecord: ClaimedPinRecord | null = null;
+
+interface PersistedAuthState {
+  claimedPinRecord: ClaimedPinRecord | null;
+  sessionSecret?: string;
+}
+
+function loadPersistedAuthState(): PersistedAuthState {
+  try {
+    if (fs.existsSync(PIN_STATE_FILE)) {
+      const raw = fs.readFileSync(PIN_STATE_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedAuthState>;
+      const validPin =
+        parsed.claimedPinRecord &&
+        typeof parsed.claimedPinRecord.salt === 'string' &&
+        typeof parsed.claimedPinRecord.hash === 'string'
+          ? parsed.claimedPinRecord
+          : null;
+      const validSecret =
+        typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32
+          ? parsed.sessionSecret
+          : undefined;
+      return { claimedPinRecord: validPin, sessionSecret: validSecret };
+    }
+  } catch {
+    // Fallback gracefully to in-memory state
+  }
+  return { claimedPinRecord: null };
+}
+
+function savePersistedAuthState(state: PersistedAuthState): void {
+  try {
+    fs.mkdirSync(PIN_STATE_DIR, { recursive: true });
+    const tmpFile = `${PIN_STATE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpFile, PIN_STATE_FILE);
+  } catch {
+    // Keep functional in RAM if disk is read-only
+  }
+}
+
+const initialPersistedAuth = loadPersistedAuthState();
+const fallbackSecret =
+  initialPersistedAuth.sessionSecret || crypto.randomBytes(32).toString('hex');
+if (!initialPersistedAuth.sessionSecret && !(process.env.SESSION_SECRET || '').trim()) {
+  savePersistedAuthState({
+    claimedPinRecord: initialPersistedAuth.claimedPinRecord,
+    sessionSecret: fallbackSecret,
+  });
+}
+
+// Server-side session signing secret (persisted fallback if SESSION_SECRET is unset)
+const SESSION_SIGNING_SECRET = (process.env.SESSION_SECRET || '').trim() || fallbackSecret;
+const SESSION_TTL_SECONDS = 60 * 60 * 24;
+
+let claimedPinRecord: ClaimedPinRecord | null = initialPersistedAuth.claimedPinRecord;
 
 function getConfiguredEnvPin(): string {
   return (process.env.APP_ACCESS_PIN || '').trim();
@@ -339,6 +391,10 @@ app.post('/api/auth/claim-pin', smallJsonParser, pinAuthRateLimit, (req: Request
   }
 
   claimedPinRecord = hashPinWithScrypt(cleanPin);
+  savePersistedAuthState({
+    claimedPinRecord,
+    sessionSecret: fallbackSecret,
+  });
   clearPinAttempts(req);
   const token = signSessionToken('elnathan_admin');
   res.json({ token, expiresIn: SESSION_TTL_SECONDS });

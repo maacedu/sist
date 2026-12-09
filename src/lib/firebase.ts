@@ -1,24 +1,22 @@
 import { initializeApp } from 'firebase/app';
 import { getAnalytics, isSupported, type Analytics } from 'firebase/analytics';
-import { getAuth, signInAnonymously, type User as FirebaseUser } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInAnonymously,
+  signInWithPopup,
+  signOut,
+  type User as FirebaseUser,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-
-const firebaseConfig = {
-  apiKey: 'AIzaSyDZ0KaQLIlkqsgaL2uvHtA5bmEmesw4y1w',
-  authDomain: 'sisteminhaisrael.firebaseapp.com',
-  projectId: 'sisteminhaisrael',
-  storageBucket: 'sisteminhaisrael.firebasestorage.app',
-  messagingSenderId: '929381584513',
-  appId: '1:929381584513:web:13189334cf047e415b8780',
-  measurementId: 'G-D86SLJDVYY',
-};
+import firebaseConfig from '../../firebase-applet-config.json';
 
 export const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
 export const analyticsPromise: Promise<Analytics | null> =
-  typeof window !== 'undefined'
+  typeof window !== 'undefined' && firebaseConfig.measurementId
     ? isSupported()
         .then((supported) => (supported ? getAnalytics(app) : null))
         .catch(() => null)
@@ -48,6 +46,12 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }[];
   };
+}
+
+let lastFirebaseAuthError: string | null = null;
+
+export function getLastFirebaseAuthError(): string | null {
+  return lastFirebaseAuthError;
 }
 
 export function handleFirestoreError(
@@ -92,13 +96,38 @@ void testConnection();
 
 export async function ensureFirebaseSession(): Promise<FirebaseUser | null> {
   if (auth.currentUser) {
+    lastFirebaseAuthError = null;
     return auth.currentUser;
   }
   try {
     const cred = await signInAnonymously(auth);
+    lastFirebaseAuthError = null;
     return cred.user;
   } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+      lastFirebaseAuthError =
+        'Autenticação anônima não habilitada no Firebase. Conecte sua conta Google em Administração para sincronizar na nuvem.';
+    } else {
+      lastFirebaseAuthError =
+        error instanceof Error ? error.message : 'Sessão Firebase indisponível.';
+    }
     console.warn('Firebase Auth anônimo não pôde ser iniciado:', error);
     return null;
   }
+}
+
+export async function signInWithGoogleForSync(): Promise<FirebaseUser> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const cred = await signInWithPopup(auth, provider);
+  lastFirebaseAuthError = null;
+  return cred.user;
+}
+
+export async function signOutFirebaseSync(): Promise<void> {
+  await signOut(auth);
 }

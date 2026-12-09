@@ -7,15 +7,19 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import { addDaysLocalIso, getLocalIsoDate } from '../lib/date';
+import { computeReceivablesSummary } from '../lib/financials';
 import { formatBRL } from '../lib/pricing';
 import {
   cancelClientInvoice,
   createClientInvoice,
   markClientInvoiceReceived,
+  reverseAndDeleteClientInvoice,
+  suggestNextInvoiceNumber,
   syncPaidDriverTripsToClientReceived,
 } from '../lib/dataService';
 import { exportReportToPDF } from '../lib/reports';
@@ -82,6 +86,8 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   const [savingSettle, setSavingSettle] = useState(false);
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
+  const [confirmDeleteInvId, setConfirmDeleteInvId] = useState<string | null>(null);
+  const [deletingInvId, setDeletingInvId] = useState<string | null>(null);
   const [syncingPaidTrips, setSyncingPaidTrips] = useState(false);
 
   useEscapeKey(Boolean(settlingInvoice), () => {
@@ -138,15 +144,12 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
     [unbilledTrips, selectedTripIds]
   );
 
-  // Suggest invoice number & client name when selection changes
+  // Suggest sequential invoice number from settings & existing invoices
   useEffect(() => {
     if (!invoiceNumber) {
-      const nextNum = invoices.length + 1;
-      setInvoiceNumber(
-        `FAT-${todayIso.slice(0, 7).replace('-', '')}-${String(nextNum).padStart(3, '0')}`
-      );
+      setInvoiceNumber(suggestNextInvoiceNumber(invoices, settings));
     }
-  }, [invoices.length, invoiceNumber, todayIso]);
+  }, [invoices, settings, invoiceNumber]);
 
   useEffect(() => {
     if (selectedTrips.length === 0) return;
@@ -164,21 +167,14 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   }, [selectedTrips, adjustments]);
 
   const metrics = useMemo(() => {
-    const toBill = unbilledTrips.reduce(
-      (s, t) => s + t.clientBilling + t.tollsReimbursedByClient,
-      0
-    );
-    const openOnTime = invoices
-      .filter((inv) => inv.status === 'aberta' && inv.dueDate >= todayIso)
-      .reduce((s, inv) => s + inv.totalBilled, 0);
-    const overdue = invoices
-      .filter((inv) => inv.status === 'aberta' && inv.dueDate < todayIso)
-      .reduce((s, inv) => s + inv.totalBilled, 0);
-    const received = invoices
-      .filter((inv) => inv.status === 'recebida')
-      .reduce((s, inv) => s + inv.totalBilled, 0);
-    return { toBill, openOnTime, overdue, received };
-  }, [unbilledTrips, invoices, todayIso]);
+    const summary = computeReceivablesSummary(trips, invoices, todayIso);
+    return {
+      toBill: summary.toBillAmount,
+      openOnTime: summary.openOnTimeAmount,
+      overdue: summary.overdueAmount,
+      received: summary.receivedAmount,
+    };
+  }, [trips, invoices, todayIso]);
 
   const filteredInvoices = useMemo(() => {
     const q = invoiceSearch.trim().toLowerCase();
@@ -288,6 +284,20 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
       onNotify(err instanceof Error ? err.message : 'Erro ao cancelar fatura.');
     } finally {
       setCancelingId(null);
+    }
+  };
+
+  const handleReverseAndDeleteInvoice = async (inv: ClientInvoice) => {
+    if (!isAdmin) return;
+    setDeletingInvId(inv.id);
+    try {
+      await reverseAndDeleteClientInvoice({ user, authorizedUids, invoice: inv });
+      onNotify(`Fatura ${inv.invoiceNumber} estornada e excluída. Viagens retornaram para A Faturar.`);
+      setConfirmDeleteInvId(null);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao estornar e excluir fatura.');
+    } finally {
+      setDeletingInvId(null);
     }
   };
 
@@ -527,64 +537,105 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                 Nenhuma viagem pendente de faturamento com os filtros atuais.
               </p>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-black/[0.06] bg-black/[0.02] text-[11px] font-semibold tracking-wide text-[#636366] uppercase dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-[#AEAEB2]">
-                      <th className="px-4 py-3">Sel.</th>
-                      <th className="px-3 py-3">Viagem</th>
-                      <th className="px-3 py-3">Data</th>
-                      <th className="px-3 py-3">Cliente</th>
-                      <th className="px-3 py-3">Motorista</th>
-                      <th className="px-3 py-3 text-right">KM</th>
-                      <th className="px-3 py-3 text-right">Frete</th>
-                      <th className="px-3 py-3 text-right">Pedágio Reemb.</th>
-                      <th className="px-5 py-3 text-right">Total Cobrar</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
-                    {visibleUnbilledTrips.map((t) => {
-                      const rowTotal = t.clientBilling + t.tollsReimbursedByClient;
-                      return (
-                        <tr
-                          key={t.id}
-                          onClick={() => toggleTrip(t.id)}
-                          className="cursor-pointer transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-                        >
-                          <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
-                            <input
-                              type="checkbox"
-                              checked={selectedTripIds.has(t.id)}
-                              onChange={() => toggleTrip(t.id)}
-                              className="h-4 w-4 accent-[#007AFF]"
-                            />
-                          </td>
-                          <td className="px-3 py-2.5 font-mono font-semibold">{t.tripNumber}</td>
-                          <td className="px-3 py-2.5 font-mono text-[#636366] dark:text-[#AEAEB2]">
-                            {t.tripDate}
-                          </td>
-                          <td className="px-3 py-2.5 font-medium">
-                            {t.clientName || 'Sem cliente vinculado'}
-                          </td>
-                          <td className="px-3 py-2.5 text-[#636366] dark:text-[#AEAEB2]">
-                            {t.driverName} · {t.vehicleCategory}
-                          </td>
-                          <td className="px-3 py-2.5 text-right font-mono">{t.km} km</td>
-                          <td className="px-3 py-2.5 text-right font-mono">
-                            {formatBRL(t.clientBilling)}
-                          </td>
-                          <td className="px-3 py-2.5 text-right font-mono">
-                            {formatBRL(t.tollsReimbursedByClient)}
-                          </td>
-                          <td className="px-5 py-2.5 text-right font-mono font-bold text-[#007AFF] dark:text-[#0A84FF]">
-                            {formatBRL(rowTotal)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              <>
+                {/* Mobile Unbilled Trips Cards */}
+                <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+                  {visibleUnbilledTrips.map((t) => {
+                    const rowTotal = t.clientBilling + t.tollsReimbursedByClient;
+                    return (
+                      <div
+                        key={t.id}
+                        onClick={() => toggleTrip(t.id)}
+                        className="flex items-start justify-between gap-3 p-4 text-xs"
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <input
+                            type="checkbox"
+                            checked={selectedTripIds.has(t.id)}
+                            onChange={() => toggleTrip(t.id)}
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-0.5 h-4 w-4 accent-[#007AFF]"
+                          />
+                          <div>
+                            <p className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                              {t.tripNumber} · {t.tripDate}
+                            </p>
+                            <p className="font-medium text-[#1D1D1F] dark:text-white">
+                              {t.clientName || 'Sem cliente vinculado'}
+                            </p>
+                            <p className="text-[#636366] dark:text-[#AEAEB2]">
+                              {t.driverName} · {t.vehicleCategory} · {t.km} km
+                            </p>
+                          </div>
+                        </div>
+                        <span className="font-mono font-bold text-[#007AFF] dark:text-[#0A84FF]">
+                          {formatBRL(rowTotal)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop Unbilled Trips Table */}
+                <div className="hidden overflow-x-auto md:block">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-black/[0.06] bg-black/[0.02] text-[11px] font-semibold tracking-wide text-[#636366] uppercase dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-[#AEAEB2]">
+                        <th className="px-4 py-3">Sel.</th>
+                        <th className="px-3 py-3">Viagem</th>
+                        <th className="px-3 py-3">Data</th>
+                        <th className="px-3 py-3">Cliente</th>
+                        <th className="px-3 py-3">Motorista</th>
+                        <th className="px-3 py-3 text-right">KM</th>
+                        <th className="px-3 py-3 text-right">Frete</th>
+                        <th className="px-3 py-3 text-right">Pedágio Reemb.</th>
+                        <th className="px-5 py-3 text-right">Total Cobrar</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                      {visibleUnbilledTrips.map((t) => {
+                        const rowTotal = t.clientBilling + t.tollsReimbursedByClient;
+                        return (
+                          <tr
+                            key={t.id}
+                            onClick={() => toggleTrip(t.id)}
+                            className="cursor-pointer transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                          >
+                            <td className="px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
+                              <input
+                                type="checkbox"
+                                checked={selectedTripIds.has(t.id)}
+                                onChange={() => toggleTrip(t.id)}
+                                className="h-4 w-4 accent-[#007AFF]"
+                              />
+                            </td>
+                            <td className="px-3 py-2.5 font-mono font-semibold">{t.tripNumber}</td>
+                            <td className="px-3 py-2.5 font-mono text-[#636366] dark:text-[#AEAEB2]">
+                              {t.tripDate}
+                            </td>
+                            <td className="px-3 py-2.5 font-medium">
+                              {t.clientName || 'Sem cliente vinculado'}
+                            </td>
+                            <td className="px-3 py-2.5 text-[#636366] dark:text-[#AEAEB2]">
+                              {t.driverName} · {t.vehicleCategory}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono">{t.km} km</td>
+                            <td className="px-3 py-2.5 text-right font-mono">
+                              {formatBRL(t.clientBilling)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono">
+                              {formatBRL(t.tollsReimbursedByClient)}
+                            </td>
+                            <td className="px-5 py-2.5 text-right font-mono font-bold text-[#007AFF] dark:text-[#0A84FF]">
+                              {formatBRL(rowTotal)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
 
@@ -748,160 +799,301 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
               Nenhuma fatura encontrada neste filtro.
             </p>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-black/[0.06] text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
-                    <th className="px-5 py-3">Fatura / NF</th>
-                    <th className="px-3 py-3">Cliente</th>
-                    <th className="px-3 py-3">Emissão</th>
-                    <th className="px-3 py-3">Vencimento</th>
-                    <th className="px-3 py-3 text-right">Viagens</th>
-                    <th className="px-3 py-3 text-right">Total</th>
-                    <th className="px-3 py-3">Situação</th>
-                    <th className="px-5 py-3 text-right">Ações</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
-                  {filteredInvoices.map((inv) => {
-                    const isOverdue = inv.status === 'aberta' && inv.dueDate < todayIso;
-                    return (
-                      <tr
-                        key={inv.id}
-                        className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-                      >
-                        <td className="px-5 py-3 font-mono font-semibold text-[#1D1D1F] dark:text-white">
-                          {inv.invoiceNumber}
-                        </td>
-                        <td className="px-3 py-3 font-medium">{inv.clientName}</td>
-                        <td className="px-3 py-3 font-mono text-[#636366] dark:text-[#AEAEB2]">
-                          {inv.issueDate}
-                        </td>
-                        <td
-                          className={`px-3 py-3 font-mono ${
-                            isOverdue
-                              ? 'font-bold text-[#D92D20] dark:text-[#FF453A]'
-                              : 'text-[#636366] dark:text-[#AEAEB2]'
-                          }`}
-                        >
-                          {inv.dueDate}
-                        </td>
-                        <td className="px-3 py-3 text-right font-mono">{inv.tripIds.length}</td>
-                        <td className="px-3 py-3 text-right font-mono font-bold text-[#1D1D1F] dark:text-white">
-                          {formatBRL(inv.totalBilled)}
-                        </td>
-                        <td className="px-3 py-3 font-semibold">
+            <>
+              {/* Mobile Invoices Cards */}
+              <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+                {filteredInvoices.map((inv) => {
+                  const isOverdue = inv.status === 'aberta' && inv.dueDate < todayIso;
+                  return (
+                    <div key={inv.id} className="space-y-2.5 p-4 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <p className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                            {inv.invoiceNumber}
+                          </p>
+                          <p className="font-semibold text-[#1D1D1F] dark:text-white">
+                            {inv.clientName}
+                          </p>
+                          <p className="font-mono text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                            Emissão {inv.issueDate} · Venc. {inv.dueDate} · {inv.tripIds.length} viagem(ns)
+                          </p>
+                        </div>
+                        <div className="text-right">
+                          <p className="font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                            {formatBRL(inv.totalBilled)}
+                          </p>
                           {inv.status === 'recebida' ? (
-                            <span className="text-[#15803D] dark:text-[#30D158]">
-                              Recebida ({inv.paidDate || inv.paymentMethod})
+                            <span className="font-semibold text-[#15803D] dark:text-[#30D158]">
+                              Recebida
                             </span>
                           ) : inv.status === 'cancelada' ? (
-                            <span className="text-[#8E8E93]">Cancelada</span>
+                            <span className="font-semibold text-[#8E8E93]">Cancelada</span>
                           ) : isOverdue ? (
-                            <span className="text-[#D92D20] dark:text-[#FF453A]">Vencida</span>
+                            <span className="font-semibold text-[#D92D20] dark:text-[#FF453A]">
+                              Vencida
+                            </span>
                           ) : (
-                            <span className="text-[#B45309] dark:text-[#FF9F0A]">Em Aberto</span>
+                            <span className="font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                              Em Aberto
+                            </span>
                           )}
-                        </td>
-                        <td className="px-5 py-3 text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            {(() => {
-                              const linkedTrips = trips.filter((t) => inv.tripIds.includes(t.id));
-                              const matchedClient = inv.clientId
-                                ? clients.find((c) => c.id === inv.clientId)
-                                : clients.find((c) => c.name.toLowerCase() === inv.clientName.toLowerCase());
-                              const waMsg = buildClientInvoiceWhatsAppMessage({
-                                invoice: inv,
-                                linkedTrips,
-                                todayIso,
-                              });
-                              const waHref = buildWhatsAppUrl(waMsg, matchedClient?.phone);
-                              return (
-                                <a
-                                  href={waHref}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={() => {
-                                    void navigator.clipboard
-                                      ?.writeText(waMsg)
-                                      .then(() =>
-                                        onNotify(`Cobrança ${inv.invoiceNumber} copiada e aberta no WhatsApp.`)
-                                      )
-                                      .catch(() =>
-                                        onNotify(`Cobrança ${inv.invoiceNumber} aberta no WhatsApp.`)
-                                      );
-                                  }}
-                                  className="rounded-lg p-1.5 text-[#15803D] hover:bg-[#15803D]/10 dark:text-[#30D158] dark:hover:bg-[#30D158]/15"
-                                  title="Enviar cobrança por WhatsApp"
-                                >
-                                  <MessageCircle className="h-3.5 w-3.5" />
-                                </a>
-                              );
-                            })()}
-                            <button
-                              type="button"
-                              onClick={() => handleExportInvoicePDF(inv)}
-                              className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
-                              title="Baixar Fatura / Demonstrativo em PDF"
-                            >
-                              <FileDown className="h-3.5 w-3.5" />
-                            </button>
-
-                            {canEdit && inv.status === 'aberta' && (
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleExportInvoicePDF(inv)}
+                          className="ios-btn-secondary px-2.5 py-1 text-xs"
+                        >
+                          <FileDown className="h-3.5 w-3.5" />
+                          PDF
+                        </button>
+                        {canEdit && inv.status === 'aberta' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSettlingInvoice(inv);
+                              setPaidDate(todayIso);
+                              setPaymentMethod('Boleto');
+                              setReceiptRef('');
+                              setSettleNotes('');
+                            }}
+                            className="ios-btn-primary px-2.5 py-1 text-xs"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            Dar Baixa
+                          </button>
+                        )}
+                        {isAdmin &&
+                          (confirmDeleteInvId === inv.id ? (
+                            <>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setSettlingInvoice(inv);
-                                  setPaidDate(todayIso);
-                                  setPaymentMethod('Boleto');
-                                  setReceiptRef('');
-                                  setSettleNotes('');
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg bg-[#15803D]/12 px-2.5 py-1 text-[11px] font-semibold text-[#15803D] hover:bg-[#15803D]/20 dark:bg-[#30D158]/20 dark:text-[#30D158]"
+                                disabled={deletingInvId === inv.id}
+                                onClick={() => handleReverseAndDeleteInvoice(inv)}
+                                className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-xs font-semibold text-white dark:bg-[#FF453A]"
                               >
-                                <CheckCircle2 className="h-3 w-3" />
-                                Dar Baixa
+                                {deletingInvId === inv.id ? '...' : 'Estornar e Excluir'}
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteInvId(null)}
+                                className="ios-btn-secondary px-2.5 py-1 text-xs"
+                              >
+                                Não
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmCancelId(null);
+                                setConfirmDeleteInvId(inv.id);
+                              }}
+                              className="ios-btn-secondary px-2.5 py-1 text-xs text-[#D92D20] dark:text-[#FF453A]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Excluir
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
 
-                            {isAdmin &&
-                              inv.status !== 'cancelada' &&
-                              (confirmCancelId === inv.id ? (
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    disabled={cancelingId === inv.id}
-                                    onClick={() => handleCancelInvoice(inv)}
-                                    className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+              {/* Desktop Invoices Table */}
+              <div className="hidden overflow-x-auto md:block">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-black/[0.06] text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                      <th className="px-5 py-3">Fatura / NF</th>
+                      <th className="px-3 py-3">Cliente</th>
+                      <th className="px-3 py-3">Emissão</th>
+                      <th className="px-3 py-3">Vencimento</th>
+                      <th className="px-3 py-3 text-right">Viagens</th>
+                      <th className="px-3 py-3 text-right">Total</th>
+                      <th className="px-3 py-3">Situação</th>
+                      <th className="px-5 py-3 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                    {filteredInvoices.map((inv) => {
+                      const isOverdue = inv.status === 'aberta' && inv.dueDate < todayIso;
+                      return (
+                        <tr
+                          key={inv.id}
+                          className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                        >
+                          <td className="px-5 py-3 font-mono font-semibold text-[#1D1D1F] dark:text-white">
+                            {inv.invoiceNumber}
+                          </td>
+                          <td className="px-3 py-3 font-medium">{inv.clientName}</td>
+                          <td className="px-3 py-3 font-mono text-[#636366] dark:text-[#AEAEB2]">
+                            {inv.issueDate}
+                          </td>
+                          <td
+                            className={`px-3 py-3 font-mono ${
+                              isOverdue
+                                ? 'font-bold text-[#D92D20] dark:text-[#FF453A]'
+                                : 'text-[#636366] dark:text-[#AEAEB2]'
+                            }`}
+                          >
+                            {inv.dueDate}
+                          </td>
+                          <td className="px-3 py-3 text-right font-mono">{inv.tripIds.length}</td>
+                          <td className="px-3 py-3 text-right font-mono font-bold text-[#1D1D1F] dark:text-white">
+                            {formatBRL(inv.totalBilled)}
+                          </td>
+                          <td className="px-3 py-3 font-semibold">
+                            {inv.status === 'recebida' ? (
+                              <span className="text-[#15803D] dark:text-[#30D158]">
+                                Recebida ({inv.paidDate || inv.paymentMethod})
+                              </span>
+                            ) : inv.status === 'cancelada' ? (
+                              <span className="text-[#8E8E93]">Cancelada</span>
+                            ) : isOverdue ? (
+                              <span className="text-[#D92D20] dark:text-[#FF453A]">Vencida</span>
+                            ) : (
+                              <span className="text-[#B45309] dark:text-[#FF9F0A]">Em Aberto</span>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              {(() => {
+                                const linkedTrips = trips.filter((t) => inv.tripIds.includes(t.id));
+                                const matchedClient = inv.clientId
+                                  ? clients.find((c) => c.id === inv.clientId)
+                                  : clients.find((c) => c.name.toLowerCase() === inv.clientName.toLowerCase());
+                                const waMsg = buildClientInvoiceWhatsAppMessage({
+                                  invoice: inv,
+                                  linkedTrips,
+                                  todayIso,
+                                });
+                                const waHref = buildWhatsAppUrl(waMsg, matchedClient?.phone);
+                                return (
+                                  <a
+                                    href={waHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={() => {
+                                      void navigator.clipboard
+                                        ?.writeText(waMsg)
+                                        .then(() =>
+                                          onNotify(`Cobrança ${inv.invoiceNumber} copiada e aberta no WhatsApp.`)
+                                        )
+                                        .catch(() =>
+                                          onNotify(`Cobrança ${inv.invoiceNumber} aberta no WhatsApp.`)
+                                        );
+                                    }}
+                                    className="rounded-lg p-1.5 text-[#15803D] hover:bg-[#15803D]/10 dark:text-[#30D158] dark:hover:bg-[#30D158]/15"
+                                    title="Enviar cobrança por WhatsApp"
                                   >
-                                    {cancelingId === inv.id ? '...' : 'Estornar'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmCancelId(null)}
-                                    className="ios-btn-secondary px-2 py-1 text-[11px]"
-                                  >
-                                    Não
-                                  </button>
-                                </div>
-                              ) : (
+                                    <MessageCircle className="h-3.5 w-3.5" />
+                                  </a>
+                                );
+                              })()}
+                              <button
+                                type="button"
+                                onClick={() => handleExportInvoicePDF(inv)}
+                                className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
+                                title="Baixar Fatura / Demonstrativo em PDF"
+                              >
+                                <FileDown className="h-3.5 w-3.5" />
+                              </button>
+
+                              {canEdit && inv.status === 'aberta' && (
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmCancelId(inv.id)}
-                                  className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
-                                  title="Cancelar / Estornar Fatura"
+                                  onClick={() => {
+                                    setSettlingInvoice(inv);
+                                    setPaidDate(todayIso);
+                                    setPaymentMethod('Boleto');
+                                    setReceiptRef('');
+                                    setSettleNotes('');
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-[#15803D]/12 px-2.5 py-1 text-[11px] font-semibold text-[#15803D] hover:bg-[#15803D]/20 dark:bg-[#30D158]/20 dark:text-[#30D158]"
                                 >
-                                  <RotateCcw className="h-3.5 w-3.5" />
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  Dar Baixa
                                 </button>
-                              ))}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                              )}
+
+                              {isAdmin &&
+                                inv.status !== 'cancelada' &&
+                                (confirmCancelId === inv.id ? (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={cancelingId === inv.id}
+                                      onClick={() => handleCancelInvoice(inv)}
+                                      className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                                    >
+                                      {cancelingId === inv.id ? '...' : 'Estornar'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmCancelId(null)}
+                                      className="ios-btn-secondary px-2 py-1 text-[11px]"
+                                    >
+                                      Não
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setConfirmDeleteInvId(null);
+                                      setConfirmCancelId(inv.id);
+                                    }}
+                                    className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                                    title="Cancelar / Estornar Fatura"
+                                  >
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                  </button>
+                                ))}
+
+                              {isAdmin &&
+                                (confirmDeleteInvId === inv.id ? (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={deletingInvId === inv.id}
+                                      onClick={() => handleReverseAndDeleteInvoice(inv)}
+                                      className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                                    >
+                                      {deletingInvId === inv.id ? '...' : 'Estornar e Excluir'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteInvId(null)}
+                                      className="ios-btn-secondary px-2 py-1 text-[11px]"
+                                    >
+                                      Não
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setConfirmCancelId(null);
+                                      setConfirmDeleteInvId(inv.id);
+                                    }}
+                                    className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                                    title="Estornar e Excluir Fatura Permanentemente"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                ))}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </section>
       )}

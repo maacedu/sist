@@ -20,6 +20,7 @@ interface ReportsViewProps {
 const REPORT_OPTIONS: Array<{ id: ReportType; label: string; description: string }> = [
   { id: 'billing_by_client', label: 'Faturamento por Cliente', description: 'Totais faturados e pedágios reembolsáveis por embarcador.' },
   { id: 'client_receivables', label: 'Contas a Receber (Faturas)', description: 'Faturas emitidas, vencimentos e recebimentos de clientes.' },
+  { id: 'cash_flow', label: 'Fluxo de Caixa Real', description: 'Regime de caixa: recebimentos efetivos vs. pagamentos e despesas.' },
   { id: 'payments_by_driver', label: 'Pagamentos por Motorista', description: 'Valores a pagar e já pagos por motorista agregado.' },
   { id: 'commissions_by_agent', label: 'Comissões por Agenciador', description: 'Rotas agenciadas (VAN/HR vs VUC/MÉDIO), saldo a receber e pago.' },
   { id: 'profit_by_trip', label: 'Lucro por Viagem', description: 'Detalhamento completo de faturamento, agregado, comissão, lucro e pedágios.' },
@@ -27,7 +28,7 @@ const REPORT_OPTIONS: Array<{ id: ReportType; label: string; description: string
   { id: 'tolls_by_driver', label: 'Pedágios por Motorista', description: 'Totais de pedágio adiantados, reembolsáveis e pagos pela empresa.' },
   { id: 'tolls_by_period', label: 'Pedágios por Período', description: 'Extrato detalhado de praças, rodovias e operadoras de tag.' },
   { id: 'mileage', label: 'Quilometragem', description: 'Quilometragem acumulada e média por viagem.' },
-  { id: 'monthly_summary', label: 'Resumo Financeiro Mensal', description: 'Fechamento consolidado mês a mês.' },
+  { id: 'monthly_summary', label: 'Resumo Financeiro Mensal', description: 'Fechamento consolidado mês a mês com ajustes.' },
   { id: 'payment_statement', label: 'Demonstrativo de Pagamentos', description: 'Histórico de liquidações e comprovantes emitidos.' },
 ];
 
@@ -72,13 +73,23 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     });
   }, [payments, dateFrom, dateTo]);
 
-  const filteredInvoices = useMemo(() => {
-    return invoices.filter((inv) => {
-      if (dateFrom && inv.issueDate < dateFrom) return false;
-      if (dateTo && inv.issueDate > dateTo) return false;
+  const filteredAgentPayments = useMemo(() => {
+    return agentPayments.filter((ap) => {
+      if (dateFrom && ap.paymentDate < dateFrom) return false;
+      if (dateTo && ap.paymentDate > dateTo) return false;
       return true;
     });
-  }, [invoices, dateFrom, dateTo]);
+  }, [agentPayments, dateFrom, dateTo]);
+
+  const filteredInvoices = useMemo(() => {
+    return invoices.filter((inv) => {
+      const refDate =
+        selectedReport === 'cash_flow' ? inv.paidDate || inv.issueDate : inv.issueDate;
+      if (dateFrom && refDate < dateFrom) return false;
+      if (dateTo && refDate > dateTo) return false;
+      return true;
+    });
+  }, [invoices, dateFrom, dateTo, selectedReport]);
 
   const periodLabel = useMemo(() => {
     if (dateFrom && dateTo) return `${dateFrom} a ${dateTo}`;
@@ -95,7 +106,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         payments: filteredPayments,
         invoices: filteredInvoices,
         agents,
-        agentPayments,
+        agentPayments: filteredAgentPayments,
         periodLabel,
       }),
     [
@@ -105,7 +116,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       filteredPayments,
       filteredInvoices,
       agents,
-      agentPayments,
+      filteredAgentPayments,
       periodLabel,
     ]
   );

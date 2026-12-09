@@ -69,12 +69,26 @@ export const DriversView: React.FC<DriversViewProps> = ({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingDriver, setEditingDriver] = useState<Driver | null>(null);
   const [selectedDriverHistory, setSelectedDriverHistory] = useState<Driver | null>(null);
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<'all' | 'pendente' | 'pago' | 'cancelada'>('all');
+  const [historyDateFrom, setHistoryDateFrom] = useState('');
+  const [historyDateTo, setHistoryDateTo] = useState('');
   const [revealedPII, setRevealedPII] = useState<Record<string, DriverPrivatePII>>({});
   const [revealingId, setRevealingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDeleteDriverId, setConfirmDeleteDriverId] = useState<string | null>(null);
   const [deletingDriverId, setDeletingDriverId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const selectedDriverHistoryTrips = useMemo(() => {
+    if (!selectedDriverHistory) return [];
+    return trips.filter((t) => {
+      if (t.driverId !== selectedDriverHistory.id) return false;
+      if (historyStatusFilter !== 'all' && t.paymentStatus !== historyStatusFilter) return false;
+      if (historyDateFrom && t.tripDate < historyDateFrom) return false;
+      if (historyDateTo && t.tripDate > historyDateTo) return false;
+      return true;
+    });
+  }, [selectedDriverHistory, trips, historyStatusFilter, historyDateFrom, historyDateTo]);
 
   const [form, setForm] = useState<{
     name: string;
@@ -231,12 +245,32 @@ export const DriversView: React.FC<DriversViewProps> = ({
   };
 
   const handleExportHistoryPDF = (driver: Driver) => {
-    const driverTrips = trips.filter(
-      (t) => t.driverId === driver.id && t.paymentStatus !== 'cancelada'
-    );
+    const driverTrips = trips.filter((t) => {
+      if (t.driverId !== driver.id) return false;
+      if (historyStatusFilter === 'all') {
+        if (t.paymentStatus === 'cancelada') return false;
+      } else if (t.paymentStatus !== historyStatusFilter) {
+        return false;
+      }
+      if (historyDateFrom && t.tripDate < historyDateFrom) return false;
+      if (historyDateTo && t.tripDate > historyDateTo) return false;
+      return true;
+    });
+    const statusDesc =
+      historyStatusFilter === 'pendente'
+        ? 'Somente Pendentes'
+        : historyStatusFilter === 'pago'
+        ? 'Somente Pagas'
+        : historyStatusFilter === 'cancelada'
+        ? 'Somente Canceladas'
+        : 'Todas Ativas';
+    const periodDesc =
+      historyDateFrom || historyDateTo
+        ? `Período: ${historyDateFrom || 'início'} a ${historyDateTo || 'hoje'}`
+        : 'Todo o período';
     exportReportToPDF({
       title: `Extrato do Motorista — ${driver.name}`,
-      subtitle: `Veículo padrão: ${driver.defaultVehicleCategory} (${driver.defaultPlate})`,
+      subtitle: `Veículo padrão: ${driver.defaultVehicleCategory} (${driver.defaultPlate}) · ${statusDesc} · ${periodDesc}`,
       filename: `extrato_${driver.name.toLowerCase().replace(/\s+/g, '_')}`,
       headers: ['Viagem', 'Data', 'Veículo', 'KM', 'Agregado', 'Pedágio Adiant.', 'Status'],
       rows: driverTrips.map((t) => [
@@ -246,7 +280,11 @@ export const DriversView: React.FC<DriversViewProps> = ({
         `${t.km} km`,
         formatBRL(t.aggregatePayment),
         formatBRL(t.tollsAdvancedByDriver),
-        t.paymentStatus === 'pago' ? 'Pago' : 'Pendente',
+        t.paymentStatus === 'pago'
+          ? 'Pago'
+          : t.paymentStatus === 'cancelada'
+          ? 'Cancelada'
+          : 'Pendente',
       ]),
       totalsRow: [
         'TOTAL',
@@ -895,7 +933,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
               <h3 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
                 Histórico de Viagens — {selectedDriverHistory.name}
               </h3>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => handleExportHistoryPDF(selectedDriverHistory)}
@@ -914,15 +952,57 @@ export const DriversView: React.FC<DriversViewProps> = ({
                 </button>
               </div>
             </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-[12px] bg-[#F2F2F7] p-2.5 dark:bg-[#2C2C2E]">
+              <select
+                aria-label="Status do histórico"
+                value={historyStatusFilter}
+                onChange={(e) =>
+                  setHistoryStatusFilter(
+                    e.target.value as 'all' | 'pendente' | 'pago' | 'cancelada'
+                  )
+                }
+                className="ios-input py-1.5 text-xs"
+              >
+                <option value="all">Todos status</option>
+                <option value="pendente">Pendentes</option>
+                <option value="pago">Pagas</option>
+                <option value="cancelada">Canceladas</option>
+              </select>
+              <input
+                type="date"
+                aria-label="Histórico de"
+                value={historyDateFrom}
+                onChange={(e) => setHistoryDateFrom(e.target.value)}
+                className="ios-input py-1.5 font-mono text-xs"
+              />
+              <input
+                type="date"
+                aria-label="Histórico até"
+                value={historyDateTo}
+                onChange={(e) => setHistoryDateTo(e.target.value)}
+                className="ios-input py-1.5 font-mono text-xs"
+              />
+              {(historyStatusFilter !== 'all' || historyDateFrom || historyDateTo) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHistoryStatusFilter('all');
+                    setHistoryDateFrom('');
+                    setHistoryDateTo('');
+                  }}
+                  className="ios-btn-secondary py-1.5 text-xs"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
             <div className="mt-4 divide-y divide-black/[0.05] dark:divide-white/[0.08]">
-              {trips.filter((t) => t.driverId === selectedDriverHistory.id).length === 0 ? (
+              {selectedDriverHistoryTrips.length === 0 ? (
                 <p className="py-6 text-center text-xs text-[#8E8E93]">
-                  Nenhuma viagem registrada para este motorista.
+                  Nenhuma viagem encontrada com os filtros atuais.
                 </p>
               ) : (
-                trips
-                  .filter((t) => t.driverId === selectedDriverHistory.id)
-                  .map((t) => (
+                selectedDriverHistoryTrips.map((t) => (
                     <div key={t.id} className="flex items-center justify-between gap-3 py-3 text-xs">
                       <div>
                         <p className="font-semibold text-[#1D1D1F] dark:text-white">

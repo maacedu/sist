@@ -16,6 +16,7 @@ export type ReportType =
   | 'tolls_by_period'
   | 'mileage'
   | 'monthly_summary'
+  | 'cash_flow'
   | 'payment_statement';
 
 export interface ReportTableData {
@@ -412,10 +413,41 @@ export function buildReportData(
     }
 
     case 'monthly_summary': {
-      const map = new Map<string, { trips: number; km: number; billing: number; agg: number; gross: number; tolls: number; expenses: number; agentComm: number; net: number }>();
+      const map = new Map<
+        string,
+        {
+          trips: number;
+          km: number;
+          billing: number;
+          agg: number;
+          gross: number;
+          tolls: number;
+          expenses: number;
+          agentComm: number;
+          adjustments: number;
+          net: number;
+        }
+      >();
+      const ensureMonth = (m: string) => {
+        const cur = map.get(m);
+        if (cur) return cur;
+        const fresh = {
+          trips: 0,
+          km: 0,
+          billing: 0,
+          agg: 0,
+          gross: 0,
+          tolls: 0,
+          expenses: 0,
+          agentComm: 0,
+          adjustments: 0,
+          net: 0,
+        };
+        map.set(m, fresh);
+        return fresh;
+      };
       for (const t of activeTrips) {
-        const month = t.tripDate.slice(0, 7);
-        const cur = map.get(month) || { trips: 0, km: 0, billing: 0, agg: 0, gross: 0, tolls: 0, expenses: 0, agentComm: 0, net: 0 };
+        const cur = ensureMonth(t.tripDate.slice(0, 7));
         cur.trips += 1;
         cur.km += t.km;
         cur.billing += t.clientBilling;
@@ -425,8 +457,27 @@ export function buildReportData(
         cur.expenses += t.companyExpenses + t.tollsPaidByCompany;
         cur.agentComm += Number(t.agentCommissionAmount ?? 0);
         cur.net += t.netResult;
-        map.set(month, cur);
       }
+      for (const p of payments) {
+        if (p.status === 'estornado' || !p.adjustmentsAmount) continue;
+        const cur = ensureMonth(p.paymentDate.slice(0, 7));
+        cur.adjustments = roundCurrency(cur.adjustments - Number(p.adjustmentsAmount));
+        cur.net = roundCurrency(cur.net - Number(p.adjustmentsAmount));
+      }
+      for (const ap of params.agentPayments ?? []) {
+        if (ap.status === 'estornado' || !ap.adjustmentsAmount) continue;
+        const cur = ensureMonth(ap.paymentDate.slice(0, 7));
+        cur.adjustments = roundCurrency(cur.adjustments - Number(ap.adjustmentsAmount));
+        cur.net = roundCurrency(cur.net - Number(ap.adjustmentsAmount));
+      }
+      for (const inv of invoices) {
+        if (inv.status === 'cancelada' || !inv.adjustmentsAmount) continue;
+        const cur = ensureMonth(inv.issueDate.slice(0, 7));
+        cur.adjustments = roundCurrency(cur.adjustments + Number(inv.adjustmentsAmount));
+        cur.net = roundCurrency(cur.net + Number(inv.adjustmentsAmount));
+      }
+
+      const monthValues = Array.from(map.values());
       const rows = Array.from(map.entries())
         .sort(([a], [b]) => b.localeCompare(a))
         .map(([month, v]) => [
@@ -439,25 +490,140 @@ export function buildReportData(
           formatBRL(v.tolls),
           formatBRL(v.expenses),
           formatBRL(v.agentComm),
+          formatBRL(v.adjustments),
           formatBRL(v.net),
         ]);
       return {
         title: 'Resumo Financeiro Mensal',
         subtitle: `Período: ${periodLabel}`,
         filename: 'resumo_financeiro_mensal',
-        headers: ['Mês', 'Viagens', 'KM', 'Faturamento', 'Agregados', 'Lucro Bruto', 'Pedágios', 'Despesas Emp.', 'Agenciadores', 'Lucro (Resultado Final)'],
+        headers: [
+          'Mês',
+          'Viagens',
+          'KM',
+          'Faturamento',
+          'Agregados',
+          'Lucro Bruto',
+          'Pedágios',
+          'Despesas Emp.',
+          'Agenciadores',
+          'Ajustes Fech.',
+          'Lucro (Resultado Final)',
+        ],
         rows,
         totalsRow: [
           'TOTAL',
           activeTrips.length,
           `${activeTrips.reduce((s, t) => s + t.km, 0)} km`,
-          formatBRL(activeTrips.reduce((s, t) => s + t.clientBilling, 0)),
-          formatBRL(activeTrips.reduce((s, t) => s + t.aggregatePayment, 0)),
-          formatBRL(activeTrips.reduce((s, t) => s + t.grossProfit, 0)),
-          formatBRL(activeTrips.reduce((s, t) => s + t.tollsTotal, 0)),
-          formatBRL(activeTrips.reduce((s, t) => s + t.companyExpenses + t.tollsPaidByCompany, 0)),
-          formatBRL(activeTrips.reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0)),
-          formatBRL(activeTrips.reduce((s, t) => s + t.netResult, 0)),
+          formatBRL(monthValues.reduce((s, v) => s + v.billing, 0)),
+          formatBRL(monthValues.reduce((s, v) => s + v.agg, 0)),
+          formatBRL(monthValues.reduce((s, v) => s + v.gross, 0)),
+          formatBRL(monthValues.reduce((s, v) => s + v.tolls, 0)),
+          formatBRL(monthValues.reduce((s, v) => s + v.expenses, 0)),
+          formatBRL(monthValues.reduce((s, v) => s + v.agentComm, 0)),
+          formatBRL(roundCurrency(monthValues.reduce((s, v) => s + v.adjustments, 0))),
+          formatBRL(roundCurrency(monthValues.reduce((s, v) => s + v.net, 0))),
+        ],
+      };
+    }
+
+    case 'cash_flow': {
+      interface CashEvent {
+        date: string;
+        kind: 'Entrada' | 'Saída';
+        description: string;
+        inflow: number;
+        outflow: number;
+      }
+      const events: CashEvent[] = [];
+
+      for (const inv of invoices) {
+        if (inv.status !== 'recebida') continue;
+        events.push({
+          date: inv.paidDate || inv.issueDate,
+          kind: 'Entrada',
+          description: `Recebimento Fatura ${inv.invoiceNumber} (${inv.clientName}) — ${inv.paymentMethod || 'Banco'}`,
+          inflow: roundCurrency(inv.totalBilled),
+          outflow: 0,
+        });
+      }
+
+      for (const p of payments) {
+        if (p.status === 'estornado') continue;
+        events.push({
+          date: p.paymentDate,
+          kind: 'Saída',
+          description: `Pagamento Motorista: ${p.driverName} (${p.tripIds.length} rota(s)) — ${p.paymentMethod}`,
+          inflow: 0,
+          outflow: roundCurrency(p.totalPaid),
+        });
+      }
+
+      for (const ap of params.agentPayments ?? []) {
+        if (ap.status === 'estornado') continue;
+        events.push({
+          date: ap.paymentDate,
+          kind: 'Saída',
+          description: `Comissão Agenciador: ${ap.agentName} (${ap.tripIds.length} rota(s)) — ${ap.paymentMethod}`,
+          inflow: 0,
+          outflow: roundCurrency(ap.totalPaid),
+        });
+      }
+
+      for (const toll of tolls) {
+        if (toll.reimbursementStatus !== 'pago_empresa') continue;
+        events.push({
+          date: toll.tollDate,
+          kind: 'Saída',
+          description: `Pedágio Empresa (${toll.tripNumber || toll.driverName || toll.tagOperator})`,
+          inflow: 0,
+          outflow: roundCurrency(toll.amount),
+        });
+      }
+
+      for (const t of activeTrips) {
+        if (t.companyExpenses <= 0) continue;
+        events.push({
+          date: t.tripDate,
+          kind: 'Saída',
+          description: `Despesa Operacional (${t.tripNumber} · ${t.driverName})`,
+          inflow: 0,
+          outflow: roundCurrency(t.companyExpenses),
+        });
+      }
+
+      events.sort((a, b) => a.date.localeCompare(b.date));
+
+      let runningBalance = 0;
+      let totalInflow = 0;
+      let totalOutflow = 0;
+      const rows = events.map((ev) => {
+        totalInflow = roundCurrency(totalInflow + ev.inflow);
+        totalOutflow = roundCurrency(totalOutflow + ev.outflow);
+        runningBalance = roundCurrency(runningBalance + ev.inflow - ev.outflow);
+        return [
+          ev.date,
+          ev.kind,
+          ev.description,
+          ev.inflow > 0 ? formatBRL(ev.inflow) : '-',
+          ev.outflow > 0 ? formatBRL(ev.outflow) : '-',
+          formatBRL(runningBalance),
+        ];
+      });
+
+      return {
+        title: 'Fluxo de Caixa Real (Regime de Caixa)',
+        subtitle: `Período: ${periodLabel} · Base: datas reais de recebimento e pagamento`,
+        filename: 'fluxo_de_caixa_real',
+        headers: ['Data', 'Tipo', 'Descrição', 'Entrada (+)', 'Saída (-)', 'Saldo Acumulado'],
+        rows,
+        totalsRow: [
+          'SALDO CAIXA',
+          `${events.length} mov.`,
+          'Entradas efetivas menos Saídas pagas',
+          formatBRL(totalInflow),
+          formatBRL(totalOutflow),
+          formatBRL(roundCurrency(totalInflow - totalOutflow)),
         ],
       };
     }

@@ -10,8 +10,21 @@ import {
   Wallet,
 } from 'lucide-react';
 import { addDaysLocalIso, getLocalIsoDate } from '../lib/date';
-import { formatBRL } from '../lib/pricing';
-import type { Client, ClientInvoice, Driver, Toll, Trip, VehicleCategory } from '../types';
+import {
+  computeClosingAdjustmentsImpact,
+  computeReceivablesSummary,
+} from '../lib/financials';
+import { formatBRL, roundCurrency } from '../lib/pricing';
+import type {
+  AgentCommissionPayment,
+  Client,
+  ClientInvoice,
+  Driver,
+  Payment,
+  Toll,
+  Trip,
+  VehicleCategory,
+} from '../types';
 
 function RadialRing({
   percent,
@@ -139,6 +152,8 @@ interface DashboardViewProps {
   clients: Client[];
   categories: VehicleCategory[];
   invoices?: ClientInvoice[];
+  payments?: Payment[];
+  agentPayments?: AgentCommissionPayment[];
   onGoToAssistant?: () => void;
   onNavigate?: (
     module: 'assistente' | 'receber' | 'pagamentos' | 'viagens' | 'agenciadores'
@@ -173,6 +188,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   clients,
   categories,
   invoices = [],
+  payments = [],
+  agentPayments = [],
   onGoToAssistant,
   onNavigate,
 }) => {
@@ -303,50 +320,76 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     [tolls, filteredTripIds]
   );
 
+  const hasActiveFilters = Boolean(
+    dateFrom || dateTo || driverFilter || vehicleFilter || clientFilter
+  );
+
   const metrics = useMemo(() => {
-    const totalBilling = filteredTrips.reduce((s, t) => s + t.clientBilling, 0);
-    const totalAggregate = filteredTrips.reduce((s, t) => s + t.aggregatePayment, 0);
-    const grossProfit = filteredTrips.reduce((s, t) => s + t.grossProfit, 0);
-    const totalTolls = filteredTolls.reduce((s, t) => s + t.amount, 0);
-    const companyTollExpenses = filteredTrips.reduce((s, t) => s + t.tollsPaidByCompany, 0);
-    const otherExpenses = filteredTrips.reduce((s, t) => s + t.companyExpenses, 0);
-    const totalExpenses = companyTollExpenses + otherExpenses;
-    const totalAgentCommissions = filteredTrips.reduce(
-      (s, t) => s + Number(t.agentCommissionAmount ?? 0),
-      0
+    const totalBilling = roundCurrency(filteredTrips.reduce((s, t) => s + t.clientBilling, 0));
+    const totalAggregate = roundCurrency(
+      filteredTrips.reduce((s, t) => s + t.aggregatePayment, 0)
     );
-    const pendingAgentCommissions = filteredTrips
-      .filter(
-        (t) =>
-          Number(t.agentCommissionAmount ?? 0) > 0 &&
-          t.agentCommissionStatus !== 'pago' &&
-          !t.agentPaymentId
-      )
-      .reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0);
-    const netResult = filteredTrips.reduce((s, t) => s + t.netResult, 0);
+    const grossProfit = roundCurrency(filteredTrips.reduce((s, t) => s + t.grossProfit, 0));
+    const totalTolls = roundCurrency(filteredTolls.reduce((s, t) => s + t.amount, 0));
+    const companyTollExpenses = roundCurrency(
+      filteredTrips.reduce((s, t) => s + t.tollsPaidByCompany, 0)
+    );
+    const otherExpenses = roundCurrency(filteredTrips.reduce((s, t) => s + t.companyExpenses, 0));
+    const totalExpenses = roundCurrency(companyTollExpenses + otherExpenses);
+    const totalAgentCommissions = roundCurrency(
+      filteredTrips.reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0)
+    );
+    const pendingAgentCommissions = roundCurrency(
+      filteredTrips
+        .filter(
+          (t) =>
+            Number(t.agentCommissionAmount ?? 0) > 0 &&
+            t.agentCommissionStatus !== 'pago' &&
+            !t.agentPaymentId
+        )
+        .reduce((s, t) => s + Number(t.agentCommissionAmount ?? 0), 0)
+    );
+
+    const adjustmentsImpact = computeClosingAdjustmentsImpact({
+      payments,
+      agentPayments,
+      invoices,
+      filteredTripIds,
+      hasActiveFilters,
+    });
+
+    const tripsNetResult = roundCurrency(filteredTrips.reduce((s, t) => s + t.netResult, 0));
+    const netResult = roundCurrency(tripsNetResult + adjustmentsImpact.netAdjustmentImpact);
     const totalKm = filteredTrips.reduce((s, t) => s + t.km, 0);
     const activeDriversCount = drivers.filter((d) => d.status === 'ativo').length;
-    const pendingPayments = filteredTrips
-      .filter((t) => t.paymentStatus === 'pendente')
-      .reduce((s, t) => s + t.aggregatePayment + t.tollsAdvancedByDriver, 0);
-    const paidDriverAmount = filteredTrips
-      .filter((t) => t.paymentStatus === 'pago')
-      .reduce((s, t) => s + t.aggregatePayment + t.tollsAdvancedByDriver, 0);
-    const clientReceivable = filteredTrips
-      .filter((t) => !t.clientBillingStatus || t.clientBillingStatus !== 'recebido')
-      .reduce((s, t) => s + t.clientBilling + t.tollsReimbursedByClient, 0);
-    const collectedClientAmount = filteredTrips
-      .filter((t) => t.clientBillingStatus === 'recebido')
-      .reduce((s, t) => s + t.clientBilling + t.tollsReimbursedByClient, 0);
+    const pendingPayments = roundCurrency(
+      filteredTrips
+        .filter((t) => t.paymentStatus === 'pendente')
+        .reduce((s, t) => s + t.aggregatePayment + t.tollsAdvancedByDriver, 0)
+    );
+    const paidDriverAmount = roundCurrency(
+      filteredTrips
+        .filter((t) => t.paymentStatus === 'pago')
+        .reduce((s, t) => s + t.aggregatePayment + t.tollsAdvancedByDriver, 0)
+    );
+
+    const scopedInvoices = hasActiveFilters
+      ? invoices.filter((inv) => inv.tripIds.some((id) => filteredTripIds.has(id)))
+      : invoices;
+    const recSummary = computeReceivablesSummary(
+      hasActiveFilters ? filteredTrips : trips,
+      scopedInvoices
+    );
+    const clientReceivable = recSummary.totalPendingToReceive;
+    const collectedClientAmount = recSummary.receivedAmount;
+    const collectedClientsPct = recSummary.collectedPct;
 
     const totalDriverObligation = paidDriverAmount + pendingPayments;
     const settledDriversPct =
       totalDriverObligation > 0 ? Math.round((paidDriverAmount / totalDriverObligation) * 100) : 100;
-    const totalClientBase = collectedClientAmount + clientReceivable;
-    const collectedClientsPct =
-      totalClientBase > 0 ? Math.round((collectedClientAmount / totalClientBase) * 100) : 0;
 
-    const marginPct = totalBilling > 0 ? (netResult / totalBilling) * 100 : 0;
+    const effectiveBillingBase = totalBilling + adjustmentsImpact.invoiceAdjustments;
+    const marginPct = effectiveBillingBase > 0 ? (netResult / effectiveBillingBase) * 100 : 0;
     const avgTicket = filteredTrips.length > 0 ? totalBilling / filteredTrips.length : 0;
     const revenuePerKm = totalKm > 0 ? totalBilling / totalKm : 0;
 
@@ -358,6 +401,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       totalExpenses,
       totalAgentCommissions,
       pendingAgentCommissions,
+      adjustmentsImpact,
       netResult,
       tripCount: filteredTrips.length,
       totalKm,
@@ -372,7 +416,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       avgTicket,
       revenuePerKm,
     };
-  }, [filteredTrips, filteredTolls, drivers]);
+  }, [
+    filteredTrips,
+    filteredTolls,
+    filteredTripIds,
+    hasActiveFilters,
+    trips,
+    drivers,
+    invoices,
+    payments,
+    agentPayments,
+  ]);
 
   const byCategory = useMemo(() => {
     const map = new Map<string, { trips: number; billing: number; profit: number }>();
@@ -737,7 +791,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </span>
             </div>
 
-            <div className="flex items-center justify-between pt-2.5 text-xs">
+            <div className="flex items-center justify-between py-2.5 text-xs">
               <span className="flex items-center gap-2.5 font-medium text-[#1D1D1F] dark:text-white">
                 <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#AF52DE] text-white">
                   <ArrowUp className="h-3.5 w-3.5" />
@@ -765,6 +819,48 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </span>
               )}
             </div>
+
+            {metrics.adjustmentsImpact.hasAnyAdjustment && (
+              <div className="flex items-center justify-between pt-2.5 text-xs">
+                <span className="flex items-center gap-2.5 font-medium text-[#1D1D1F] dark:text-white">
+                  <span
+                    className={`flex h-7 w-7 items-center justify-center rounded-full text-white ${
+                      metrics.adjustmentsImpact.netAdjustmentImpact >= 0
+                        ? 'bg-[#34C759]'
+                        : 'bg-[#FF9500]'
+                    }`}
+                  >
+                    {metrics.adjustmentsImpact.netAdjustmentImpact >= 0 ? (
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                  <span>
+                    Ajustes de Fechamento
+                    <span className="block text-[10px] text-[#8E8E93]">
+                      Acertos / faturas ({metrics.adjustmentsImpact.invoiceAdjustments >= 0 ? '+' : ''}
+                      {formatBRL(metrics.adjustmentsImpact.invoiceAdjustments)} cli ·{' '}
+                      {formatBRL(
+                        metrics.adjustmentsImpact.driverAdjustments +
+                          metrics.adjustmentsImpact.agentAdjustments
+                      )}{' '}
+                      rep.)
+                    </span>
+                  </span>
+                </span>
+                <span
+                  className={`font-mono font-semibold ${
+                    metrics.adjustmentsImpact.netAdjustmentImpact >= 0
+                      ? 'text-[#15803D] dark:text-[#30D158]'
+                      : 'text-[#D92D20] dark:text-[#FF453A]'
+                  }`}
+                >
+                  {metrics.adjustmentsImpact.netAdjustmentImpact >= 0 ? '+' : ''}
+                  {formatBRL(metrics.adjustmentsImpact.netAdjustmentImpact)}
+                </span>
+              </div>
+            )}
           </div>
         </div>
 

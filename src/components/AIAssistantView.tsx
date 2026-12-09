@@ -55,6 +55,7 @@ interface AIAssistantViewProps {
   canEdit: boolean;
   isAdmin: boolean;
   preselectDriverRequest?: { driverId: string; nonce: number } | null;
+  duplicateTripRequest?: { trip: Trip; nonce: number } | null;
   manualDraftSignal?: number;
   onOpenDriverModal: () => void;
   onTripSaved: (msg: string) => void;
@@ -90,6 +91,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   canEdit,
   isAdmin,
   preselectDriverRequest,
+  duplicateTripRequest,
   manualDraftSignal,
   onOpenDriverModal,
   onTripSaved,
@@ -140,6 +142,15 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     () => clients.filter((c) => c.status === 'ativo'),
     [clients]
   );
+  const defaultClientLabel = settings?.defaultClientName?.trim() || 'DHL';
+  const defaultClientForDraft = useMemo(() => {
+    const target = defaultClientLabel.toLowerCase();
+    return (
+      activeClients.find((c) => c.name.trim().toLowerCase() === target) ||
+      activeClients.find((c) => c.name.trim().toLowerCase().includes(target)) ||
+      null
+    );
+  }, [activeClients, defaultClientLabel]);
   const activeCategories = useMemo(
     () => categories.filter((c) => c.active).map((c) => c.code),
     [categories]
@@ -175,6 +186,94 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manualDraftSignal]);
+
+  useEffect(() => {
+    if (!duplicateTripRequest?.trip) return;
+    const src = duplicateTripRequest.trip;
+    const matchedDriver = activeDrivers.find((d) => d.id === src.driverId) ?? null;
+    const matchedClient =
+      (src.clientId ? activeClients.find((c) => c.id === src.clientId) : null) ??
+      (src.clientName
+        ? activeClients.find(
+            (c) => c.name.trim().toLowerCase() === src.clientName?.trim().toLowerCase()
+          )
+        : null) ??
+      null;
+    const hasAgent = Boolean(src.agentId || (src.agentCommissionAmount ?? 0) > 0);
+    const matchedAgent = src.agentId
+      ? activeAgents.find((a) => a.id === src.agentId) ?? null
+      : null;
+
+    const clonedTolls: ParsedTollDraft[] = tolls
+      .filter((tl) => tl.tripId === src.id)
+      .map((tl) => ({
+        id: makeId('dtol'),
+        amount: tl.amount,
+        highway: tl.highway || '',
+        plaza: tl.plaza || '',
+        paidBy: tl.paidBy,
+        paymentMethod: tl.paymentMethod,
+        tagOperator: tl.tagOperator,
+        reimbursementStatus: tl.reimbursementStatus,
+        receiptRef: tl.receiptRef || '',
+      }));
+
+    const isCustom = Boolean(src.customNegotiatedPricing);
+    const baseClient =
+      typeof src.pricingSnapshot?.clientBilling === 'number' && src.pricingSnapshot.clientBilling > 0
+        ? src.pricingSnapshot.clientBilling
+        : Math.max(0, src.clientBilling - (src.clientBonusAmount ?? 0));
+    const baseAgg =
+      typeof src.pricingSnapshot?.aggregatePayment === 'number' &&
+      src.pricingSnapshot.aggregatePayment > 0
+        ? src.pricingSnapshot.aggregatePayment
+        : Math.max(
+            0,
+            src.aggregatePayment - (src.driverBonusAmount ?? 0) - (src.driverExtraPayment ?? 0)
+          );
+
+    const newDraft: ParsedTripDraft = {
+      draftId: makeId('dup'),
+      driverMatchId: matchedDriver?.id ?? null,
+      driverMatchedName: matchedDriver?.name ?? null,
+      driverMentionedName: src.driverName,
+      needsDriverClarification: !matchedDriver,
+      vehicleCategory: src.vehicleCategory,
+      vehiclePlate: src.vehiclePlate,
+      needsVehicleClarification: false,
+      clientId: matchedClient?.id ?? '',
+      clientName: matchedClient?.name ?? src.clientName ?? '',
+      agentId: hasAgent ? matchedAgent?.id ?? '__none__' : '__none__',
+      agentName: hasAgent ? matchedAgent?.name ?? src.agentName ?? '' : '',
+      agentCommissionAmount: hasAgent
+        ? Number(
+            src.agentCommissionAmount ??
+              resolveDefaultAgentCommission(src.vehicleCategory, settings?.agentCommissionByCategory)
+          )
+        : 0,
+      agentCommissionManual: hasAgent,
+      km: src.km,
+      tripDate: getLocalIsoDate(),
+      tolls: clonedTolls,
+      companyExpenses: src.companyExpenses || 0,
+      driverExtraPayment: src.driverExtraPayment ?? 0,
+      useCustomNegotiated: isCustom,
+      customClientBilling: isCustom ? baseClient : 0,
+      customAggregatePayment: isCustom ? baseAgg : 0,
+      notes: src.notes?.trim() ? src.notes : `Duplicada de ${src.tripNumber}`,
+      ambiguityReason: matchedDriver
+        ? null
+        : `Motorista original (${src.driverName}) está inativo ou não encontrado. Selecione o motorista.`,
+      source: 'manual',
+    };
+
+    setErrorMsg(null);
+    setAssistantMsg(
+      `Rota ${src.tripNumber} (${src.driverName} · ${src.km} km) duplicada com a data de hoje. Revise ou clique em Confirmar e Salvar.`
+    );
+    setDrafts((prev) => [newDraft, ...prev]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [duplicateTripRequest?.nonce]);
 
   const simAgentCommission = useMemo(
     () =>
@@ -307,8 +406,9 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
               matchedDriver?.defaultPlate ||
               '',
             needsVehicleClarification: Boolean(t.needsVehicleClarification),
-            clientId: matchedClient?.id ?? '',
-            clientName: matchedClient?.name ?? '',
+            clientId: matchedClient?.id ?? defaultClientForDraft?.id ?? '',
+            clientName:
+              matchedClient?.name ?? defaultClientForDraft?.name ?? defaultClientLabel,
             agentId: defaultAgentForDraft?.id ?? '',
             agentName: defaultAgentForDraft?.name ?? '',
             agentCommissionAmount: resolveDefaultAgentCommission(
@@ -524,8 +624,8 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         vehicleCategory: chosenCat,
         vehiclePlate: matchingVehicle?.plate || driver?.defaultPlate || '',
         needsVehicleClarification: Boolean(driver && driver.vehicles.length > 1 && !categoryOverride),
-        clientId: '',
-        clientName: '',
+        clientId: defaultClientForDraft?.id ?? '',
+        clientName: defaultClientForDraft?.name ?? defaultClientLabel,
         agentId: withAgentOverride ? defAgent?.id ?? '' : '__none__',
         agentName: withAgentOverride ? defAgent?.name ?? '' : '',
         agentCommissionAmount: withAgentOverride
@@ -593,6 +693,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         vehicleCategory: draft.vehicleCategory,
         vehiclePlate: draft.vehiclePlate,
         client,
+        clientName: client?.name || draft.clientName || undefined,
         agent,
         agentCommissionAmount: agentComm,
         km: draft.km,
@@ -675,6 +776,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
           vehicleCategory: draft.vehicleCategory,
           vehiclePlate: draft.vehiclePlate,
           client,
+          clientName: client?.name || draft.clientName || undefined,
           agent,
           agentCommissionAmount: agentComm,
           km: draft.km,
@@ -1457,29 +1559,39 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
                       Cliente (opcional)
                     </label>
-                    <select
-                      value={draft.clientId}
-                      onChange={(e) => {
-                        const cli = activeClients.find((c) => c.id === e.target.value);
-                        updateDraft(draft.draftId, (cur) => ({
-                          ...cur,
-                          clientId: cli?.id ?? '',
-                          clientName: cli?.name ?? '',
-                          tolls: cur.tolls.map((t) => ({
-                            ...t,
-                            reimbursementStatus: cli?.defaultTollRule ?? t.reimbursementStatus,
-                          })),
-                        }));
-                      }}
-                      className="ios-input mt-1.5 w-full py-2"
-                    >
-                      <option value="">Padrão / Não informado</option>
-                      {activeClients.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
+                      <select
+                        value={draft.clientId || (!draft.clientName ? '__unlinked__' : '')}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__unlinked__') {
+                            updateDraft(draft.draftId, (cur) => ({
+                              ...cur,
+                              clientId: '',
+                              clientName: '',
+                            }));
+                            return;
+                          }
+                          const cli = activeClients.find((c) => c.id === val);
+                          updateDraft(draft.draftId, (cur) => ({
+                            ...cur,
+                            clientId: cli?.id ?? '',
+                            clientName: cli?.name ?? defaultClientLabel,
+                            tolls: cur.tolls.map((t) => ({
+                              ...t,
+                              reimbursementStatus: cli?.defaultTollRule ?? t.reimbursementStatus,
+                            })),
+                          }));
+                        }}
+                        className="ios-input mt-1.5 w-full py-2"
+                      >
+                        <option value="">{defaultClientLabel} (Cliente Padrão)</option>
+                        <option value="__unlinked__">Sem cliente vinculado</option>
+                        {activeClients.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
                   </div>
 
                   <div>

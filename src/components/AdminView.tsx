@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Cloud,
+  CloudOff,
   Download,
   Edit3,
   FileSpreadsheet,
@@ -30,11 +32,16 @@ import {
 } from '../lib/pricing';
 import {
   applyBonusCampaignsToPendingTrips,
+  buildFullWorkspaceBackupPayload,
+  connectGoogleCloudSync,
   createTripWithTolls,
   deleteClientAdmin,
   deleteVehicleCategoryAdmin,
+  disconnectGoogleCloudSync,
+  forceCloudResync,
   makeId,
   resetWorkspaceForFreshStart,
+  restoreWorkspaceFromBackup,
   saveBonusCampaigns,
   saveClient,
   saveDriverWithPII,
@@ -62,6 +69,7 @@ import type {
   AuditLog,
   Client,
   ClientInvoice,
+  CloudSyncStatus,
   Driver,
   Payment,
   PricingTableDoc,
@@ -93,6 +101,7 @@ interface AdminViewProps {
   payments: Payment[];
   agentPayments?: AgentCommissionPayment[];
   clientInvoices: ClientInvoice[];
+  cloudSyncStatus?: CloudSyncStatus;
   onNotify: (msg: string) => void;
 }
 
@@ -126,11 +135,23 @@ export const AdminView: React.FC<AdminViewProps> = ({
   payments,
   agentPayments = [],
   clientInvoices,
+  cloudSyncStatus,
   onNotify,
 }) => {
   const [tab, setTab] = useState<AdminTab>('tabelas');
   const [auditSearch, setAuditSearch] = useState('');
   const [syncingTeam, setSyncingTeam] = useState(false);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [restorePreview, setRestorePreview] = useState<{
+    filename: string;
+    rawJson: string;
+    driversCount: number;
+    tripsCount: number;
+    paymentsCount: number;
+    invoicesCount: number;
+  } | null>(null);
+  const backupRestoreInputRef = useRef<HTMLInputElement | null>(null);
 
   // Bulk CSV/Excel Import
   type ImportTarget = 'drivers' | 'clients' | 'trips';
@@ -743,21 +764,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   };
 
   const handleDownloadBackup = () => {
-    const backup = {
-      exportedAt: new Date().toISOString(),
-      app: 'EL NATHAN INTELIGENTE',
-      drivers,
-      agents,
-      clients,
-      vehicleCategories: categories,
-      pricingTable: pricingTableDoc,
-      trips,
-      tolls,
-      payments,
-      agentPayments,
-      clientInvoices,
-      settings,
-    };
+    const backup = buildFullWorkspaceBackupPayload();
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -765,7 +772,97 @@ export const AdminView: React.FC<AdminViewProps> = ({
     a.download = `elnathan_backup_${getLocalIsoDate()}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    onNotify('Backup JSON gerado e baixado.');
+    onNotify('Backup JSON completo gerado e baixado.');
+  };
+
+  const handleSelectBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (!parsed || !Array.isArray(parsed.drivers) || !Array.isArray(parsed.trips)) {
+        onNotify('Arquivo JSON incompatível com backup do EL NATHAN INTELIGENTE.');
+        return;
+      }
+      setRestorePreview({
+        filename: file.name,
+        rawJson: text,
+        driversCount: parsed.drivers.length,
+        tripsCount: parsed.trips.length,
+        paymentsCount: Array.isArray(parsed.payments) ? parsed.payments.length : 0,
+        invoicesCount: Array.isArray(parsed.clientInvoices) ? parsed.clientInvoices.length : 0,
+      });
+    } catch {
+      onNotify('Não foi possível ler o arquivo JSON selecionado.');
+    }
+  };
+
+  const handleConfirmRestoreBackup = async () => {
+    if (!restorePreview || !isAdmin) return;
+    setRestoreBusy(true);
+    try {
+      const res = await restoreWorkspaceFromBackup({
+        user,
+        authorizedUids,
+        rawJson: restorePreview.rawJson,
+      });
+      setRestorePreview(null);
+      onNotify(
+        `Backup restaurado: ${res.driversCount} motorista(s), ${res.tripsCount} viagem(ns) e ${res.paymentsCount} pagamento(s).`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao restaurar backup JSON.');
+    } finally {
+      setRestoreBusy(false);
+    }
+  };
+
+  const handleForceCloudResync = async () => {
+    setCloudBusy(true);
+    try {
+      const res = await forceCloudResync(user);
+      if (res.state === 'synced') {
+        onNotify('Sincronização com a nuvem Firebase concluída.');
+      } else {
+        onNotify(res.lastError || 'Não foi possível conectar à nuvem no momento.');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Falha na sincronização com a nuvem.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleConnectGoogleCloud = async () => {
+    setCloudBusy(true);
+    try {
+      const res = await connectGoogleCloudSync(user);
+      if (res.state === 'synced') {
+        onNotify(
+          `Conta Google conectada (${res.firebaseEmail || 'ativa'}) e dados sincronizados.`
+        );
+      } else {
+        onNotify(res.lastError || 'Autenticação concluída. Aguardando sincronização.');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao conectar conta Google.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleDisconnectGoogleCloud = async () => {
+    setCloudBusy(true);
+    try {
+      await disconnectGoogleCloudSync(user);
+      onNotify('Sessão Google desconectada. Sistema mantido com cópia local.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao desconectar conta Google.');
+    } finally {
+      setCloudBusy(false);
+    }
   };
 
   const handleResetWorkspace = async () => {
@@ -2247,77 +2344,230 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </div>
           </form>
 
-          <div className="ios-card p-6">
-            <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
-              Backup Completo dos Dados
-            </h3>
-            <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
-              Exporte uma cópia integral de motoristas, clientes, viagens, pedágios, pagamentos e tabelas oficiais em formato JSON.
-            </p>
-            <div className="mt-4 grid grid-cols-3 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]">
-              <div>
-                <span>Viagens</span>
-                <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
-                  {trips.length}
-                </p>
-              </div>
-              <div>
-                <span>Motoristas</span>
-                <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
-                  {drivers.length}
-                </p>
-              </div>
-              <div>
-                <span>Pagamentos</span>
-                <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
-                  {payments.length}
-                </p>
-              </div>
-            </div>
-            <div className="mt-5 flex flex-wrap items-center gap-3">
-              <button type="button" onClick={handleDownloadBackup} className="ios-btn-primary">
-                <Download className="h-4 w-4" />
-                Baixar Backup JSON
-              </button>
-
-              {isAdmin && !confirmResetWorkspace && (
-                <button
-                  type="button"
-                  onClick={() => setConfirmResetWorkspace(true)}
-                  className="ios-btn-secondary text-[#D92D20] dark:text-[#FF453A]"
+          <div className="space-y-6">
+            <div className="ios-card p-6">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                    Sincronização em Nuvem (Firebase)
+                  </h3>
+                  <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                    Mantém viagens, motoristas, pedágios e acertos sincronizados entre dispositivos em tempo real.
+                  </p>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                    cloudSyncStatus?.state === 'synced'
+                      ? 'bg-[#34C759]/12 text-[#15803D] dark:bg-[#30D158]/15 dark:text-[#30D158]'
+                      : cloudSyncStatus?.state === 'syncing'
+                      ? 'bg-[#007AFF]/12 text-[#0051D5] dark:bg-[#0A84FF]/20 dark:text-[#64D2FF]'
+                      : 'bg-amber-500/12 text-[#B45309] dark:text-[#FF9F0A]'
+                  }`}
                 >
-                  <RotateCcw className="h-4 w-4" />
-                  Zerar Tudo (Novo Início)
-                </button>
-              )}
-            </div>
+                  {cloudSyncStatus?.state === 'synced' ? (
+                    <Cloud className="h-3.5 w-3.5" />
+                  ) : (
+                    <CloudOff className="h-3.5 w-3.5" />
+                  )}
+                  {cloudSyncStatus?.state === 'synced'
+                    ? 'Sincronizado'
+                    : cloudSyncStatus?.state === 'syncing'
+                    ? 'Sincronizando...'
+                    : cloudSyncStatus?.state === 'error'
+                    ? 'Atenção na Nuvem'
+                    : 'Modo Local'}
+                </span>
+              </div>
 
-            {isAdmin && confirmResetWorkspace && (
-              <div className="mt-4 rounded-[14px] border border-red-300/70 bg-red-50 p-4 text-xs text-red-900 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-200">
-                <p className="font-bold">Confirmar limpeza completa?</p>
-                <p className="mt-1 leading-relaxed">
-                  Isso apaga motoristas, clientes, viagens, pedágios, pagamentos e faturas locais, mantendo suas tabelas de preço padrão e categorias de veículos.
-                </p>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={resettingWorkspace}
-                    onClick={handleResetWorkspace}
-                    className="rounded-[10px] bg-[#D92D20] px-3.5 py-2 font-semibold text-white hover:bg-[#B42318] disabled:opacity-50"
-                  >
-                    {resettingWorkspace ? 'Zerando...' : 'Sim, Zerar Agora'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={resettingWorkspace}
-                    onClick={() => setConfirmResetWorkspace(false)}
-                    className="ios-btn-secondary py-2 text-xs"
-                  >
-                    Cancelar
-                  </button>
+              <div className="mt-4 grid grid-cols-1 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs sm:grid-cols-2 dark:bg-[#2C2C2E]">
+                <div>
+                  <span className="text-[#636366] dark:text-[#AEAEB2]">Sessão Firebase</span>
+                  <p className="mt-0.5 font-semibold text-[#1D1D1F] dark:text-white">
+                    {cloudSyncStatus?.firebaseEmail
+                      ? cloudSyncStatus.firebaseEmail
+                      : cloudSyncStatus?.firebaseUid
+                      ? cloudSyncStatus.isAnonymous
+                        ? 'Sessão Anônima Ativa'
+                        : 'Conectado'
+                      : 'Não conectado à nuvem'}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[#636366] dark:text-[#AEAEB2]">Última Sincronização</span>
+                  <p className="mt-0.5 font-mono font-semibold text-[#1D1D1F] dark:text-white">
+                    {cloudSyncStatus?.lastSyncedAt
+                      ? new Date(cloudSyncStatus.lastSyncedAt).toLocaleString('pt-BR')
+                      : 'Aguardando'}
+                  </p>
                 </div>
               </div>
-            )}
+
+              {cloudSyncStatus?.lastError && (
+                <div className="mt-3 rounded-[12px] border border-amber-300/60 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+                  {cloudSyncStatus.lastError}
+                </div>
+              )}
+
+              <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={handleForceCloudResync}
+                  className="ios-btn-secondary"
+                >
+                  <RefreshCw className={`h-4 w-4 ${cloudBusy ? 'animate-spin' : ''}`} />
+                  Forçar Sincronização
+                </button>
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={handleConnectGoogleCloud}
+                  className="ios-btn-primary"
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  {cloudSyncStatus?.firebaseEmail
+                    ? 'Trocar Conta Google'
+                    : 'Conectar Conta Google (Multi-Dispositivo)'}
+                </button>
+                {cloudSyncStatus?.firebaseEmail && (
+                  <button
+                    type="button"
+                    disabled={cloudBusy}
+                    onClick={handleDisconnectGoogleCloud}
+                    className="ios-btn-secondary text-[#636366]"
+                  >
+                    Desconectar Google
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="ios-card p-6">
+              <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                Backup e Restauração de Dados
+              </h3>
+              <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Exporte ou restaure uma cópia integral de motoristas (inclusive dados privados), agenciadores, clientes, viagens, pedágios, pagamentos e tabelas oficiais em JSON.
+              </p>
+              <div className="mt-4 grid grid-cols-3 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]">
+                <div>
+                  <span>Viagens</span>
+                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                    {trips.length}
+                  </p>
+                </div>
+                <div>
+                  <span>Motoristas</span>
+                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                    {drivers.length}
+                  </p>
+                </div>
+                <div>
+                  <span>Pagamentos</span>
+                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                    {payments.length}
+                  </p>
+                </div>
+              </div>
+
+              <input
+                ref={backupRestoreInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleSelectBackupFile}
+                className="hidden"
+              />
+
+              <div className="mt-5 flex flex-wrap items-center gap-3">
+                <button type="button" onClick={handleDownloadBackup} className="ios-btn-primary">
+                  <Download className="h-4 w-4" />
+                  Baixar Backup JSON
+                </button>
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={restoreBusy}
+                    onClick={() => backupRestoreInputRef.current?.click()}
+                    className="ios-btn-secondary"
+                  >
+                    <Upload className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                    Restaurar Backup JSON
+                  </button>
+                )}
+
+                {isAdmin && !confirmResetWorkspace && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetWorkspace(true)}
+                    className="ios-btn-secondary text-[#D92D20] dark:text-[#FF453A]"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    Zerar Tudo (Novo Início)
+                  </button>
+                )}
+              </div>
+
+              {isAdmin && restorePreview && (
+                <div className="mt-4 rounded-[14px] border border-[#007AFF]/30 bg-[#007AFF]/5 p-4 text-xs dark:border-[#0A84FF]/35 dark:bg-[#0A84FF]/10">
+                  <p className="font-bold text-[#1D1D1F] dark:text-white">
+                    Confirmar restauração de "{restorePreview.filename}"?
+                  </p>
+                  <p className="mt-1 text-[#636366] dark:text-[#AEAEB2]">
+                    Conteúdo identificado: <strong>{restorePreview.driversCount}</strong> motorista(s),{' '}
+                    <strong>{restorePreview.tripsCount}</strong> viagem(ns),{' '}
+                    <strong>{restorePreview.paymentsCount}</strong> pagamento(s) e{' '}
+                    <strong>{restorePreview.invoicesCount}</strong> fatura(s). Os dados atuais serão substituídos pelos do backup.
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={restoreBusy}
+                      onClick={handleConfirmRestoreBackup}
+                      className="ios-btn-primary py-2 text-xs"
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      {restoreBusy ? 'Restaurando...' : 'Sim, Restaurar Backup'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={restoreBusy}
+                      onClick={() => setRestorePreview(null)}
+                      className="ios-btn-secondary py-2 text-xs"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isAdmin && confirmResetWorkspace && (
+                <div className="mt-4 rounded-[14px] border border-red-300/70 bg-red-50 p-4 text-xs text-red-900 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-200">
+                  <p className="font-bold">Confirmar limpeza completa?</p>
+                  <p className="mt-1 leading-relaxed">
+                    Isso apaga motoristas, clientes, viagens, pedágios, pagamentos e faturas locais, mantendo suas tabelas de preço padrão e categorias de veículos.
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={resettingWorkspace}
+                      onClick={handleResetWorkspace}
+                      className="rounded-[10px] bg-[#D92D20] px-3.5 py-2 font-semibold text-white hover:bg-[#B42318] disabled:opacity-50"
+                    >
+                      {resettingWorkspace ? 'Zerando...' : 'Sim, Zerar Agora'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resettingWorkspace}
+                      onClick={() => setConfirmResetWorkspace(false)}
+                      className="ios-btn-secondary py-2 text-xs"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

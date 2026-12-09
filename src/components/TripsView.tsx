@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Ban, Copy, Edit3, Eye, History, RotateCcw, Search, Trash2, Truck, X } from 'lucide-react';
+import { Ban, Copy, CopyPlus, Edit3, Eye, History, RotateCcw, Search, Trash2, Truck, X } from 'lucide-react';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import {
   calculateTripFinancials,
@@ -29,6 +29,7 @@ interface TripsViewProps {
   canEdit: boolean;
   isAdmin: boolean;
   editTripRequest?: { tripId: string; nonce: number } | null;
+  onDuplicateTrip?: (trip: Trip) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -65,13 +66,18 @@ export const TripsView: React.FC<TripsViewProps> = ({
   canEdit,
   isAdmin,
   editTripRequest,
+  onDuplicateTrip,
   onNotify,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [driverFilter, setDriverFilter] = useState('');
+  const [clientFilter, setClientFilter] = useState('');
+  const [agentFilter, setAgentFilter] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const PAGE_SIZE = 25;
   const [selectedTrip, setSelectedTrip] = useState<Trip | null>(null);
   const [editingTrip, setEditingTrip] = useState<Trip | null>(null);
   const [confirmAction, setConfirmAction] = useState<'cancel' | 'delete' | null>(null);
@@ -119,11 +125,39 @@ export const TripsView: React.FC<TripsViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editTripRequest]);
 
+  const clientFilterOptions = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const c of clients) {
+      names.set(c.name.trim().toLowerCase(), c.name.trim());
+    }
+    for (const t of trips) {
+      const n = t.clientName?.trim();
+      if (n && !names.has(n.toLowerCase())) {
+        names.set(n.toLowerCase(), n);
+      }
+    }
+    return Array.from(names.values()).sort((a, b) => a.localeCompare(b));
+  }, [clients, trips]);
+
   const filteredTrips = useMemo(() => {
     const q = search.trim().toLowerCase();
     return trips.filter((t) => {
       if (statusFilter && t.paymentStatus !== statusFilter) return false;
       if (driverFilter && t.driverId !== driverFilter) return false;
+      if (clientFilter) {
+        if (clientFilter === '__NO_CLIENT__') {
+          if (t.clientName?.trim()) return false;
+        } else if ((t.clientName ?? '').trim().toLowerCase() !== clientFilter.toLowerCase()) {
+          return false;
+        }
+      }
+      if (agentFilter) {
+        if (agentFilter === '__NO_AGENT__') {
+          if (t.agentId || (t.agentCommissionAmount ?? 0) > 0) return false;
+        } else if (t.agentId !== agentFilter) {
+          return false;
+        }
+      }
       if (dateFrom && t.tripDate < dateFrom) return false;
       if (dateTo && t.tripDate > dateTo) return false;
       if (!q) return true;
@@ -135,7 +169,18 @@ export const TripsView: React.FC<TripsViewProps> = ({
         (t.clientName ?? '').toLowerCase().includes(q)
       );
     });
-  }, [trips, search, statusFilter, driverFilter, dateFrom, dateTo]);
+  }, [trips, search, statusFilter, driverFilter, clientFilter, agentFilter, dateFrom, dateTo]);
+
+  React.useEffect(() => {
+    setCurrentPage(1);
+  }, [search, statusFilter, driverFilter, clientFilter, agentFilter, dateFrom, dateTo]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredTrips.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedTrips = useMemo(
+    () => filteredTrips.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filteredTrips, safePage]
+  );
 
   const filteredTotals = useMemo(() => {
     const active = filteredTrips.filter((t) => t.paymentStatus !== 'cancelada');
@@ -385,7 +430,9 @@ export const TripsView: React.FC<TripsViewProps> = ({
     await handleDeleteTrip(selectedTrip);
   };
 
-  const hasFilters = Boolean(search || statusFilter || driverFilter || dateFrom || dateTo);
+  const hasFilters = Boolean(
+    search || statusFilter || driverFilter || clientFilter || agentFilter || dateFrom || dateTo
+  );
 
   return (
     <div className="space-y-6">
@@ -459,6 +506,42 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 ))}
               </select>
             </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                Cliente
+              </label>
+              <select
+                value={clientFilter}
+                onChange={(e) => setClientFilter(e.target.value)}
+                className="ios-input mt-1 py-1.5 text-xs"
+              >
+                <option value="">Todos</option>
+                <option value="__NO_CLIENT__">Sem cliente</option>
+                {clientFilterOptions.map((cName) => (
+                  <option key={cName} value={cName}>
+                    {cName}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                Agenciador
+              </label>
+              <select
+                value={agentFilter}
+                onChange={(e) => setAgentFilter(e.target.value)}
+                className="ios-input mt-1 py-1.5 text-xs"
+              >
+                <option value="">Todos</option>
+                <option value="__NO_AGENT__">Sem agenciador</option>
+                {agents.map((ag) => (
+                  <option key={ag.id} value={ag.id}>
+                    {ag.name}
+                  </option>
+                ))}
+              </select>
+            </div>
             {hasFilters && (
               <button
                 type="button"
@@ -466,6 +549,8 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   setSearch('');
                   setStatusFilter('');
                   setDriverFilter('');
+                  setClientFilter('');
+                  setAgentFilter('');
                   setDateFrom('');
                   setDateTo('');
                 }}
@@ -511,176 +596,368 @@ export const TripsView: React.FC<TripsViewProps> = ({
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-black/[0.06] bg-black/[0.02] text-[11px] font-semibold tracking-wide text-[#636366] uppercase dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-[#AEAEB2]">
-                  <th className="px-5 py-3">ID</th>
-                  <th className="px-3 py-3">Data</th>
-                  <th className="px-3 py-3">Motorista</th>
-                  <th className="px-3 py-3">Veículo</th>
-                  <th className="px-3 py-3">Cliente</th>
-                  <th className="px-3 py-3 text-right">KM</th>
-                  <th className="px-3 py-3 text-right">Faturado</th>
-                  <th className="px-3 py-3 text-right">Agregado</th>
-                  <th className="px-3 py-3 text-right">Lucro Bruto</th>
-                  <th className="px-3 py-3 text-right">Pedágios</th>
-                  <th className="px-3 py-3 text-right">Lucro (Res. Final)</th>
-                  <th className="px-3 py-3">Status</th>
-                  <th className="px-5 py-3 text-right">Ações</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
-                {filteredTrips.map((trip) => (
-                  <tr
-                    key={trip.id}
-                    className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-                  >
-                    <td className="px-5 py-3 font-mono text-xs font-semibold text-[#1D1D1F] dark:text-white">
-                      {trip.tripNumber}
-                    </td>
-                    <td className="px-3 py-3 font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {trip.tripDate}
-                    </td>
-                    <td className="px-3 py-3 font-medium text-[#1D1D1F] dark:text-white">
-                      {trip.driverName}
-                    </td>
-                    <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {trip.vehicleCategory} · {trip.vehiclePlate}
-                    </td>
-                    <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {trip.clientName || '—'}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs">{trip.km} km</td>
-                    <td className="px-3 py-3 text-right font-mono text-xs font-medium">
-                      <span>{formatBRL(trip.clientBilling)}</span>
-                      {(trip.clientBonusAmount ?? 0) > 0 && (
-                        <span className="block text-[10px] font-semibold text-[#007AFF] dark:text-[#0A84FF]">
-                          +{formatBRL(trip.clientBonusAmount ?? 0)} bonif.
+          <>
+            {/* Mobile Card List */}
+            <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+              {paginatedTrips.map((trip) => (
+                <div key={trip.id} className="space-y-3 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-bold text-[#1D1D1F] dark:text-white">
+                          {trip.tripNumber}
                         </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs">
-                      <span>{formatBRL(trip.aggregatePayment)}</span>
-                      {(trip.driverBonusAmount ?? 0) > 0 && (
-                        <span className="block text-[10px] font-semibold text-[#15803D] dark:text-[#30D158]">
-                          +{formatBRL(trip.driverBonusAmount ?? 0)} bonif.
+                        <span className="font-mono text-[11px] text-[#8E8E93]">
+                          {trip.tripDate}
                         </span>
-                      )}
-                      {(trip.driverExtraPayment ?? 0) > 0 && (
-                        <span className="block text-[10px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
-                          +{formatBRL(trip.driverExtraPayment ?? 0)} adic.
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {formatBRL(trip.grossProfit)}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs">
-                      {formatBRL(trip.tollsTotal)}
-                    </td>
-                    <td
-                      className={`px-3 py-3 text-right font-mono text-xs font-semibold ${
-                        trip.netResult >= 0
-                          ? 'text-[#15803D] dark:text-[#30D158]'
-                          : 'text-[#D92D20] dark:text-[#FF453A]'
-                      }`}
-                    >
-                      <span>{formatBRL(trip.netResult)}</span>
-                      {(trip.agentCommissionAmount ?? 0) > 0 && (
-                        <span className="block text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
-                          -{formatBRL(trip.agentCommissionAmount ?? 0)}{' '}
-                          {trip.agentName ? trip.agentName.split(' ')[0] : 'agenc.'}
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-3 text-xs font-semibold">
+                      </div>
+                      <p className="mt-0.5 text-sm font-semibold text-[#1D1D1F] dark:text-white">
+                        {trip.driverName}
+                      </p>
+                      <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {trip.vehicleCategory} · {trip.vehiclePlate} · {trip.km} km
+                        {trip.clientName ? ` · ${trip.clientName}` : ''}
+                      </p>
+                    </div>
+                    <div className="text-right">
                       <span
-                        className={
+                        className={`text-xs font-semibold ${
                           trip.paymentStatus === 'pago'
                             ? 'text-[#15803D] dark:text-[#30D158]'
                             : trip.paymentStatus === 'pendente'
                             ? 'text-[#B45309] dark:text-[#FF9F0A]'
                             : 'text-[#D92D20] dark:text-[#FF453A]'
-                        }
+                        }`}
                       >
                         {STATUS_LABEL[trip.paymentStatus] || trip.paymentStatus}
                       </span>
                       {trip.paymentStatus !== 'cancelada' && (
                         <p className="mt-0.5 text-[10px] font-medium text-[#636366] dark:text-[#AEAEB2]">
                           {CLIENT_BILLING_LABEL[trip.clientBillingStatus || 'a_faturar']}
-                          {trip.clientInvoiceNumber ? ` · ${trip.clientInvoiceNumber}` : ''}
                         </p>
                       )}
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleCopyTripSummary(trip)}
-                          className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
-                          title="Copiar resumo para WhatsApp"
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setConfirmAction(null);
-                            setSelectedTrip(trip);
-                          }}
-                          className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
-                          title="Ver detalhes"
-                        >
-                          <Eye className="h-4 w-4" />
-                        </button>
-                        {canEdit && (trip.paymentStatus !== 'pago' || isAdmin) && (
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 rounded-[12px] bg-[#F2F2F7] p-2.5 text-xs dark:bg-[#2C2C2E]">
+                    <div>
+                      <span className="block text-[10px] text-[#636366] dark:text-[#AEAEB2]">
+                        Faturado
+                      </span>
+                      <span className="font-mono font-semibold text-[#1D1D1F] dark:text-white">
+                        {formatBRL(trip.clientBilling)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] text-[#636366] dark:text-[#AEAEB2]">
+                        Agregado
+                      </span>
+                      <span className="font-mono font-semibold text-[#1D1D1F] dark:text-white">
+                        {formatBRL(trip.aggregatePayment)}
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="block text-[10px] text-[#636366] dark:text-[#AEAEB2]">
+                        Lucro Final
+                      </span>
+                      <span
+                        className={`font-mono font-bold ${
+                          trip.netResult >= 0
+                            ? 'text-[#15803D] dark:text-[#30D158]'
+                            : 'text-[#D92D20] dark:text-[#FF453A]'
+                        }`}
+                      >
+                        {formatBRL(trip.netResult)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyTripSummary(trip)}
+                      className="ios-btn-secondary px-2.5 py-1.5 text-xs"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Copiar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmAction(null);
+                        setSelectedTrip(trip);
+                      }}
+                      className="ios-btn-secondary px-2.5 py-1.5 text-xs"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      Ver
+                    </button>
+                    {canEdit && onDuplicateTrip && (
+                      <button
+                        type="button"
+                        onClick={() => onDuplicateTrip(trip)}
+                        className="ios-btn-secondary px-2.5 py-1.5 text-xs text-[#007AFF] dark:text-[#0A84FF]"
+                      >
+                        <CopyPlus className="h-3.5 w-3.5" />
+                        Duplicar
+                      </button>
+                    )}
+                    {canEdit && (trip.paymentStatus !== 'pago' || isAdmin) && (
+                      <button
+                        type="button"
+                        onClick={() => openEdit(trip)}
+                        className="ios-btn-secondary px-2.5 py-1.5 text-xs text-[#007AFF] dark:text-[#0A84FF]"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        Editar
+                      </button>
+                    )}
+                    {isAdmin &&
+                      (confirmRowDeleteId === trip.id ? (
+                        <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => openEdit(trip)}
-                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#007AFF] hover:bg-[#007AFF]/10 dark:text-[#0A84FF] dark:hover:bg-[#0A84FF]/20"
-                            title="Editar / Corrigir rota"
+                            disabled={saving}
+                            onClick={() => handleDeleteTrip(trip)}
+                            className="rounded-lg bg-[#D92D20] px-2.5 py-1.5 text-xs font-semibold text-white dark:bg-[#FF453A]"
                           >
-                            <Edit3 className="h-3.5 w-3.5" />
-                            <span className="hidden xl:inline">Editar</span>
+                            {saving ? '...' : 'Confirmar'}
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRowDeleteId(null)}
+                            className="ios-btn-secondary px-2.5 py-1.5 text-xs"
+                          >
+                            Não
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRowDeleteId(trip.id)}
+                          className="ios-btn-secondary px-2.5 py-1.5 text-xs text-[#D92D20] dark:text-[#FF453A]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Excluir
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-black/[0.06] bg-black/[0.02] text-[11px] font-semibold tracking-wide text-[#636366] uppercase dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-[#AEAEB2]">
+                    <th className="px-5 py-3">ID</th>
+                    <th className="px-3 py-3">Data</th>
+                    <th className="px-3 py-3">Motorista</th>
+                    <th className="px-3 py-3">Veículo</th>
+                    <th className="px-3 py-3">Cliente</th>
+                    <th className="px-3 py-3 text-right">KM</th>
+                    <th className="px-3 py-3 text-right">Faturado</th>
+                    <th className="px-3 py-3 text-right">Agregado</th>
+                    <th className="px-3 py-3 text-right">Lucro Bruto</th>
+                    <th className="px-3 py-3 text-right">Pedágios</th>
+                    <th className="px-3 py-3 text-right">Lucro (Res. Final)</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-5 py-3 text-right">Ações</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                  {paginatedTrips.map((trip) => (
+                    <tr
+                      key={trip.id}
+                      className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                    >
+                      <td className="px-5 py-3 font-mono text-xs font-semibold text-[#1D1D1F] dark:text-white">
+                        {trip.tripNumber}
+                      </td>
+                      <td className="px-3 py-3 font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {trip.tripDate}
+                      </td>
+                      <td className="px-3 py-3 font-medium text-[#1D1D1F] dark:text-white">
+                        {trip.driverName}
+                      </td>
+                      <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {trip.vehicleCategory} · {trip.vehiclePlate}
+                      </td>
+                      <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {trip.clientName || '—'}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs">{trip.km} km</td>
+                      <td className="px-3 py-3 text-right font-mono text-xs font-medium">
+                        <span>{formatBRL(trip.clientBilling)}</span>
+                        {(trip.clientBonusAmount ?? 0) > 0 && (
+                          <span className="block text-[10px] font-semibold text-[#007AFF] dark:text-[#0A84FF]">
+                            +{formatBRL(trip.clientBonusAmount ?? 0)} bonif.
+                          </span>
                         )}
-                        {isAdmin &&
-                          (confirmRowDeleteId === trip.id ? (
-                            <span className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={saving}
-                                onClick={() => handleDeleteTrip(trip)}
-                                className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
-                              >
-                                {saving ? '...' : 'Excluir'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmRowDeleteId(null)}
-                                className="ios-btn-secondary px-2 py-1 text-[11px]"
-                              >
-                                Não
-                              </button>
-                            </span>
-                          ) : (
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs">
+                        <span>{formatBRL(trip.aggregatePayment)}</span>
+                        {(trip.driverBonusAmount ?? 0) > 0 && (
+                          <span className="block text-[10px] font-semibold text-[#15803D] dark:text-[#30D158]">
+                            +{formatBRL(trip.driverBonusAmount ?? 0)} bonif.
+                          </span>
+                        )}
+                        {(trip.driverExtraPayment ?? 0) > 0 && (
+                          <span className="block text-[10px] font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                            +{formatBRL(trip.driverExtraPayment ?? 0)} adic.
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {formatBRL(trip.grossProfit)}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs">
+                        {formatBRL(trip.tollsTotal)}
+                      </td>
+                      <td
+                        className={`px-3 py-3 text-right font-mono text-xs font-semibold ${
+                          trip.netResult >= 0
+                            ? 'text-[#15803D] dark:text-[#30D158]'
+                            : 'text-[#D92D20] dark:text-[#FF453A]'
+                        }`}
+                      >
+                        <span>{formatBRL(trip.netResult)}</span>
+                        {(trip.agentCommissionAmount ?? 0) > 0 && (
+                          <span className="block text-[10px] font-medium text-[#B45309] dark:text-[#FF9F0A]">
+                            -{formatBRL(trip.agentCommissionAmount ?? 0)}{' '}
+                            {trip.agentName ? trip.agentName.split(' ')[0] : 'agenc.'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-3 text-xs font-semibold">
+                        <span
+                          className={
+                            trip.paymentStatus === 'pago'
+                              ? 'text-[#15803D] dark:text-[#30D158]'
+                              : trip.paymentStatus === 'pendente'
+                              ? 'text-[#B45309] dark:text-[#FF9F0A]'
+                              : 'text-[#D92D20] dark:text-[#FF453A]'
+                          }
+                        >
+                          {STATUS_LABEL[trip.paymentStatus] || trip.paymentStatus}
+                        </span>
+                        {trip.paymentStatus !== 'cancelada' && (
+                          <p className="mt-0.5 text-[10px] font-medium text-[#636366] dark:text-[#AEAEB2]">
+                            {CLIENT_BILLING_LABEL[trip.clientBillingStatus || 'a_faturar']}
+                            {trip.clientInvoiceNumber ? ` · ${trip.clientInvoiceNumber}` : ''}
+                          </p>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyTripSummary(trip)}
+                            className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
+                            title="Copiar resumo para WhatsApp"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmAction(null);
+                              setSelectedTrip(trip);
+                            }}
+                            className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
+                            title="Ver detalhes"
+                          >
+                            <Eye className="h-4 w-4" />
+                          </button>
+                          {canEdit && onDuplicateTrip && (
                             <button
                               type="button"
-                              onClick={() => setConfirmRowDeleteId(trip.id)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#D92D20] hover:bg-red-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
-                              title="Excluir rota/viagem"
+                              onClick={() => onDuplicateTrip(trip)}
+                              className="rounded-lg p-1.5 text-[#007AFF] hover:bg-[#007AFF]/10 dark:text-[#0A84FF] dark:hover:bg-[#0A84FF]/20"
+                              title="Duplicar rota para nova data"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              <span className="hidden xl:inline">Excluir</span>
+                              <CopyPlus className="h-3.5 w-3.5" />
                             </button>
-                          ))}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                          )}
+                          {canEdit && (trip.paymentStatus !== 'pago' || isAdmin) && (
+                            <button
+                              type="button"
+                              onClick={() => openEdit(trip)}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#007AFF] hover:bg-[#007AFF]/10 dark:text-[#0A84FF] dark:hover:bg-[#0A84FF]/20"
+                              title="Editar / Corrigir rota"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              <span className="hidden xl:inline">Editar</span>
+                            </button>
+                          )}
+                          {isAdmin &&
+                            (confirmRowDeleteId === trip.id ? (
+                              <span className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => handleDeleteTrip(trip)}
+                                  className="rounded-lg bg-[#D92D20] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                                >
+                                  {saving ? '...' : 'Excluir'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRowDeleteId(null)}
+                                  className="ios-btn-secondary px-2 py-1 text-[11px]"
+                                >
+                                  Não
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRowDeleteId(trip.id)}
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#D92D20] hover:bg-red-50 dark:text-[#FF453A] dark:hover:bg-red-950/40"
+                                title="Excluir rota/viagem"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span className="hidden xl:inline">Excluir</span>
+                              </button>
+                            ))}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {filteredTrips.length > PAGE_SIZE && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] px-5 py-3 text-xs text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+            <span className="font-mono">
+              Exibindo {(safePage - 1) * PAGE_SIZE + 1}–
+              {Math.min(safePage * PAGE_SIZE, filteredTrips.length)} de {filteredTrips.length} rotas
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="ios-btn-secondary px-3 py-1 disabled:opacity-40"
+              >
+                Anterior
+              </button>
+              <span className="font-mono font-semibold text-[#1D1D1F] dark:text-white">
+                {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="ios-btn-secondary px-3 py-1 disabled:opacity-40"
+              >
+                Próxima
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -911,14 +1188,30 @@ export const TripsView: React.FC<TripsViewProps> = ({
 
             {/* Action Footer */}
             <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.06] pt-4 dark:border-white/[0.08]">
-              <button
-                type="button"
-                onClick={() => handleCopyTripSummary(selectedTrip)}
-                className="ios-btn-secondary"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                Copiar Resumo
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleCopyTripSummary(selectedTrip)}
+                  className="ios-btn-secondary"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copiar Resumo
+                </button>
+                {canEdit && onDuplicateTrip && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = selectedTrip;
+                      setSelectedTrip(null);
+                      onDuplicateTrip(target);
+                    }}
+                    className="ios-btn-secondary text-[#007AFF] dark:text-[#0A84FF]"
+                  >
+                    <CopyPlus className="h-3.5 w-3.5" />
+                    Duplicar Rota
+                  </button>
+                )}
+              </div>
 
               {confirmAction ? (
                 <div className="flex items-center gap-2">

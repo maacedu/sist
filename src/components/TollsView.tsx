@@ -268,7 +268,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
     }
     const sameDate = pool.filter((t) => t.tripDate === tollDate);
     if (sameDate.length === 1) return sameDate[0].id;
-    return pool[0].id;
+    return '';
   };
 
   const openImportModal = () => {
@@ -292,18 +292,21 @@ export const TollsView: React.FC<TollsViewProps> = ({
       receiptRef: string;
     }>
   ): ExtractedTollCandidate[] =>
-    rawItems.map((it, idx) => ({
-      tempId: `imp_${Date.now()}_${idx}`,
-      amount: it.amount,
-      tollDate: it.tollDate,
-      highway: it.highway,
-      plaza: it.plaza,
-      tagOperator: it.tagOperator,
-      vehiclePlate: it.vehiclePlate,
-      receiptRef: it.receiptRef,
-      matchedTripId: matchTripForToll(it.vehiclePlate, it.tollDate),
-      selected: true,
-    }));
+    rawItems.map((it, idx) => {
+      const matchedTripId = matchTripForToll(it.vehiclePlate, it.tollDate);
+      return {
+        tempId: `imp_${Date.now()}_${idx}`,
+        amount: it.amount,
+        tollDate: it.tollDate,
+        highway: it.highway,
+        plaza: it.plaza,
+        tagOperator: it.tagOperator,
+        vehiclePlate: it.vehiclePlate,
+        receiptRef: it.receiptRef,
+        matchedTripId,
+        selected: Boolean(matchedTripId),
+      };
+    });
 
   const callAiTollParser = async (payload: { imageBase64?: string; mimeType?: string; rawText?: string }) => {
     const token = await user.getIdToken();
@@ -595,89 +598,171 @@ export const TollsView: React.FC<TollsViewProps> = ({
             Nenhum pedágio registrado com os filtros atuais.
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
-                  <th className="px-5 py-3">Data</th>
-                  <th className="px-3 py-3">Viagem</th>
-                  <th className="px-3 py-3">Motorista</th>
-                  <th className="px-3 py-3">Rodovia / Praça</th>
-                  <th className="px-3 py-3">Operadora / Forma</th>
-                  <th className="px-3 py-3">Reembolso</th>
-                  <th className="px-3 py-3 text-right">Valor</th>
-                  <th className="px-5 py-3 text-right">Ações</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
-                {filteredTolls.map((toll) => (
-                  <tr
-                    key={toll.id}
-                    className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-                  >
-                    <td className="px-5 py-3 font-mono text-xs">{toll.tollDate}</td>
-                    <td className="px-3 py-3 font-mono text-xs font-semibold">
-                      {toll.tripNumber || toll.tripId}
-                    </td>
-                    <td className="px-3 py-3 text-xs font-medium">{toll.driverName}</td>
-                    <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {[toll.highway, toll.plaza].filter(Boolean).join(' · ') || 'Não informado'}
-                    </td>
-                    <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {toll.tagOperator} · {toll.paymentMethod} ({toll.paidBy})
-                    </td>
-                    <td className="px-3 py-3 text-xs font-medium">
-                      {REIMB_LABEL[toll.reimbursementStatus]}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs font-bold">
+          <>
+            {/* Mobile Card List */}
+            <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+              {filteredTolls.map((toll) => (
+                <div key={toll.id} className="space-y-2.5 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-bold text-[#1D1D1F] dark:text-white">
+                          {toll.tripNumber || toll.tripId}
+                        </span>
+                        <span className="font-mono text-[11px] text-[#8E8E93]">
+                          {toll.tollDate}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-sm font-semibold text-[#1D1D1F] dark:text-white">
+                        {toll.driverName}
+                      </p>
+                      <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {[toll.highway, toll.plaza].filter(Boolean).join(' · ') || 'Pedágio'}
+                      </p>
+                    </div>
+                    <span className="font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
                       {formatBRL(toll.amount)}
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      {canEdit &&
-                        (confirmDeleteId === toll.id ? (
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={deletingId === toll.id}
-                              onClick={() => handleDelete(toll)}
-                              className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
-                            >
-                              {deletingId === toll.id ? '...' : 'Excluir'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="ios-btn-secondary px-2 py-1 text-[11px]"
-                            >
-                              Não
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => openEdit(toll)}
-                              className="rounded-lg p-1.5 text-[#636366] hover:bg-[#007AFF]/10 hover:text-[#007AFF] dark:text-[#AEAEB2] dark:hover:bg-[#0A84FF]/20 dark:hover:text-[#0A84FF]"
-                              title="Editar pedágio"
-                            >
-                              <Edit3 className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(toll.id)}
-                              className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
-                              title="Remover pedágio"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
-                          </div>
-                        ))}
-                    </td>
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                    <span>
+                      {toll.tagOperator} · {toll.paymentMethod} ({toll.paidBy})
+                    </span>
+                    <span className="font-medium text-[#1D1D1F] dark:text-white">
+                      {REIMB_LABEL[toll.reimbursementStatus]}
+                    </span>
+                  </div>
+                  {canEdit && (
+                    <div className="flex items-center justify-end gap-1.5">
+                      {confirmDeleteId === toll.id ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={deletingId === toll.id}
+                            onClick={() => handleDelete(toll)}
+                            className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-xs font-semibold text-white dark:bg-[#FF453A]"
+                          >
+                            {deletingId === toll.id ? '...' : 'Confirmar'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="ios-btn-secondary px-2.5 py-1 text-xs"
+                          >
+                            Não
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openEdit(toll)}
+                            className="ios-btn-secondary px-2.5 py-1 text-xs text-[#007AFF] dark:text-[#0A84FF]"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(toll.id)}
+                            className="ios-btn-secondary px-2.5 py-1 text-xs text-[#D92D20] dark:text-[#FF453A]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Excluir
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                    <th className="px-5 py-3">Data</th>
+                    <th className="px-3 py-3">Viagem</th>
+                    <th className="px-3 py-3">Motorista</th>
+                    <th className="px-3 py-3">Rodovia / Praça</th>
+                    <th className="px-3 py-3">Operadora / Forma</th>
+                    <th className="px-3 py-3">Reembolso</th>
+                    <th className="px-3 py-3 text-right">Valor</th>
+                    <th className="px-5 py-3 text-right">Ações</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                  {filteredTolls.map((toll) => (
+                    <tr
+                      key={toll.id}
+                      className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                    >
+                      <td className="px-5 py-3 font-mono text-xs">{toll.tollDate}</td>
+                      <td className="px-3 py-3 font-mono text-xs font-semibold">
+                        {toll.tripNumber || toll.tripId}
+                      </td>
+                      <td className="px-3 py-3 text-xs font-medium">{toll.driverName}</td>
+                      <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {[toll.highway, toll.plaza].filter(Boolean).join(' · ') || 'Não informado'}
+                      </td>
+                      <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {toll.tagOperator} · {toll.paymentMethod} ({toll.paidBy})
+                      </td>
+                      <td className="px-3 py-3 text-xs font-medium">
+                        {REIMB_LABEL[toll.reimbursementStatus]}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs font-bold">
+                        {formatBRL(toll.amount)}
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        {canEdit &&
+                          (confirmDeleteId === toll.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={deletingId === toll.id}
+                                onClick={() => handleDelete(toll)}
+                                className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                              >
+                                {deletingId === toll.id ? '...' : 'Excluir'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="ios-btn-secondary px-2 py-1 text-[11px]"
+                              >
+                                Não
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => openEdit(toll)}
+                                className="rounded-lg p-1.5 text-[#636366] hover:bg-[#007AFF]/10 hover:text-[#007AFF] dark:text-[#AEAEB2] dark:hover:bg-[#0A84FF]/20 dark:hover:text-[#0A84FF]"
+                                title="Editar pedágio"
+                              >
+                                <Edit3 className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(toll.id)}
+                                className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                                title="Remover pedágio"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
+                          ))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
 
@@ -1093,12 +1178,23 @@ export const TollsView: React.FC<TollsViewProps> = ({
                               onChange={(e) =>
                                 setCandidates((prev) =>
                                   prev.map((x) =>
-                                    x.tempId === cand.tempId ? { ...x, matchedTripId: e.target.value } : x
+                                    x.tempId === cand.tempId
+                                      ? {
+                                          ...x,
+                                          matchedTripId: e.target.value,
+                                          selected: e.target.value ? x.selected : false,
+                                        }
+                                      : x
                                   )
                                 )
                               }
-                              className="ios-input max-w-[240px] py-1 text-[11px]"
+                              className={`ios-input max-w-[240px] py-1 text-[11px] ${
+                                !cand.matchedTripId
+                                  ? 'border-[#B45309]/50 bg-[#B45309]/10 text-[#B45309] dark:border-[#FF9F0A]/50 dark:bg-[#FF9F0A]/15 dark:text-[#FF9F0A]'
+                                  : ''
+                              }`}
                             >
+                              <option value="">-- Selecione a viagem --</option>
                               {trips
                                 .filter((t) => t.paymentStatus !== 'cancelada')
                                 .map((t) => (

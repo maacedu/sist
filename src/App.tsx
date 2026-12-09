@@ -10,6 +10,8 @@ import {
   Briefcase,
   CheckCircle2,
   ClipboardList,
+  Cloud,
+  CloudOff,
   CreditCard,
   Delete,
   Eye,
@@ -21,6 +23,7 @@ import {
   Menu,
   Moon,
   Receipt,
+  RefreshCw,
   Search,
   Settings,
   Sun,
@@ -37,8 +40,10 @@ import {
 } from './lib/pricing';
 import {
   bootstrapWorkspaceForUser,
+  forceCloudResync,
   resolveActivePricingTable,
   stopFirestoreSync,
+  subscribeCloudSyncStatus,
   subscribeWorkspace,
 } from './lib/dataService';
 import {
@@ -67,6 +72,7 @@ import type {
   AuditLog,
   Client,
   ClientInvoice,
+  CloudSyncStatus,
   Driver,
   Payment,
   PricingTableDoc,
@@ -161,6 +167,10 @@ function MainApp() {
     tripId: string;
     nonce: number;
   } | null>(null);
+  const [duplicateTripRequest, setDuplicateTripRequest] = useState<{
+    trip: Trip;
+    nonce: number;
+  } | null>(null);
 
   // Local workspace state
   const [drivers, setDrivers] = useState<Driver[]>([]);
@@ -176,6 +186,15 @@ function MainApp() {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [settingsList, setSettingsList] = useState<AppSettings[]>([]);
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>({
+    state: 'offline',
+    lastSyncedAt: null,
+    lastError: null,
+    pendingCount: 0,
+    firebaseUid: null,
+    firebaseEmail: null,
+    isAnonymous: false,
+  });
 
   const user: AppSessionUser | null = useMemo(
     () =>
@@ -262,6 +281,11 @@ function MainApp() {
       window.clearTimeout(timer);
       controller.abort();
     };
+  }, []);
+
+  useEffect(() => {
+    const unsubSync = subscribeCloudSyncStatus(setCloudSyncStatus);
+    return () => unsubSync();
   }, []);
 
   useEffect(() => {
@@ -472,9 +496,15 @@ function MainApp() {
     const activeMemberUids = usersList.filter((u) => u.status === 'ativo').map((u) => u.uid);
     const sharedFromSettings = activeSettings?.authorizedUids ?? [];
     return Array.from(
-      new Set([user.uid, ...baseAuthorizedUids, ...activeMemberUids, ...sharedFromSettings])
+      new Set([
+        user.uid,
+        ...(cloudSyncStatus.firebaseUid ? [cloudSyncStatus.firebaseUid] : []),
+        ...baseAuthorizedUids,
+        ...activeMemberUids,
+        ...sharedFromSettings,
+      ])
     ).slice(0, 25);
-  }, [user, baseAuthorizedUids, usersList, activeSettings]);
+  }, [user, cloudSyncStatus.firebaseUid, baseAuthorizedUids, usersList, activeSettings]);
 
   const isAdmin = true;
   const canEdit = true;
@@ -948,6 +978,49 @@ function MainApp() {
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
+              onClick={async () => {
+                if (cloudSyncStatus.state === 'error' || cloudSyncStatus.state === 'offline') {
+                  setActiveModule('admin');
+                  return;
+                }
+                const status = await forceCloudResync(user);
+                if (status.state === 'synced') {
+                  notify('Nuvem Firebase sincronizada.');
+                } else {
+                  setActiveModule('admin');
+                }
+              }}
+              className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors sm:inline-flex ${
+                cloudSyncStatus.state === 'synced'
+                  ? 'border-[#34C759]/30 bg-[#34C759]/10 text-[#15803D] dark:border-[#30D158]/30 dark:bg-[#30D158]/15 dark:text-[#30D158]'
+                  : cloudSyncStatus.state === 'syncing'
+                  ? 'border-[#007AFF]/30 bg-[#007AFF]/10 text-[#0051D5] dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/15 dark:text-[#64D2FF]'
+                  : 'border-amber-400/40 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-950/35 dark:text-amber-300'
+              }`}
+              title={
+                cloudSyncStatus.lastError ||
+                (cloudSyncStatus.state === 'synced'
+                  ? 'Sincronizado com Firebase · Clique para re-sincronizar'
+                  : 'Sincronização em modo local · Clique para configurar na Administração')
+              }
+            >
+              {cloudSyncStatus.state === 'syncing' ? (
+                <RefreshCw className="h-3 w-3 animate-spin" />
+              ) : cloudSyncStatus.state === 'synced' ? (
+                <Cloud className="h-3 w-3" />
+              ) : (
+                <CloudOff className="h-3 w-3" />
+              )}
+              <span>
+                {cloudSyncStatus.state === 'synced'
+                  ? 'Nuvem'
+                  : cloudSyncStatus.state === 'syncing'
+                  ? 'Sincronizando'
+                  : 'Local'}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={() => setPaletteOpen(true)}
               className="ios-btn-secondary py-1.5"
               title="Spotlight (Ctrl+K)"
@@ -1001,6 +1074,7 @@ function MainApp() {
                 canEdit={canEdit}
                 isAdmin={isAdmin}
                 preselectDriverRequest={preselectDriverRequest}
+                duplicateTripRequest={duplicateTripRequest}
                 manualDraftSignal={manualDraftSignal}
                 onOpenDriverModal={() => {
                   setActiveModule('motoristas');
@@ -1023,6 +1097,8 @@ function MainApp() {
                 clients={clients}
                 categories={categories}
                 invoices={clientInvoices}
+                payments={payments}
+                agentPayments={agentPayments}
                 onGoToAssistant={() => setActiveModule('assistente')}
                 onNavigate={(mod) => setActiveModule(mod)}
               />
@@ -1043,6 +1119,10 @@ function MainApp() {
                 canEdit={canEdit}
                 isAdmin={isAdmin}
                 editTripRequest={editTripRequest}
+                onDuplicateTrip={(trip) => {
+                  setDuplicateTripRequest({ trip, nonce: Date.now() });
+                  setActiveModule('assistente');
+                }}
                 onNotify={notify}
               />
             )}
@@ -1155,6 +1235,7 @@ function MainApp() {
                 payments={payments}
                 agentPayments={agentPayments}
                 clientInvoices={clientInvoices}
+                cloudSyncStatus={cloudSyncStatus}
                 onNotify={notify}
               />
             )}

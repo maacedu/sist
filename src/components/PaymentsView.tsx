@@ -70,6 +70,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [confirmReverseId, setConfirmReverseId] = useState<string | null>(null);
   const [driverPiiMap, setDriverPiiMap] = useState<Record<string, DriverPrivatePII>>({});
   const [loadingPix, setLoadingPix] = useState(false);
+  const [statementStatus, setStatementStatus] = useState<'all' | 'pendente' | 'pago'>('all');
+  const [statementFrom, setStatementFrom] = useState('');
+  const [statementTo, setStatementTo] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const defaultAutoReceive = settings?.autoReceiveClientOnDriverPay ?? true;
@@ -241,12 +244,26 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
 
   const handleExportDriverStatement = () => {
     if (!activeDriver) return;
-    const driverTrips = trips.filter(
-      (t) => t.driverId === activeDriver.id && t.paymentStatus !== 'cancelada'
-    );
+    const driverTrips = trips.filter((t) => {
+      if (t.driverId !== activeDriver.id || t.paymentStatus === 'cancelada') return false;
+      if (statementStatus !== 'all' && t.paymentStatus !== statementStatus) return false;
+      if (statementFrom && t.tripDate < statementFrom) return false;
+      if (statementTo && t.tripDate > statementTo) return false;
+      return true;
+    });
+    const statusDesc =
+      statementStatus === 'pendente'
+        ? 'Somente Pendentes'
+        : statementStatus === 'pago'
+        ? 'Somente Pagas'
+        : 'Todas (Pendentes + Pagas)';
+    const periodDesc =
+      statementFrom || statementTo
+        ? `Período: ${statementFrom || 'início'} a ${statementTo || 'hoje'}`
+        : 'Todo o período';
     exportReportToPDF({
       title: `Demonstrativo Individual — ${activeDriver.name}`,
-      subtitle: `Veículo padrão: ${activeDriver.defaultVehicleCategory} (${activeDriver.defaultPlate})`,
+      subtitle: `Veículo padrão: ${activeDriver.defaultVehicleCategory} (${activeDriver.defaultPlate}) · ${statusDesc} · ${periodDesc}`,
       filename: `demonstrativo_${activeDriver.name.toLowerCase().replace(/\s+/g, '_')}`,
       headers: ['Viagem', 'Data', 'KM', 'Agregado', 'Pedágio Adiant.', 'Total', 'Status'],
       rows: driverTrips.map((t) => [
@@ -373,65 +390,118 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             Nenhum motorista corresponde aos filtros atuais.
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-black/[0.06] bg-black/[0.02] text-[11px] font-semibold tracking-wide text-[#636366] uppercase dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-[#AEAEB2]">
-                  <th className="px-5 py-3">Motorista</th>
-                  <th className="px-3 py-3 text-right">Viagens Pendentes</th>
-                  <th className="px-3 py-3 text-right">Total a Pagar</th>
-                  <th className="px-3 py-3 text-right">Total Já Pago</th>
-                  <th className="px-5 py-3 text-right">Selecionar</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
-                {driverSummaries.map((item) => {
-                  const isSelected = activeDriver?.id === item.driver.id;
-                  return (
-                    <tr
-                      key={item.driver.id}
-                      onClick={() => {
+          <>
+            {/* Mobile Driver Balance Cards */}
+            <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+              {driverSummaries.map((item) => {
+                const isSelected = activeDriver?.id === item.driver.id;
+                return (
+                  <div
+                    key={item.driver.id}
+                    onClick={() => {
+                      setSelectedDriverId(item.driver.id);
+                      setSelectedTripIds(new Set());
+                    }}
+                    className={`flex items-center justify-between gap-3 p-4 transition-colors ${
+                      isSelected ? 'bg-[#007AFF]/[0.08] dark:bg-[#0A84FF]/[0.14]' : ''
+                    }`}
+                  >
+                    <div>
+                      <p className="font-semibold text-[#1D1D1F] dark:text-white">
+                        {item.driver.name}
+                      </p>
+                      <p className="mt-0.5 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {item.pendingCount} pendente(s) · A pagar:{' '}
+                        <strong className="font-mono text-[#B45309] dark:text-[#FF9F0A]">
+                          {formatBRL(item.pendingTotal)}
+                        </strong>
+                      </p>
+                      <p className="text-[11px] text-[#8E8E93]">
+                        Já pago:{' '}
+                        <span className="font-mono text-[#15803D] dark:text-[#30D158]">
+                          {formatBRL(item.paidTotal)}
+                        </span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
                         setSelectedDriverId(item.driver.id);
                         setSelectedTripIds(new Set());
                       }}
-                      className={`cursor-pointer transition-colors ${
-                        isSelected
-                          ? 'bg-[#007AFF]/[0.08] dark:bg-[#0A84FF]/[0.14]'
-                          : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.03]'
-                      }`}
+                      className={
+                        isSelected ? 'ios-btn-primary px-3 py-1.5 text-xs' : 'ios-btn-secondary px-3 py-1.5 text-xs'
+                      }
                     >
-                      <td className="px-5 py-3 font-semibold text-[#1D1D1F] dark:text-white">
-                        {item.driver.name}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono text-xs">
-                        {item.pendingCount}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#B45309] dark:text-[#FF9F0A]">
-                        {formatBRL(item.pendingTotal)}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
-                        {formatBRL(item.paidTotal)}
-                      </td>
-                      <td className="px-5 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedDriverId(item.driver.id);
-                            setSelectedTripIds(new Set());
-                          }}
-                          className={
-                            isSelected ? 'ios-btn-primary px-3 py-1.5' : 'ios-btn-secondary px-3 py-1.5'
-                          }
-                        >
-                          {isSelected ? 'Selecionado' : 'Acertar'}
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      {isSelected ? 'Selecionado' : 'Acertar'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Driver Balance Table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-black/[0.06] bg-black/[0.02] text-[11px] font-semibold tracking-wide text-[#636366] uppercase dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-[#AEAEB2]">
+                    <th className="px-5 py-3">Motorista</th>
+                    <th className="px-3 py-3 text-right">Viagens Pendentes</th>
+                    <th className="px-3 py-3 text-right">Total a Pagar</th>
+                    <th className="px-3 py-3 text-right">Total Já Pago</th>
+                    <th className="px-5 py-3 text-right">Selecionar</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                  {driverSummaries.map((item) => {
+                    const isSelected = activeDriver?.id === item.driver.id;
+                    return (
+                      <tr
+                        key={item.driver.id}
+                        onClick={() => {
+                          setSelectedDriverId(item.driver.id);
+                          setSelectedTripIds(new Set());
+                        }}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-[#007AFF]/[0.08] dark:bg-[#0A84FF]/[0.14]'
+                            : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.03]'
+                        }`}
+                      >
+                        <td className="px-5 py-3 font-semibold text-[#1D1D1F] dark:text-white">
+                          {item.driver.name}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono text-xs">
+                          {item.pendingCount}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#B45309] dark:text-[#FF9F0A]">
+                          {formatBRL(item.pendingTotal)}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
+                          {formatBRL(item.paidTotal)}
+                        </td>
+                        <td className="px-5 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDriverId(item.driver.id);
+                              setSelectedTripIds(new Set());
+                            }}
+                            className={
+                              isSelected ? 'ios-btn-primary px-3 py-1.5' : 'ios-btn-secondary px-3 py-1.5'
+                            }
+                          >
+                            {isSelected ? 'Selecionado' : 'Acertar'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
 
@@ -467,14 +537,42 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                     : 'Revelar / Copiar PIX'}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={handleExportDriverStatement}
-                className="ios-btn-secondary"
-              >
-                <FileDown className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
-                Demonstrativo Individual (PDF)
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 rounded-[12px] bg-[#F2F2F7] px-2.5 py-1.5 dark:bg-[#2C2C2E]">
+                <select
+                  aria-label="Filtrar status do demonstrativo"
+                  value={statementStatus}
+                  onChange={(e) =>
+                    setStatementStatus(e.target.value as 'all' | 'pendente' | 'pago')
+                  }
+                  className="ios-input py-1 text-[11px]"
+                >
+                  <option value="all">Todas</option>
+                  <option value="pendente">Pendentes</option>
+                  <option value="pago">Pagas</option>
+                </select>
+                <input
+                  type="date"
+                  aria-label="Data inicial do demonstrativo"
+                  value={statementFrom}
+                  onChange={(e) => setStatementFrom(e.target.value)}
+                  className="ios-input py-1 font-mono text-[11px]"
+                />
+                <input
+                  type="date"
+                  aria-label="Data final do demonstrativo"
+                  value={statementTo}
+                  onChange={(e) => setStatementTo(e.target.value)}
+                  className="ios-input py-1 font-mono text-[11px]"
+                />
+                <button
+                  type="button"
+                  onClick={handleExportDriverStatement}
+                  className="ios-btn-secondary py-1.5 text-xs"
+                >
+                  <FileDown className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                  Demonstrativo (PDF)
+                </button>
+              </div>
             </div>
           </div>
 
@@ -517,8 +615,44 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                 </span>
               </div>
 
-              <div className="max-h-60 overflow-y-auto rounded-[14px] bg-[#F2F2F7] dark:bg-[#2C2C2E]">
-                <table className="w-full text-left text-xs">
+              <div className="max-h-72 overflow-y-auto rounded-[14px] bg-[#F2F2F7] dark:bg-[#2C2C2E]">
+                {/* Mobile Pending Trip Cards */}
+                <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+                  {pendingTripsForDriver.map((t) => (
+                    <div
+                      key={t.id}
+                      onClick={() => toggleTrip(t.id)}
+                      className="flex items-start justify-between gap-3 p-3.5 text-xs"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selectedTripIds.has(t.id)}
+                          onChange={() => toggleTrip(t.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="mt-0.5 h-4 w-4 accent-[#007AFF]"
+                        />
+                        <div>
+                          <p className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                            {t.tripNumber} · {t.tripDate}
+                          </p>
+                          <p className="text-[#636366] dark:text-[#AEAEB2]">
+                            {t.km} km · Agreg. {formatBRL(t.aggregatePayment)}
+                            {t.tollsAdvancedByDriver > 0
+                              ? ` · Ped. ${formatBRL(t.tollsAdvancedByDriver)}`
+                              : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                        {formatBRL(t.aggregatePayment + t.tollsAdvancedByDriver)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Desktop Pending Trips Table */}
+                <table className="hidden w-full text-left text-xs md:table">
                   <thead>
                     <tr className="border-b border-black/[0.06] text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
                       <th className="px-3 py-2.5">Sel.</th>
@@ -740,117 +874,197 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             Nenhum pagamento liquidado ainda.
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
-                  <th className="px-5 py-3">Data</th>
-                  <th className="px-3 py-3">Motorista</th>
-                  <th className="px-3 py-3">Forma</th>
-                  <th className="px-3 py-3 text-right">Viagens</th>
-                  <th className="px-3 py-3 text-right">Frete</th>
-                  <th className="px-3 py-3 text-right">Pedágios</th>
-                  <th className="px-3 py-3 text-right">Total Pago</th>
-                  <th className="px-3 py-3">Status</th>
-                  <th className="px-3 py-3">Comprovante</th>
-                  <th className="px-5 py-3 text-right">Ações</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
-                {payments
-                  .filter((p) => p.status !== 'estornado')
-                  .map((p) => (
-                  <tr
-                    key={p.id}
-                    className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-                  >
-                    <td className="px-5 py-3 font-mono text-xs">{p.paymentDate}</td>
-                    <td className="px-3 py-3 font-medium">{p.driverName}</td>
-                    <td className="px-3 py-3 text-xs">{p.paymentMethod}</td>
-                    <td className="px-3 py-3 text-right font-mono text-xs">{p.tripIds.length}</td>
-                    <td className="px-3 py-3 text-right font-mono text-xs">
-                      {formatBRL(p.tripsAmount)}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs">
-                      {formatBRL(p.tollReimbursementAmount)}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
-                      {formatBRL(p.totalPaid)}
-                    </td>
-                    <td className="px-3 py-3 text-xs font-semibold">
-                      <span className="text-[#15803D] dark:text-[#30D158]">Confirmado</span>
-                    </td>
-                    <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
-                      {p.receiptRef || '—'}
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <a
-                          href={buildWhatsAppUrl(
-                            buildDriverPaymentReceiptMessage({
-                              payment: p,
-                              linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
-                            }),
-                            driverPiiMap[p.driverId]?.phone
-                          )}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={() => {
-                            const msg = buildDriverPaymentReceiptMessage({
-                              payment: p,
-                              linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
-                            });
-                            void copyMessageSilently(msg, `Comprovante de ${p.driverName}`);
-                          }}
-                          className="rounded-lg p-1.5 text-[#15803D] hover:bg-[#15803D]/10 dark:text-[#30D158] dark:hover:bg-[#30D158]/15"
-                          title="Enviar comprovante por WhatsApp"
-                        >
-                          <MessageCircle className="h-3.5 w-3.5" />
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => handleExportSinglePaymentReceipt(p)}
-                          className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
-                          title="Baixar recibo em PDF"
-                        >
-                          <FileDown className="h-3.5 w-3.5" />
-                        </button>
-                        {isAdmin &&
-                          (confirmReverseId === p.id ? (
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={reversingId === p.id}
-                                onClick={() => handleReversePayment(p)}
-                                className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
-                              >
-                                {reversingId === p.id ? '...' : 'Estornar e Excluir'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmReverseId(null)}
-                                className="ios-btn-secondary px-2 py-1 text-[11px]"
-                              >
-                                Não
-                              </button>
-                            </div>
-                          ) : (
+          <>
+            {/* Mobile Payment History Cards */}
+            <div className="divide-y divide-black/[0.06] md:hidden dark:divide-white/[0.08]">
+              {payments
+                .filter((p) => p.status !== 'estornado')
+                .map((p) => (
+                  <div key={p.id} className="space-y-2.5 p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-semibold text-[#1D1D1F] dark:text-white">
+                          {p.driverName}
+                        </p>
+                        <p className="font-mono text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                          {p.paymentDate} · {p.paymentMethod} · {p.tripIds.length} viagem(ns)
+                        </p>
+                      </div>
+                      <span className="font-mono text-sm font-bold text-[#15803D] dark:text-[#30D158]">
+                        {formatBRL(p.totalPaid)}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                      <a
+                        href={buildWhatsAppUrl(
+                          buildDriverPaymentReceiptMessage({
+                            payment: p,
+                            linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
+                          }),
+                          driverPiiMap[p.driverId]?.phone
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="ios-btn-secondary px-2.5 py-1 text-xs text-[#15803D] dark:text-[#30D158]"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        WhatsApp
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleExportSinglePaymentReceipt(p)}
+                        className="ios-btn-secondary px-2.5 py-1 text-xs"
+                      >
+                        <FileDown className="h-3.5 w-3.5" />
+                        PDF
+                      </button>
+                      {isAdmin &&
+                        (confirmReverseId === p.id ? (
+                          <>
                             <button
                               type="button"
-                              onClick={() => setConfirmReverseId(p.id)}
-                              className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
-                              title="Estornar e excluir pagamento"
+                              disabled={reversingId === p.id}
+                              onClick={() => handleReversePayment(p)}
+                              className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-xs font-semibold text-white dark:bg-[#FF453A]"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              {reversingId === p.id ? '...' : 'Confirmar Estorno'}
                             </button>
-                          ))}
-                      </div>
-                    </td>
-                  </tr>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmReverseId(null)}
+                              className="ios-btn-secondary px-2.5 py-1 text-xs"
+                            >
+                              Não
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmReverseId(p.id)}
+                            className="ios-btn-secondary px-2.5 py-1 text-xs text-[#D92D20] dark:text-[#FF453A]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Estornar
+                          </button>
+                        ))}
+                    </div>
+                  </div>
                 ))}
-              </tbody>
-            </table>
-          </div>
+            </div>
+
+            {/* Desktop Payment History Table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-black/[0.06] text-xs font-semibold text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                    <th className="px-5 py-3">Data</th>
+                    <th className="px-3 py-3">Motorista</th>
+                    <th className="px-3 py-3">Forma</th>
+                    <th className="px-3 py-3 text-right">Viagens</th>
+                    <th className="px-3 py-3 text-right">Frete</th>
+                    <th className="px-3 py-3 text-right">Pedágios</th>
+                    <th className="px-3 py-3 text-right">Total Pago</th>
+                    <th className="px-3 py-3">Status</th>
+                    <th className="px-3 py-3">Comprovante</th>
+                    <th className="px-5 py-3 text-right">Ações</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                  {payments
+                    .filter((p) => p.status !== 'estornado')
+                    .map((p) => (
+                    <tr
+                      key={p.id}
+                      className="transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                    >
+                      <td className="px-5 py-3 font-mono text-xs">{p.paymentDate}</td>
+                      <td className="px-3 py-3 font-medium">{p.driverName}</td>
+                      <td className="px-3 py-3 text-xs">{p.paymentMethod}</td>
+                      <td className="px-3 py-3 text-right font-mono text-xs">{p.tripIds.length}</td>
+                      <td className="px-3 py-3 text-right font-mono text-xs">
+                        {formatBRL(p.tripsAmount)}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs">
+                        {formatBRL(p.tollReimbursementAmount)}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs font-bold text-[#15803D] dark:text-[#30D158]">
+                        {formatBRL(p.totalPaid)}
+                      </td>
+                      <td className="px-3 py-3 text-xs font-semibold">
+                        <span className="text-[#15803D] dark:text-[#30D158]">Confirmado</span>
+                      </td>
+                      <td className="px-3 py-3 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                        {p.receiptRef || '—'}
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <a
+                            href={buildWhatsAppUrl(
+                              buildDriverPaymentReceiptMessage({
+                                payment: p,
+                                linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
+                              }),
+                              driverPiiMap[p.driverId]?.phone
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => {
+                              const msg = buildDriverPaymentReceiptMessage({
+                                payment: p,
+                                linkedTrips: trips.filter((t) => p.tripIds.includes(t.id)),
+                              });
+                              void copyMessageSilently(msg, `Comprovante de ${p.driverName}`);
+                            }}
+                            className="rounded-lg p-1.5 text-[#15803D] hover:bg-[#15803D]/10 dark:text-[#30D158] dark:hover:bg-[#30D158]/15"
+                            title="Enviar comprovante por WhatsApp"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => handleExportSinglePaymentReceipt(p)}
+                            className="rounded-lg p-1.5 text-[#636366] hover:bg-black/[0.06] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:bg-white/[0.1] dark:hover:text-white"
+                            title="Baixar recibo em PDF"
+                          >
+                            <FileDown className="h-3.5 w-3.5" />
+                          </button>
+                          {isAdmin &&
+                            (confirmReverseId === p.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={reversingId === p.id}
+                                  onClick={() => handleReversePayment(p)}
+                                  className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#B42318] disabled:opacity-50 dark:bg-[#FF453A]"
+                                >
+                                  {reversingId === p.id ? '...' : 'Estornar e Excluir'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmReverseId(null)}
+                                  className="ios-btn-secondary px-2 py-1 text-[11px]"
+                                >
+                                  Não
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmReverseId(p.id)}
+                                className="rounded-lg p-1.5 text-[#636366] hover:bg-red-50 hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:bg-red-950/40 dark:hover:text-[#FF453A]"
+                                title="Estornar e excluir pagamento"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            ))}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
     </div>

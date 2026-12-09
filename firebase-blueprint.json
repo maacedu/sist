@@ -381,6 +381,7 @@
         "agentCommissionByCategory": { "type": "object" },
         "defaultAgentId": { "type": "string", "maxLength": 128 },
         "nextTripSeq": { "type": "number" },
+        "nextInvoiceSeq": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

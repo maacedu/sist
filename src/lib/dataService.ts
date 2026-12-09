@@ -6,6 +6,9 @@ import {
   limit,
   onSnapshot,
   query,
+  serverTimestamp,
+  Timestamp,
+  where,
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -13,8 +16,11 @@ import {
   auth,
   db,
   ensureFirebaseSession,
+  getLastFirebaseAuthError,
   handleFirestoreError,
   OperationType,
+  signInWithGoogleForSync,
+  signOutFirebaseSync,
 } from './firebase';
 import {
   DEFAULT_AGENT_COMMISSION_BY_CATEGORY,
@@ -37,6 +43,7 @@ import type {
   AuditLog,
   Client,
   ClientInvoice,
+  CloudSyncStatus,
   Driver,
   DriverPrivatePII,
   DriverVehicle,
@@ -234,6 +241,123 @@ type SyncOp =
   | { kind: 'set'; path: string[]; data: Record<string, unknown> }
   | { kind: 'delete'; path: string[] };
 
+const cloudMetaCache = new Map<string, { ownerId?: string; createdAt?: unknown }>();
+
+let cloudSyncStatus: CloudSyncStatus = {
+  state: 'offline',
+  lastSyncedAt: null,
+  lastError: null,
+  pendingCount: 0,
+  firebaseUid: null,
+  firebaseEmail: null,
+  isAnonymous: false,
+};
+const syncStatusListeners = new Set<(status: CloudSyncStatus) => void>();
+
+function emitCloudSyncStatus(partial: Partial<CloudSyncStatus>) {
+  cloudSyncStatus = {
+    ...cloudSyncStatus,
+    ...partial,
+    firebaseUid: auth.currentUser?.uid ?? null,
+    firebaseEmail: auth.currentUser?.email ?? null,
+    isAnonymous: Boolean(auth.currentUser?.isAnonymous),
+  };
+  syncStatusListeners.forEach((cb) => {
+    try {
+      cb(cloudSyncStatus);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function getCloudSyncStatus(): CloudSyncStatus {
+  return cloudSyncStatus;
+}
+
+export function subscribeCloudSyncStatus(cb: (status: CloudSyncStatus) => void): () => void {
+  syncStatusListeners.add(cb);
+  cb(cloudSyncStatus);
+  return () => {
+    syncStatusListeners.delete(cb);
+  };
+}
+
+function normalizeFirestoreValue(value: unknown): unknown {
+  if (value instanceof Timestamp) {
+    return value.toDate().toISOString();
+  }
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    'toDate' in value &&
+    typeof (value as { toDate?: unknown }).toDate === 'function'
+  ) {
+    try {
+      return (value as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return String(value);
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeFirestoreValue(item));
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = normalizeFirestoreValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function recordCloudMeta(docPath: string, rawData: Record<string, unknown>) {
+  cloudMetaCache.set(docPath, {
+    ownerId: typeof rawData.ownerId === 'string' ? rawData.ownerId : undefined,
+    createdAt: rawData.createdAt,
+  });
+}
+
+function describeFirestoreError(err: unknown): string {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (msg.includes('quota exceeded')) {
+    return 'Cota diária do Firestore atingida. Os dados continuam salvos localmente.';
+  }
+  if (msg.includes('permission-denied') || msg.includes('insufficient permissions')) {
+    return 'Permissão negada no Firestore ao sincronizar. Verifique a autenticação em Administração.';
+  }
+  if (msg.includes('offline') || msg.includes('unavailable') || msg.includes('network')) {
+    return 'Sem conexão com a nuvem no momento. Dados preservados localmente.';
+  }
+  return 'Falha pontual ao sincronizar com a nuvem. Dados salvos localmente.';
+}
+
+function isFirebaseRootAdminActive(): boolean {
+  const cur = auth.currentUser;
+  return Boolean(
+    cur && cur.emailVerified && cur.email && isRootAdminEmail(cur.email)
+  );
+}
+
+function buildCollectionQuery(
+  colName: string,
+  limitCount: number,
+  effectiveUid: string
+) {
+  if (isFirebaseRootAdminActive()) {
+    return query(collection(db, colName), limit(limitCount));
+  }
+  if (colName === 'users') {
+    return query(collection(db, colName), where('uid', '==', effectiveUid), limit(limitCount));
+  }
+  return query(
+    collection(db, colName),
+    where('authorizedUids', 'array-contains', effectiveUid),
+    limit(limitCount)
+  );
+}
+
 const COLLECTION_SYNC_MAP: Array<{
   storeKey: Exclude<keyof WorkspaceSnapshot, 'driverPii' | 'agentPii'>;
   colName: string;
@@ -245,47 +369,227 @@ const COLLECTION_SYNC_MAP: Array<{
   { storeKey: 'clients', colName: 'clients', idField: 'id', limitCount: 500 },
   { storeKey: 'categories', colName: 'vehicleCategories', idField: 'id', limitCount: 50 },
   { storeKey: 'pricingTables', colName: 'pricingTables', idField: 'id', limitCount: 20 },
-  { storeKey: 'trips', colName: 'trips', idField: 'id', limitCount: 500 },
-  { storeKey: 'tolls', colName: 'tolls', idField: 'id', limitCount: 500 },
-  { storeKey: 'payments', colName: 'payments', idField: 'id', limitCount: 500 },
-  { storeKey: 'agentPayments', colName: 'agentPayments', idField: 'id', limitCount: 500 },
-  { storeKey: 'clientInvoices', colName: 'clientInvoices', idField: 'id', limitCount: 500 },
-  { storeKey: 'auditLogs', colName: 'auditLogs', idField: 'id', limitCount: 120 },
+  { storeKey: 'trips', colName: 'trips', idField: 'id', limitCount: 1000 },
+  { storeKey: 'tolls', colName: 'tolls', idField: 'id', limitCount: 1000 },
+  { storeKey: 'payments', colName: 'payments', idField: 'id', limitCount: 1000 },
+  { storeKey: 'agentPayments', colName: 'agentPayments', idField: 'id', limitCount: 1000 },
+  { storeKey: 'clientInvoices', colName: 'clientInvoices', idField: 'id', limitCount: 1000 },
+  { storeKey: 'auditLogs', colName: 'auditLogs', idField: 'id', limitCount: 150 },
   { storeKey: 'settingsList', colName: 'appSettings', idField: 'id', limitCount: 10 },
   { storeKey: 'usersList', colName: 'users', idField: 'uid', limitCount: 50 },
 ];
 
+const SET_DEPENDENCY_ORDER = [
+  'vehicleCategories',
+  'pricingTables',
+  'appSettings',
+  'drivers',
+  'agents',
+  'clients',
+  'trips',
+  'tolls',
+  'payments',
+  'agentPayments',
+  'clientInvoices',
+  'auditLogs',
+  'users',
+];
+
+function sortSyncOps(ops: SyncOp[]): SyncOp[] {
+  const sets = ops.filter((o): o is Extract<SyncOp, { kind: 'set' }> => o.kind === 'set');
+  const deletes = ops.filter((o): o is Extract<SyncOp, { kind: 'delete' }> => o.kind === 'delete');
+  sets.sort((a, b) => {
+    const ia = SET_DEPENDENCY_ORDER.indexOf(a.path[0]);
+    const ib = SET_DEPENDENCY_ORDER.indexOf(b.path[0]);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+  deletes.sort((a, b) => {
+    const ia = SET_DEPENDENCY_ORDER.indexOf(a.path[0]);
+    const ib = SET_DEPENDENCY_ORDER.indexOf(b.path[0]);
+    return (ib === -1 ? 99 : ib) - (ia === -1 ? 99 : ia);
+  });
+  return [...sets, ...deletes];
+}
+
+function toFirestoreSetPayload(
+  path: string[],
+  raw: Record<string, unknown>,
+  effectiveUid: string
+): Record<string, unknown> | null {
+  const colName = path[0];
+  const docId = path[1];
+  const docKey = path.join('/');
+  const existingMeta = cloudMetaCache.get(docKey);
+
+  // Local PIN profile ('elnathan_admin') is not synced to /users/{authUid} unless UIDs match
+  if (colName === 'users' && docId !== effectiveUid) {
+    return null;
+  }
+
+  // Audit logs are append-only/immutable in Firestore rules
+  if (colName === 'auditLogs' && existingMeta) {
+    return null;
+  }
+
+  const payload = stripUndefinedDeep({ ...raw });
+  if (colName !== 'users') {
+    delete payload.id;
+  }
+
+  const isPii = path.length === 4 && path[2] === 'private' && path[3] === 'pii';
+
+  if (colName === 'users') {
+    payload.uid = effectiveUid;
+    if (existingMeta?.createdAt) {
+      payload.createdAt = existingMeta.createdAt;
+    } else {
+      payload.createdAt = serverTimestamp();
+    }
+    payload.updatedAt = serverTimestamp();
+    return payload;
+  }
+
+  if (isPii) {
+    delete payload.authorizedUids;
+    if (existingMeta) {
+      payload.ownerId = existingMeta.ownerId || effectiveUid;
+      payload.createdAt =
+        existingMeta.createdAt instanceof Timestamp
+          ? existingMeta.createdAt
+          : Timestamp.fromDate(new Date(String(raw.createdAt || Date.now())));
+      payload.updatedAt = serverTimestamp();
+    } else {
+      payload.ownerId = effectiveUid;
+      payload.createdAt = serverTimestamp();
+      payload.updatedAt = serverTimestamp();
+    }
+    return payload;
+  }
+
+  if (colName === 'auditLogs') {
+    payload.ownerId = effectiveUid;
+    payload.actorUid = effectiveUid;
+    const prevAuth = Array.isArray(payload.authorizedUids)
+      ? (payload.authorizedUids as unknown[]).filter(
+          (u): u is string => typeof u === 'string' && u.length > 0 && u !== 'elnathan_admin'
+        )
+      : [];
+    payload.authorizedUids = Array.from(new Set([effectiveUid, ...prevAuth])).slice(0, 25);
+    payload.createdAt = serverTimestamp();
+    return payload;
+  }
+
+  const owner = existingMeta?.ownerId || effectiveUid;
+  payload.ownerId = owner;
+  const rawAuth = Array.isArray(payload.authorizedUids)
+    ? (payload.authorizedUids as unknown[]).filter(
+        (u): u is string => typeof u === 'string' && u.length > 0
+      )
+    : [];
+  payload.authorizedUids = Array.from(new Set([owner, effectiveUid, ...rawAuth])).slice(0, 25);
+
+  if (existingMeta) {
+    payload.createdAt =
+      existingMeta.createdAt instanceof Timestamp
+        ? existingMeta.createdAt
+        : Timestamp.fromDate(new Date(String(raw.createdAt || Date.now())));
+    payload.updatedAt = serverTimestamp();
+  } else {
+    payload.createdAt = serverTimestamp();
+    payload.updatedAt = serverTimestamp();
+  }
+
+  return payload;
+}
+
 async function commitFirestoreOps(ops: SyncOp[]) {
   if (ops.length === 0) return;
-  await ensureFirebaseSession();
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
-    const slice = ops.slice(i, i + CHUNK_SIZE);
+  const session = await ensureFirebaseSession();
+  if (!session) {
+    emitCloudSyncStatus({
+      state: 'offline',
+      pendingCount: ops.length,
+      lastError: getLastFirebaseAuthError() || 'Sessão Firebase indisponível. Dados salvos localmente.',
+    });
+    return;
+  }
+
+  const effectiveUid = session.uid;
+  const orderedOps = sortSyncOps(ops);
+  const preparedOps: Array<{ kind: 'set' | 'delete'; path: string[]; data?: Record<string, unknown> }> = [];
+
+  for (const op of orderedOps) {
+    if (op.kind === 'delete') {
+      if (op.path[0] === 'auditLogs' || op.path[0] === 'appSettings' || op.path[0] === 'users') {
+        continue;
+      }
+      preparedOps.push({ kind: 'delete', path: op.path });
+    } else {
+      const payload = toFirestoreSetPayload(op.path, op.data, effectiveUid);
+      if (payload) {
+        preparedOps.push({ kind: 'set', path: op.path, data: payload });
+      }
+    }
+  }
+
+  if (preparedOps.length === 0) return;
+
+  emitCloudSyncStatus({
+    state: 'syncing',
+    pendingCount: preparedOps.length,
+    lastError: null,
+  });
+
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < preparedOps.length; i += CHUNK_SIZE) {
+    const slice = preparedOps.slice(i, i + CHUNK_SIZE);
     const batch = writeBatch(db);
     for (const op of slice) {
       const ref = doc(db, op.path[0], ...op.path.slice(1));
-      if (op.kind === 'set') {
-        batch.set(ref, stripUndefinedDeep(op.data));
-      } else {
+      if (op.kind === 'set' && op.data) {
+        batch.set(ref, op.data);
+      } else if (op.kind === 'delete') {
         batch.delete(ref);
       }
     }
     try {
       await batch.commit();
+      for (const op of slice) {
+        const key = op.path.join('/');
+        if (op.kind === 'delete') {
+          cloudMetaCache.delete(key);
+        } else if (op.data && !cloudMetaCache.has(key)) {
+          cloudMetaCache.set(key, {
+            ownerId: typeof op.data.ownerId === 'string' ? op.data.ownerId : effectiveUid,
+            createdAt: Timestamp.now(),
+          });
+        }
+      }
     } catch (err) {
+      emitCloudSyncStatus({
+        state: 'error',
+        pendingCount: preparedOps.length - i,
+        lastError: describeFirestoreError(err),
+      });
       try {
         handleFirestoreError(err, OperationType.WRITE, slice[0]?.path.join('/') ?? null);
       } catch {
-        // Logged via handleFirestoreError; keep local cache functional
+        // Logged via handleFirestoreError; local cache stays intact
       }
-      break;
+      return;
     }
   }
+
+  emitCloudSyncStatus({
+    state: 'synced',
+    lastSyncedAt: nowIso(),
+    lastError: null,
+    pendingCount: 0,
+  });
 }
 
 async function syncDiffToFirestore(prev: WorkspaceSnapshot, next: WorkspaceSnapshot) {
   const ops: SyncOp[] = [];
-  const effectiveUid = auth.currentUser?.uid;
 
   for (const cfg of COLLECTION_SYNC_MAP) {
     const prevList = prev[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
@@ -305,17 +609,15 @@ async function syncDiffToFirestore(prev: WorkspaceSnapshot, next: WorkspaceSnaps
     for (const [id, nextDoc] of nextById.entries()) {
       const prevDoc = prevById.get(id);
       if (!prevDoc || JSON.stringify(prevDoc) !== JSON.stringify(nextDoc)) {
-        const payload =
-          effectiveUid && 'ownerId' in nextDoc
-            ? { ...nextDoc, ownerId: effectiveUid }
-            : nextDoc;
-        ops.push({ kind: 'set', path: [cfg.colName, id], data: payload });
+        ops.push({ kind: 'set', path: [cfg.colName, id], data: nextDoc });
       }
     }
 
     for (const id of prevById.keys()) {
       if (!nextById.has(id)) {
-        ops.push({ kind: 'delete', path: [cfg.colName, id] });
+        if (cfg.colName !== 'auditLogs' && cfg.colName !== 'appSettings') {
+          ops.push({ kind: 'delete', path: [cfg.colName, id] });
+        }
         if (cfg.colName === 'drivers') {
           ops.push({ kind: 'delete', path: ['drivers', id, 'private', 'pii'] });
         }
@@ -329,13 +631,10 @@ async function syncDiffToFirestore(prev: WorkspaceSnapshot, next: WorkspaceSnaps
   for (const [driverId, nextPii] of Object.entries(next.driverPii)) {
     const prevPii = prev.driverPii[driverId];
     if (!prevPii || JSON.stringify(prevPii) !== JSON.stringify(nextPii)) {
-      const payload = effectiveUid
-        ? { ...nextPii, ownerId: effectiveUid }
-        : (nextPii as unknown as Record<string, unknown>);
       ops.push({
         kind: 'set',
         path: ['drivers', driverId, 'private', 'pii'],
-        data: payload as Record<string, unknown>,
+        data: nextPii as unknown as Record<string, unknown>,
       });
     }
   }
@@ -349,13 +648,10 @@ async function syncDiffToFirestore(prev: WorkspaceSnapshot, next: WorkspaceSnaps
   for (const [agentId, nextPii] of Object.entries(next.agentPii)) {
     const prevPii = prev.agentPii[agentId];
     if (!prevPii || JSON.stringify(prevPii) !== JSON.stringify(nextPii)) {
-      const payload = effectiveUid
-        ? { ...nextPii, ownerId: effectiveUid }
-        : (nextPii as unknown as Record<string, unknown>);
       ops.push({
         kind: 'set',
         path: ['agents', agentId, 'private', 'pii'],
-        data: payload as Record<string, unknown>,
+        data: nextPii as unknown as Record<string, unknown>,
       });
     }
   }
@@ -460,10 +756,12 @@ export function stopFirestoreSync() {
   activeCloudUnsubs = [];
 }
 
-function startFirestoreSync() {
+function startFirestoreSync(effectiveUid: string | null) {
   stopFirestoreSync();
+  if (!effectiveUid) return;
+
   for (const cfg of COLLECTION_SYNC_MAP) {
-    const q = query(collection(db, cfg.colName), limit(cfg.limitCount));
+    const q = buildCollectionQuery(cfg.colName, cfg.limitCount, effectiveUid);
     const unsub = onSnapshot(
       q,
       (snapshot) => {
@@ -474,11 +772,18 @@ function startFirestoreSync() {
           return;
         }
         const docs = snapshot.docs.map((d) => {
-          const data = d.data() as Record<string, unknown>;
+          const rawData = d.data() as Record<string, unknown>;
+          recordCloudMeta(`${cfg.colName}/${d.id}`, rawData);
+          const normalized = normalizeFirestoreValue(rawData) as Record<string, unknown>;
           return {
-            ...data,
-            [cfg.idField]: (data[cfg.idField] as string) || d.id,
+            ...normalized,
+            [cfg.idField]: (normalized[cfg.idField] as string) || d.id,
           };
+        });
+        emitCloudSyncStatus({
+          state: 'synced',
+          lastSyncedAt: nowIso(),
+          lastError: null,
         });
         // Preserve essential bootstrap defaults if Firestore collection is empty
         if (
@@ -551,6 +856,10 @@ function startFirestoreSync() {
         persistWorkspace(current, { syncToCloud: false });
       },
       (err) => {
+        emitCloudSyncStatus({
+          state: 'error',
+          lastError: describeFirestoreError(err),
+        });
         try {
           handleFirestoreError(err, OperationType.LIST, cfg.colName);
         } catch {
@@ -737,44 +1046,65 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
   profile: UserProfile;
   authorizedUids: string[];
 }> {
-  await ensureFirebaseSession();
-  const effectiveUid = auth.currentUser?.uid || user.uid;
+  const firebaseUser = await ensureFirebaseSession();
+  const effectiveUid = firebaseUser?.uid || user.uid;
   const store = cloneStore(loadWorkspace());
   const authorizedUids = Array.from(new Set([user.uid, effectiveUid]));
   const stamp = nowIso();
 
-  // Pull initial collections from Firestore (sisteminhaisrael) if accessible
+  // Pull initial collections from Firestore when Firebase session is active
   let cloudHasCategories = false;
   let cloudHasPricing = false;
   let cloudHasSettings = false;
   let cloudReachable = false;
 
-  try {
-    await Promise.all(
-      COLLECTION_SYNC_MAP.map(async (cfg) => {
-        const snap = await getDocs(query(collection(db, cfg.colName), limit(cfg.limitCount)));
-        cloudReachable = true;
-        if (cfg.storeKey === 'categories') cloudHasCategories = !snap.empty;
-        if (cfg.storeKey === 'pricingTables') cloudHasPricing = !snap.empty;
-        if (cfg.storeKey === 'settingsList') cloudHasSettings = !snap.empty;
-        if (!snap.empty) {
-          const docs = snap.docs.map((d) => {
-            const data = d.data() as Record<string, unknown>;
-            return {
-              ...data,
-              [cfg.idField]: (data[cfg.idField] as string) || d.id,
-            };
-          });
-          (store as unknown as Record<string, unknown>)[cfg.storeKey] = docs;
-        }
-      })
-    );
-  } catch (err) {
+  if (firebaseUser) {
+    emitCloudSyncStatus({ state: 'syncing', lastError: null });
     try {
-      handleFirestoreError(err, OperationType.LIST, 'bootstrap');
-    } catch {
-      // Fallback gracefully to local cache when offline or waiting on Firebase rules
+      await Promise.all(
+        COLLECTION_SYNC_MAP.map(async (cfg) => {
+          const q = buildCollectionQuery(cfg.colName, cfg.limitCount, effectiveUid);
+          const snap = await getDocs(q);
+          cloudReachable = true;
+          if (cfg.storeKey === 'categories') cloudHasCategories = !snap.empty;
+          if (cfg.storeKey === 'pricingTables') cloudHasPricing = !snap.empty;
+          if (cfg.storeKey === 'settingsList') cloudHasSettings = !snap.empty;
+          if (!snap.empty) {
+            const docs = snap.docs.map((d) => {
+              const rawData = d.data() as Record<string, unknown>;
+              recordCloudMeta(`${cfg.colName}/${d.id}`, rawData);
+              const normalized = normalizeFirestoreValue(rawData) as Record<string, unknown>;
+              return {
+                ...normalized,
+                [cfg.idField]: (normalized[cfg.idField] as string) || d.id,
+              };
+            });
+            (store as unknown as Record<string, unknown>)[cfg.storeKey] = docs;
+          }
+        })
+      );
+      emitCloudSyncStatus({
+        state: 'synced',
+        lastSyncedAt: nowIso(),
+        lastError: null,
+        pendingCount: 0,
+      });
+    } catch (err) {
+      emitCloudSyncStatus({
+        state: 'error',
+        lastError: describeFirestoreError(err),
+      });
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'bootstrap');
+      } catch {
+        // Fallback gracefully to local cache when offline or waiting on Firebase rules
+      }
     }
+  } else {
+    emitCloudSyncStatus({
+      state: 'offline',
+      lastError: getLastFirebaseAuthError() || 'Sincronização em nuvem aguardando conexão.',
+    });
   }
 
   let profile =
@@ -900,6 +1230,7 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
         defaultClientName: 'DHL',
         agentCommissionByCategory: { ...DEFAULT_AGENT_COMMISSION_BY_CATEGORY },
         nextTripSeq: 1,
+        nextInvoiceSeq: 1,
         createdAt: stamp,
         updatedAt: stamp,
       },
@@ -931,14 +1262,8 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
 
   persistWorkspace(store, { syncToCloud: false });
 
-  if (
-    cloudReachable &&
-    (!cloudHasCategories ||
-      !cloudHasPricing ||
-      !cloudHasSettings ||
-      shouldPushCustomPricingToCloud ||
-      cleanupOps.length > 0)
-  ) {
+  // Push local unsynced documents or missing seed defaults to Firestore
+  if (cloudReachable && firebaseUser) {
     const seedOps: SyncOp[] = [...cleanupOps];
     if (!cloudHasCategories) {
       for (const cat of store.categories) {
@@ -967,11 +1292,77 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
         });
       }
     }
-    void commitFirestoreOps(seedOps);
+    for (const cfg of COLLECTION_SYNC_MAP) {
+      if (cfg.colName === 'users' || cfg.colName === 'auditLogs') continue;
+      const list = store[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
+      for (const item of list) {
+        const id = String(item[cfg.idField] || '');
+        if (id && !cloudMetaCache.has(`${cfg.colName}/${id}`)) {
+          seedOps.push({ kind: 'set', path: [cfg.colName, id], data: item });
+        }
+      }
+    }
+    if (seedOps.length > 0) {
+      void commitFirestoreOps(seedOps);
+    }
   }
 
-  startFirestoreSync();
+  startFirestoreSync(firebaseUser ? effectiveUid : null);
   return { profile, authorizedUids };
+}
+
+export async function forceCloudResync(user: AppSessionUser): Promise<CloudSyncStatus> {
+  const session = await ensureFirebaseSession();
+  if (!session) {
+    emitCloudSyncStatus({
+      state: 'offline',
+      lastError: getLastFirebaseAuthError() || 'Autenticação Firebase indisponível.',
+    });
+    return cloudSyncStatus;
+  }
+  const store = cloneStore(loadWorkspace());
+  const pushOps: SyncOp[] = [];
+  for (const cfg of COLLECTION_SYNC_MAP) {
+    if (cfg.colName === 'users') continue;
+    const list = store[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
+    for (const item of list) {
+      const id = String(item[cfg.idField] || '');
+      if (!id) continue;
+      if (cfg.colName === 'auditLogs' && cloudMetaCache.has(`${cfg.colName}/${id}`)) continue;
+      pushOps.push({ kind: 'set', path: [cfg.colName, id], data: item });
+    }
+  }
+  for (const [driverId, pii] of Object.entries(store.driverPii)) {
+    pushOps.push({
+      kind: 'set',
+      path: ['drivers', driverId, 'private', 'pii'],
+      data: pii as unknown as Record<string, unknown>,
+    });
+  }
+  for (const [agentId, pii] of Object.entries(store.agentPii)) {
+    pushOps.push({
+      kind: 'set',
+      path: ['agents', agentId, 'private', 'pii'],
+      data: pii as unknown as Record<string, unknown>,
+    });
+  }
+  if (pushOps.length > 0) {
+    await commitFirestoreOps(pushOps);
+  }
+  await bootstrapWorkspaceForUser(user);
+  return cloudSyncStatus;
+}
+
+export async function connectGoogleCloudSync(user: AppSessionUser): Promise<CloudSyncStatus> {
+  await signInWithGoogleForSync();
+  await forceCloudResync(user);
+  return cloudSyncStatus;
+}
+
+export async function disconnectGoogleCloudSync(user: AppSessionUser): Promise<void> {
+  stopFirestoreSync();
+  await signOutFirebaseSync();
+  await bootstrapWorkspaceForUser(user);
 }
 
 // --- Drivers & Protected PII ---
@@ -1055,7 +1446,9 @@ export async function revealDriverPII(
       await ensureFirebaseSession();
       const snap = await getDoc(doc(db, 'drivers', driver.id, 'private', 'pii'));
       if (snap.exists()) {
-        pii = snap.data() as DriverPrivatePII;
+        const raw = snap.data() as Record<string, unknown>;
+        recordCloudMeta(`drivers/${driver.id}/private/pii`, raw);
+        pii = normalizeFirestoreValue(raw) as DriverPrivatePII;
         store.driverPii[driver.id] = pii;
       }
     } catch (err) {
@@ -1157,7 +1550,9 @@ export async function revealAgentPII(
       await ensureFirebaseSession();
       const snap = await getDoc(doc(db, 'agents', agent.id, 'private', 'pii'));
       if (snap.exists()) {
-        pii = snap.data() as AgentPrivatePII;
+        const raw = snap.data() as Record<string, unknown>;
+        recordCloudMeta(`agents/${agent.id}/private/pii`, raw);
+        pii = normalizeFirestoreValue(raw) as AgentPrivatePII;
         store.agentPii[agent.id] = pii;
       }
     } catch (err) {
@@ -1278,6 +1673,7 @@ export async function createTripWithTolls(params: {
   vehicleCategory: string;
   vehiclePlate: string;
   client?: Client | null;
+  clientName?: string;
   agent?: Agent | null;
   agentCommissionAmount?: number;
   km: number;
@@ -1342,7 +1738,7 @@ export async function createTripWithTolls(params: {
     vehicleCategory: calc.vehicleCategory,
     vehiclePlate: params.vehiclePlate.toUpperCase(),
     clientId: params.client?.id || undefined,
-    clientName: params.client?.name || undefined,
+    clientName: params.client?.name || params.clientName?.trim() || undefined,
     km: calc.km,
     clientBracketLabel: calc.clientBracketLabel,
     aggregateBracketLabel: calc.aggregateBracketLabel,
@@ -2575,6 +2971,24 @@ export async function reverseAgentPayment(params: {
 }
 
 // --- Client Receivables / Invoices ---
+export function suggestNextInvoiceNumber(
+  invoices: ClientInvoice[],
+  settings?: AppSettings | null
+): string {
+  const year = new Date().getFullYear();
+  let maxSeq = Math.max(0, Number(settings?.nextInvoiceSeq ?? 1) - 1);
+  for (const inv of invoices) {
+    const match = inv.invoiceNumber.match(/(\d+)\s*$/);
+    if (match && !inv.invoiceNumber.startsWith('AUTO-')) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n < 1_000_000) {
+        maxSeq = Math.max(maxSeq, n);
+      }
+    }
+  }
+  return `FAT-${year}-${String(maxSeq + 1).padStart(4, '0')}`;
+}
+
 export async function createClientInvoice(params: {
   user: AppSessionUser;
   authorizedUids: string[];
@@ -2604,6 +3018,16 @@ export async function createClientInvoice(params: {
   const cleanNumber = params.invoiceNumber.trim();
   if (!cleanNumber) {
     throw new Error('Informe o número da fatura / NF.');
+  }
+
+  const store = cloneStore(loadWorkspace());
+  const duplicateNumber = store.clientInvoices.find(
+    (inv) =>
+      inv.status !== 'cancelada' &&
+      inv.invoiceNumber.trim().toLowerCase() === cleanNumber.toLowerCase()
+  );
+  if (duplicateNumber) {
+    throw new Error(`Já existe uma fatura ativa com o número "${cleanNumber}".`);
   }
 
   const invoiceId = makeId('inv');
@@ -2642,8 +3066,24 @@ export async function createClientInvoice(params: {
     updatedAt: stamp,
   }) as unknown as ClientInvoice;
 
-  const store = cloneStore(loadWorkspace());
   store.clientInvoices.push(invoiceRecord);
+
+  // Advance sequential invoice counter in AppSettings
+  if (store.settingsList.length > 0) {
+    const s = store.settingsList[0];
+    const parsedNum = cleanNumber.match(/(\d+)\s*$/);
+    const usedSeq = parsedNum ? Number(parsedNum[1]) : 0;
+    const currentSeq = Number(s.nextInvoiceSeq ?? 1);
+    const nextSeq =
+      Number.isFinite(usedSeq) && usedSeq >= currentSeq && usedSeq < 1_000_000
+        ? usedSeq + 1
+        : currentSeq + 1;
+    store.settingsList[0] = {
+      ...s,
+      nextInvoiceSeq: nextSeq,
+      updatedAt: stamp,
+    };
+  }
 
   const selectedIds = new Set(params.selectedTrips.map((t) => t.id));
   store.trips = store.trips.map((trip) =>
@@ -2743,7 +3183,7 @@ export async function cancelClientInvoice(params: {
 
   const tripIds = new Set(params.invoice.tripIds);
   store.trips = store.trips.map((trip) => {
-    if (!tripIds.has(trip.id)) return trip;
+    if (!tripIds.has(trip.id) && trip.clientInvoiceId !== params.invoice.id) return trip;
     const next = { ...trip, clientBillingStatus: 'a_faturar' as const, updatedAt: stamp };
     delete next.clientInvoiceId;
     delete next.clientInvoiceNumber;
@@ -2757,6 +3197,36 @@ export async function cancelClientInvoice(params: {
     entityId: params.invoice.id,
     action: 'update',
     summary: `Cancelou/estornou fatura ${params.invoice.invoiceNumber} (${params.invoice.clientName}) e retornou ${params.invoice.tripIds.length} viagem(ns) para A Faturar`,
+  });
+
+  persistWorkspace(store);
+}
+
+export async function reverseAndDeleteClientInvoice(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  invoice: ClientInvoice;
+}): Promise<void> {
+  const store = cloneStore(loadWorkspace());
+  const stamp = nowIso();
+  const tripIds = new Set(params.invoice.tripIds);
+
+  store.clientInvoices = store.clientInvoices.filter((inv) => inv.id !== params.invoice.id);
+  store.trips = store.trips.map((trip) => {
+    if (!tripIds.has(trip.id) && trip.clientInvoiceId !== params.invoice.id) return trip;
+    const next = { ...trip, clientBillingStatus: 'a_faturar' as const, updatedAt: stamp };
+    delete next.clientInvoiceId;
+    delete next.clientInvoiceNumber;
+    return next;
+  });
+
+  appendAuditEntry(store, {
+    user: params.user,
+    authorizedUids: params.authorizedUids,
+    entityType: 'client_invoice',
+    entityId: params.invoice.id,
+    action: 'delete',
+    summary: `Estornou e excluiu fatura ${params.invoice.invoiceNumber} (${params.invoice.clientName}) — ${params.invoice.tripIds.length} viagem(ns) retornaram para A Faturar`,
   });
 
   persistWorkspace(store);
@@ -3405,6 +3875,7 @@ export async function resetWorkspaceForFreshStart(
         defaultClientName: 'DHL',
         agentCommissionByCategory: { ...DEFAULT_AGENT_COMMISSION_BY_CATEGORY },
         nextTripSeq: 1,
+        nextInvoiceSeq: 1,
         createdAt: stamp,
         updatedAt: stamp,
       },
@@ -3424,4 +3895,145 @@ export async function resetWorkspaceForFreshStart(
 
   persistWorkspace(fresh);
 }
+
+export function buildFullWorkspaceBackupPayload(): Record<string, unknown> {
+  const store = loadWorkspace();
+  return {
+    schemaVersion: 2,
+    exportedAt: nowIso(),
+    app: 'EL NATHAN INTELIGENTE',
+    drivers: store.drivers,
+    driverPii: store.driverPii,
+    agents: store.agents,
+    agentPii: store.agentPii,
+    clients: store.clients,
+    vehicleCategories: store.categories,
+    pricingTables: store.pricingTables,
+    pricingTable: resolveActivePricingTable(store.pricingTables),
+    trips: store.trips,
+    tolls: store.tolls,
+    payments: store.payments,
+    agentPayments: store.agentPayments,
+    clientInvoices: store.clientInvoices,
+    settingsList: store.settingsList,
+    settings: store.settingsList[0] ?? null,
+  };
+}
+
+export async function restoreWorkspaceFromBackup(params: {
+  user: AppSessionUser;
+  authorizedUids: string[];
+  rawJson: string;
+}): Promise<{
+  driversCount: number;
+  tripsCount: number;
+  paymentsCount: number;
+  invoicesCount: number;
+}> {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(params.rawJson) as Record<string, unknown>;
+  } catch {
+    throw new Error('O arquivo selecionado não é um JSON válido.');
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    !Array.isArray(parsed.drivers) ||
+    !Array.isArray(parsed.trips)
+  ) {
+    throw new Error(
+      'Arquivo de backup incompatível. Selecione um backup JSON gerado pelo EL NATHAN INTELIGENTE.'
+    );
+  }
+
+  const stamp = nowIso();
+  const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
+  const current = loadWorkspace();
+
+  const restoreAuth = <T extends Record<string, unknown>>(list: unknown): T[] => {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((item): item is T => Boolean(item && typeof item === 'object'))
+      .map((item) => ({
+        ...item,
+        ownerId:
+          typeof item.ownerId === 'string' && item.ownerId ? item.ownerId : params.user.uid,
+        authorizedUids: uids,
+      }));
+  };
+
+  const pricingTablesArr: PricingTableDoc[] = Array.isArray(parsed.pricingTables)
+    ? restoreAuth<PricingTableDoc & Record<string, unknown>>(parsed.pricingTables)
+    : parsed.pricingTable && typeof parsed.pricingTable === 'object'
+    ? restoreAuth<PricingTableDoc & Record<string, unknown>>([parsed.pricingTable])
+    : current.pricingTables;
+
+  const activePricing = resolveActivePricingTable(pricingTablesArr);
+  if (activePricing) {
+    saveCustomDefaultPricing({
+      version: activePricing.version,
+      name: activePricing.name,
+      aggregateBrackets: activePricing.aggregateBrackets,
+      clientBrackets: activePricing.clientBrackets,
+      bonusCampaigns: activePricing.bonusCampaigns,
+      updatedBy: activePricing.updatedBy || 'Backup Restaurado',
+      updatedAt: stamp,
+    });
+  }
+
+  const rawSettingsList = Array.isArray(parsed.settingsList)
+    ? restoreAuth<AppSettings & Record<string, unknown>>(parsed.settingsList)
+    : parsed.settings && typeof parsed.settings === 'object'
+    ? restoreAuth<AppSettings & Record<string, unknown>>([parsed.settings])
+    : current.settingsList;
+
+  const nextStore: WorkspaceSnapshot = {
+    drivers: restoreAuth<Driver & Record<string, unknown>>(parsed.drivers),
+    driverPii:
+      parsed.driverPii && typeof parsed.driverPii === 'object' && !Array.isArray(parsed.driverPii)
+        ? (parsed.driverPii as Record<string, DriverPrivatePII>)
+        : current.driverPii,
+    agents: restoreAuth<Agent & Record<string, unknown>>(parsed.agents),
+    agentPii:
+      parsed.agentPii && typeof parsed.agentPii === 'object' && !Array.isArray(parsed.agentPii)
+        ? (parsed.agentPii as Record<string, AgentPrivatePII>)
+        : current.agentPii,
+    clients: restoreAuth<Client & Record<string, unknown>>(parsed.clients),
+    categories: Array.isArray(parsed.vehicleCategories)
+      ? restoreAuth<VehicleCategory & Record<string, unknown>>(parsed.vehicleCategories)
+      : current.categories,
+    pricingTables: pricingTablesArr.length > 0 ? pricingTablesArr : current.pricingTables,
+    trips: restoreAuth<Trip & Record<string, unknown>>(parsed.trips),
+    tolls: restoreAuth<Toll & Record<string, unknown>>(parsed.tolls),
+    payments: restoreAuth<Payment & Record<string, unknown>>(parsed.payments),
+    agentPayments: restoreAuth<AgentCommissionPayment & Record<string, unknown>>(
+      parsed.agentPayments
+    ),
+    clientInvoices: restoreAuth<ClientInvoice & Record<string, unknown>>(parsed.clientInvoices),
+    auditLogs: current.auditLogs,
+    settingsList: rawSettingsList.length > 0 ? rawSettingsList : current.settingsList,
+    usersList: current.usersList,
+  };
+
+  appendAuditEntry(nextStore, {
+    user: params.user,
+    authorizedUids: uids,
+    entityType: 'settings',
+    entityId: 'backup_restore',
+    action: 'update',
+    summary: `Restaurou backup JSON (${nextStore.drivers.length} motoristas, ${nextStore.trips.length} viagens, ${nextStore.payments.length} pagamentos)`,
+  });
+
+  persistWorkspace(nextStore);
+
+  return {
+    driversCount: nextStore.drivers.length,
+    tripsCount: nextStore.trips.length,
+    paymentsCount: nextStore.payments.length,
+    invoicesCount: nextStore.clientInvoices.length,
+  };
+}
+
 
