@@ -1,12 +1,11 @@
 {
-  "projectId": "gen-lang-client-0645300313",
-  "appId": "1:539462057676:web:d792c8d437619993698c69",
-  "apiKey": "AIzaSyD_jaSk9NhGnDE2F5n9WkBXEi2oEE-ZSYA",
-  "authDomain": "gen-lang-client-0645300313.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-c9993704-bed9-4f6b-97d5-fd43e495987e",
-  "storageBucket": "gen-lang-client-0645300313.firebasestorage.app",
-  "messagingSenderId": "539462057676",
-  "measurementId": "",
-  "oAuthClientId": "539462057676-r0afr4gkk7jthlmog8jf2odv4qdinqtv.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
+  "projectId": "sisteminhaisrael",
+  "appId": "1:929381584513:web:13189334cf047e415b8780",
+  "apiKey": "AIzaSyDZ0KaQLIlkqsgaL2uvHtA5bmEmesw4y1w",
+  "authDomain": "sisteminhaisrael.firebaseapp.com",
+  "databaseURL": "https://sisteminhaisrael-default-rtdb.firebaseio.com",
+  "storageBucket": "sisteminhaisrael.firebasestorage.app",
+  "messagingSenderId": "929381584513",
+  "measurementId": "G-D86SLJDVYY",
+  "firestoreDatabaseId": ""
 }

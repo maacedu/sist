@@ -12,7 +12,13 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const configuredDatabaseId =
+  typeof (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId === 'string'
+    ? (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId!.trim()
+    : '';
+export const db = configuredDatabaseId
+  ? getFirestore(app, configuredDatabaseId)
+  : getFirestore(app);
 export const auth = getAuth(app);
 
 export const analyticsPromise: Promise<Analytics | null> =
