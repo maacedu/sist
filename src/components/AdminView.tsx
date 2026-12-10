@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Cloud,
   CloudOff,
+  Copy,
   Download,
   Edit3,
   FileSpreadsheet,
@@ -155,6 +156,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
     paymentsCount: number;
     invoicesCount: number;
   } | null>(null);
+  const [pasteBackupOpen, setPasteBackupOpen] = useState(false);
+  const [pasteBackupText, setPasteBackupText] = useState('');
   const backupRestoreInputRef = useRef<HTMLInputElement | null>(null);
 
   // Bulk CSV/Excel Import
@@ -769,16 +772,53 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleDownloadBackup = () => {
     const backup = buildFullWorkspaceBackupPayload();
-    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const jsonText = JSON.stringify(backup, null, 2);
+    const blob = new Blob([jsonText], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `elnathan_backup_${getLocalIsoDate()}.json`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
     const ts = recordBackupTimestamp();
     setLastBackupAt(ts);
     onNotify('Backup JSON completo gerado e baixado.');
+  };
+
+  const handleCopyBackupJson = async () => {
+    try {
+      const backup = buildFullWorkspaceBackupPayload();
+      await navigator.clipboard.writeText(JSON.stringify(backup, null, 2));
+      const ts = recordBackupTimestamp();
+      setLastBackupAt(ts);
+      onNotify('Backup JSON copiado para a área de transferência.');
+    } catch {
+      onNotify('Não foi possível copiar automaticamente. Use Baixar Backup JSON.');
+    }
+  };
+
+  const handleParsePastedBackup = () => {
+    try {
+      const parsed = JSON.parse(pasteBackupText) as Record<string, unknown>;
+      if (!parsed || !Array.isArray(parsed.drivers) || !Array.isArray(parsed.trips)) {
+        onNotify('Texto JSON incompatível com backup do EL NATHAN INTELIGENTE.');
+        return;
+      }
+      setRestorePreview({
+        filename: 'Backup colado manualmente',
+        rawJson: pasteBackupText,
+        driversCount: parsed.drivers.length,
+        tripsCount: parsed.trips.length,
+        paymentsCount: Array.isArray(parsed.payments) ? parsed.payments.length : 0,
+        invoicesCount: Array.isArray(parsed.clientInvoices) ? parsed.clientInvoices.length : 0,
+      });
+      setPasteBackupOpen(false);
+    } catch {
+      onNotify('O texto colado não é um JSON válido.');
+    }
   };
 
   const handleSelectBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2603,6 +2643,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   Baixar Backup JSON
                 </button>
 
+                <button type="button" onClick={handleCopyBackupJson} className="ios-btn-secondary">
+                  <Copy className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                  Copiar Backup JSON
+                </button>
+
                 {isAdmin && (
                   <button
                     type="button"
@@ -2612,6 +2657,18 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   >
                     <Upload className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
                     Restaurar Backup JSON
+                  </button>
+                )}
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={restoreBusy}
+                    onClick={() => setPasteBackupOpen((v) => !v)}
+                    className="ios-btn-secondary"
+                  >
+                    <Copy className="h-4 w-4 text-[#636366] dark:text-[#AEAEB2]" />
+                    Colar JSON
                   </button>
                 )}
 
@@ -2626,6 +2683,41 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   </button>
                 )}
               </div>
+
+              {isAdmin && pasteBackupOpen && (
+                <div className="mt-4 space-y-2.5 rounded-[14px] bg-[#F2F2F7] p-4 text-xs dark:bg-[#2C2C2E]">
+                  <p className="font-semibold text-[#1D1D1F] dark:text-white">
+                    Cole aqui o texto copiado de "Copiar Backup JSON":
+                  </p>
+                  <textarea
+                    rows={4}
+                    value={pasteBackupText}
+                    onChange={(e) => setPasteBackupText(e.target.value)}
+                    placeholder='{"schemaVersion": 2, "drivers": [...], ...}'
+                    className="ios-input w-full font-mono text-[11px]"
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={!pasteBackupText.trim()}
+                      onClick={handleParsePastedBackup}
+                      className="ios-btn-primary py-2 text-xs"
+                    >
+                      Validar e Pré-visualizar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPasteBackupOpen(false);
+                        setPasteBackupText('');
+                      }}
+                      className="ios-btn-secondary py-2 text-xs"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {isAdmin && restorePreview && (
                 <div className="mt-4 rounded-[14px] border border-[#007AFF]/30 bg-[#007AFF]/5 p-4 text-xs dark:border-[#0A84FF]/35 dark:bg-[#0A84FF]/10">
