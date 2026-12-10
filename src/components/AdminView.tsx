@@ -301,9 +301,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [defaultTollRule, setDefaultTollRule] = useState<TollReimbursementStatus>(
     settings?.defaultTollRule || 'reembolsavel_cliente'
   );
-  const [requireConfirm, setRequireConfirm] = useState(
-    settings?.requireConfirmationBeforeSave ?? true
-  );
   const [autoReceiveClient, setAutoReceiveClient] = useState(
     settings?.autoReceiveClientOnDriverPay ?? true
   );
@@ -320,7 +317,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
     if (settings) {
       setCompanyName(settings.companyName);
       setDefaultTollRule(settings.defaultTollRule);
-      setRequireConfirm(settings.requireConfirmationBeforeSave);
       setAutoReceiveClient(settings.autoReceiveClientOnDriverPay ?? true);
       setDefaultClientName(settings.defaultClientName?.trim() || 'DHL');
       setDefaultAgentId(settings.defaultAgentId || '');
@@ -727,7 +723,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         updates: {
           companyName,
           defaultTollRule,
-          requireConfirmationBeforeSave: requireConfirm,
+          requireConfirmationBeforeSave: settings.requireConfirmationBeforeSave ?? true,
           autoReceiveClientOnDriverPay: autoReceiveClient,
           defaultClientName,
           defaultAgentId,
@@ -2366,29 +2362,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   <span
                     className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
                       autoReceiveClient ? 'translate-x-5.5' : 'translate-x-0.5'
-                    }`}
-                  />
-                </button>
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-[12px] bg-[#F2F2F7] px-3.5 py-2.5 dark:bg-[#2C2C2E]">
-                <span className="text-xs font-medium text-[#1D1D1F] dark:text-white">
-                  Exigir confirmação explícita antes de salvar lançamentos da IA
-                </span>
-                <button
-                  type="button"
-                  role="switch"
-                  disabled={!isAdmin}
-                  aria-checked={requireConfirm}
-                  onClick={() => isAdmin && setRequireConfirm((v) => !v)}
-                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
-                    requireConfirm
-                      ? 'bg-[#34C759] dark:bg-[#30D158]'
-                      : 'bg-black/15 dark:bg-white/20'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                      requireConfirm ? 'translate-x-5.5' : 'translate-x-0.5'
                     }`}
                   />
                 </button>

@@ -455,7 +455,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
               : 'Nenhum motorista encontrado com os filtros atuais'}
           </p>
           <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
-            Cadastre seus motoristas com veículo e placa para que a IA os reconheça automaticamente.
+            Cadastre seus motoristas com veículo e placa padrão para agilizar os lançamentos e fechamentos.
           </p>
           {drivers.length === 0 && canEdit && (
             <button type="button" onClick={openCreate} className="ios-btn-primary mt-4">

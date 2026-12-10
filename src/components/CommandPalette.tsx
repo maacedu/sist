@@ -143,7 +143,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }> = [
     {
       id: 'assistente',
-      label: 'Lançar Viagens & IA',
+      label: 'Lançar Viagens',
       subtitle: 'Lançamento manual rápido, romaneios, consultor financeiro e conferência DHL',
       icon: PlusCircle,
     },
