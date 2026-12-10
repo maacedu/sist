@@ -1161,6 +1161,273 @@ ${clippedText ? `\nConteúdo do extrato:\n${clippedText}` : ''}`,
   }
 );
 
+// Natural-language Financial Copilot over aggregated workspace metrics (no PII sent)
+app.post(
+  '/api/ai/financial-copilot',
+  smallJsonParser,
+  requireAuth,
+  aiRateLimit,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
+        return;
+      }
+
+      const { question, summaryContext } = req.body as {
+        question?: string;
+        summaryContext?: Record<string, unknown>;
+      };
+
+      if (!question || typeof question !== 'string' || !question.trim()) {
+        res.status(400).json({ error: 'Digite uma pergunta sobre a operação ou o financeiro.' });
+        return;
+      }
+
+      const clippedQuestion = question.trim().slice(0, 600);
+      const serializedContext = JSON.stringify(summaryContext || {}).slice(0, 40_000);
+
+      const response = await callGeminiWithRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: `Pergunta do gestor da El Nathan Transportes:
+"${clippedQuestion}"
+
+Dados reais consolidados da operação (JSON):
+${serializedContext}`,
+          config: {
+            systemInstruction:
+              'Você é o analista financeiro sênior da El Nathan Transportes (operação de entregas com motoristas agregados, cliente principal DHL, pedágios e comissões de agenciadores). Responda em português do Brasil de forma direta, clara e objetiva usando APENAS os números fornecidos no JSON. Nunca invente valores, nomes ou datas que não estejam nos dados. Sempre formate valores monetários em R$ (padrão brasileiro) e destaque números-chave ou alertas práticos em até 6 linhas curtas.',
+          },
+        })
+      );
+
+      const answer = (response.text ?? '').trim();
+      if (!answer) {
+        res.status(502).json({ error: 'Não foi possível gerar resposta com os dados atuais.' });
+        return;
+      }
+
+      res.json({ answer });
+    } catch (error) {
+      console.error('Erro no Consultor Financeiro IA:', error);
+      res.status(500).json({
+        error: 'Não foi possível consultar o analista financeiro agora. Tente novamente em instantes.',
+      });
+    }
+  }
+);
+
+// Reconcile DHL / client statement (image, PDF, or CSV/text) against existing trips
+app.post(
+  '/api/ai/reconcile-dhl',
+  mediaJsonParser,
+  requireAuth,
+  aiRateLimit,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
+        return;
+      }
+
+      const {
+        fileBase64,
+        mimeType,
+        rawText,
+        existingTrips = [],
+        drivers = [],
+        todayDate,
+      } = req.body as {
+        fileBase64?: string;
+        mimeType?: string;
+        rawText?: string;
+        existingTrips?: Array<Record<string, unknown>>;
+        drivers?: DriverContextItem[];
+        todayDate?: string;
+      };
+
+      const allowedFileMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+      const hasFile = typeof fileBase64 === 'string' && fileBase64.trim().length > 0;
+      const hasText = typeof rawText === 'string' && rawText.trim().length > 0;
+
+      if (!hasFile && !hasText) {
+        res.status(400).json({
+          error: 'Envie uma foto, PDF ou CSV/texto do extrato ou fechamento da DHL/cliente.',
+        });
+        return;
+      }
+
+      if (hasFile) {
+        if (fileBase64!.length > 10_000_000) {
+          res.status(400).json({ error: 'Arquivo muito grande. Limite máximo de 7 MB.' });
+          return;
+        }
+        if (!mimeType || !allowedFileMimes.has(mimeType.toLowerCase())) {
+          res.status(400).json({
+            error: 'Formato não suportado. Envie JPG, PNG, WEBP, PDF ou CSV/TXT.',
+          });
+          return;
+        }
+      }
+
+      const refDate =
+        typeof todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(todayDate)
+          ? todayDate
+          : getBrazilIsoDate();
+
+      const safeTrips = Array.isArray(existingTrips) ? existingTrips.slice(0, 300) : [];
+      const safeDrivers = Array.isArray(drivers) ? drivers.slice(0, 150) : [];
+
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+      if (hasFile) {
+        parts.push({
+          inlineData: {
+            mimeType: mimeType!.toLowerCase(),
+            data: fileBase64!.trim(),
+          },
+        });
+      }
+
+      parts.push({
+        text: `Você é o auditor financeiro da El Nathan Transportes. Analise este demonstrativo/extrato de fechamento do cliente (ex: DHL) e faça a conciliação rota a rota com as viagens já lançadas no sistema.
+
+REGRAS CRÍTICAS:
+1. Extraia todas as rotas/viagens listadas no documento com data (YYYY-MM-DD, padrão ${refDate}), motorista ou placa mencionada, categoria se constar, quilometragem (km) se constar, valor cobrado/pago pelo cliente (billedAmount) e pedágio reembolsado se constar.
+2. Compare cada rota extraída com existingTrips (comparando data próxima/exata, motorista/placa e km/valor).
+3. Classifique cada item em status:
+   - "conferido": rota encontrada em existingTrips e valor compatível (diferença <= R$ 2,00).
+   - "divergente": rota encontrada em existingTrips, porém o valor no extrato difere do lançado (informe matchedTripId, matchedTripNumber, systemAmount e differenceNote).
+   - "nao_lancada": rota presente no extrato do cliente que NÃO aparece em existingTrips (provável rota esquecida de lançar).
+4. Cruze driverMatchId usando motoristasCadastrados quando possível. Nunca invente itens fora do documento.
+
+Motoristas cadastrados:
+${JSON.stringify(safeDrivers)}
+
+Viagens já lançadas no sistema:
+${JSON.stringify(safeTrips)}
+${hasText ? `\nConteúdo do extrato/fechamento:\n${rawText!.trim().slice(0, 80_000)}` : ''}`,
+      });
+
+      const response = await callGeminiWithRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: {
+                  type: Type.STRING,
+                  description: 'Resumo curto da conciliação em português.',
+                },
+                items: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      tripDate: { type: Type.STRING },
+                      driverMentionedName: { type: Type.STRING },
+                      driverMatchId: { type: Type.STRING, nullable: true },
+                      vehiclePlate: { type: Type.STRING, nullable: true },
+                      vehicleCategory: { type: Type.STRING, nullable: true },
+                      km: { type: Type.NUMBER, nullable: true },
+                      statementAmount: { type: Type.NUMBER },
+                      tollAmount: { type: Type.NUMBER, nullable: true },
+                      status: { type: Type.STRING },
+                      matchedTripId: { type: Type.STRING, nullable: true },
+                      matchedTripNumber: { type: Type.STRING, nullable: true },
+                      systemAmount: { type: Type.NUMBER, nullable: true },
+                      note: { type: Type.STRING, nullable: true },
+                    },
+                    required: ['tripDate', 'driverMentionedName', 'statementAmount', 'status'],
+                  },
+                },
+              },
+              required: ['summary', 'items'],
+            },
+          },
+        })
+      );
+
+      const parsed = safeParseGeminiJson<{
+        summary?: string;
+        items?: Array<Record<string, unknown>>;
+      }>(response.text ?? '{}');
+
+      const validStatuses = new Set(['conferido', 'divergente', 'nao_lancada']);
+      const items = Array.isArray(parsed.items)
+        ? parsed.items
+            .map((item) => {
+              const statementAmount = Number(item.statementAmount);
+              if (!Number.isFinite(statementAmount) || statementAmount < 0) return null;
+              const rawDate = typeof item.tripDate === 'string' ? item.tripDate.trim() : '';
+              const tripDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : refDate;
+              const rawStatus = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+              const status = validStatuses.has(rawStatus) ? rawStatus : 'nao_lancada';
+              const kmNum = Number(item.km);
+              const tollNum = Number(item.tollAmount);
+              const sysNum = Number(item.systemAmount);
+              return {
+                tripDate,
+                driverMentionedName:
+                  typeof item.driverMentionedName === 'string'
+                    ? item.driverMentionedName.trim().slice(0, 80)
+                    : 'Não identificado',
+                driverMatchId:
+                  typeof item.driverMatchId === 'string' && item.driverMatchId.trim()
+                    ? item.driverMatchId.trim()
+                    : null,
+                vehiclePlate:
+                  typeof item.vehiclePlate === 'string'
+                    ? item.vehiclePlate.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10)
+                    : '',
+                vehicleCategory:
+                  typeof item.vehicleCategory === 'string'
+                    ? item.vehicleCategory.trim().slice(0, 30)
+                    : '',
+                km: Number.isFinite(kmNum) && kmNum > 0 ? Math.round(kmNum) : 0,
+                statementAmount: Math.round((statementAmount + Number.EPSILON) * 100) / 100,
+                tollAmount:
+                  Number.isFinite(tollNum) && tollNum > 0
+                    ? Math.round((tollNum + Number.EPSILON) * 100) / 100
+                    : 0,
+                status,
+                matchedTripId:
+                  typeof item.matchedTripId === 'string' && item.matchedTripId.trim()
+                    ? item.matchedTripId.trim()
+                    : null,
+                matchedTripNumber:
+                  typeof item.matchedTripNumber === 'string' && item.matchedTripNumber.trim()
+                    ? item.matchedTripNumber.trim()
+                    : null,
+                systemAmount:
+                  Number.isFinite(sysNum) && sysNum >= 0
+                    ? Math.round((sysNum + Number.EPSILON) * 100) / 100
+                    : null,
+                note: typeof item.note === 'string' ? item.note.trim().slice(0, 200) : '',
+              };
+            })
+            .filter(Boolean)
+        : [];
+
+      res.json({
+        summary:
+          typeof parsed.summary === 'string' && parsed.summary.trim()
+            ? parsed.summary.trim().slice(0, 500)
+            : `${items.length} rota(s) analisada(s) na conciliação.`,
+        items,
+      });
+    } catch (error) {
+      console.error('Erro na conciliação DHL com IA:', error);
+      res.status(500).json({
+        error: 'Não foi possível conciliar o extrato agora. Tente uma imagem/PDF mais nítida ou CSV.',
+      });
+    }
+  }
+);
+
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (err && typeof err === 'object' && 'type' in err) {
     const errType = (err as { type?: string }).type;

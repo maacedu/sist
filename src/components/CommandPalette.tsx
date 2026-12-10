@@ -2,12 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BarChart3,
-  Bot,
   Briefcase,
   ClipboardList,
   CreditCard,
   FileSpreadsheet,
   Plus,
+  PlusCircle,
   Receipt,
   Search,
   Settings,
@@ -96,57 +96,57 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     if (canEdit) {
       list.push(
-        {
-          id: 'act_manual',
-          label: 'Novo Lançamento Manual de Viagem',
-          subtitle: 'Abrir formulário rápido no Assistente',
-          group: 'Ações Rápidas',
-          icon: Plus,
-          onSelect: () => {
-            onNewManualTrip();
-            onClose();
-          },
-        },
-        {
-          id: 'act_driver',
-          label: 'Cadastrar Novo Motorista',
-          subtitle: 'Adicionar motorista agregado e veículos',
-          group: 'Ações Rápidas',
-          icon: UserPlus,
-          onSelect: () => {
-            onNewDriver();
-            onClose();
-          },
-        }
-      );
-
-      if (onNewAgent) {
-        list.push({
-          id: 'act_agent',
-          label: 'Cadastrar Novo Agenciador',
-          subtitle: 'Registrar agenciador com CPF, telefone e PIX',
-          group: 'Ações Rápidas',
-          icon: Briefcase,
-          onSelect: () => {
-            onNewAgent();
-            onClose();
-          },
-        });
-      }
-    }
-
-    const navDefs: Array<{
-      id: PaletteModule;
-      label: string;
-      subtitle: string;
-      icon: React.FC<{ className?: string }>;
-    }> = [
       {
-        id: 'assistente',
-        label: 'Assistente IA',
-        subtitle: 'Lançamento por voz, texto e simulador',
-        icon: Bot,
+        id: 'act_manual',
+        label: 'Novo Lançamento Manual de Viagem',
+        subtitle: 'Abrir formulário rápido de lançamento',
+        group: 'Ações Rápidas',
+        icon: Plus,
+        onSelect: () => {
+          onNewManualTrip();
+          onClose();
+        },
       },
+      {
+        id: 'act_driver',
+        label: 'Cadastrar Novo Motorista',
+        subtitle: 'Adicionar motorista agregado e veículos',
+        group: 'Ações Rápidas',
+        icon: UserPlus,
+        onSelect: () => {
+          onNewDriver();
+          onClose();
+        },
+      }
+    );
+
+    if (onNewAgent) {
+      list.push({
+        id: 'act_agent',
+        label: 'Cadastrar Novo Agenciador',
+        subtitle: 'Registrar agenciador com CPF, telefone e PIX',
+        group: 'Ações Rápidas',
+        icon: Briefcase,
+        onSelect: () => {
+          onNewAgent();
+          onClose();
+        },
+      });
+    }
+  }
+
+  const navDefs: Array<{
+    id: PaletteModule;
+    label: string;
+    subtitle: string;
+    icon: React.FC<{ className?: string }>;
+  }> = [
+    {
+      id: 'assistente',
+      label: 'Lançar Viagens & IA',
+      subtitle: 'Lançamento manual rápido, romaneios, consultor financeiro e conferência DHL',
+      icon: PlusCircle,
+    },
       {
         id: 'dashboard',
         label: 'Dashboard Financeiro',

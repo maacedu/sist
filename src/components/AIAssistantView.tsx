@@ -1,16 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Calculator,
   CheckCheck,
   CheckCircle2,
   Edit3,
+  FileCheck2,
   FileUp,
   Loader2,
-  Mic,
-  MicOff,
+  MessageSquareText,
   Plus,
   Send,
+  ShieldAlert,
   Trash2,
   Truck,
   UserPlus,
@@ -24,16 +26,20 @@ import {
   type OfficialPricingConfig,
   type TollReimbursementStatus,
 } from '../lib/pricing';
+import { auditTripsAnomalies, computeReceivablesSummary } from '../lib/financials';
 import { getLocalIsoDate } from '../lib/date';
 import { createTripWithTolls, deleteTripWithTollsAdmin, makeId } from '../lib/dataService';
 import type {
   Agent,
+  AgentCommissionPayment,
   AppSessionUser,
   AppSettings,
   Client,
+  ClientInvoice,
   Driver,
   ParsedTollDraft,
   ParsedTripDraft,
+  Payment,
   Toll,
   TollPaidBy,
   TollPaymentMethod,
@@ -51,6 +57,9 @@ interface AIAssistantViewProps {
   categories: VehicleCategory[];
   trips: Trip[];
   tolls: Toll[];
+  invoices?: ClientInvoice[];
+  payments?: Payment[];
+  agentPayments?: AgentCommissionPayment[];
   settings: AppSettings | null;
   pricingConfig: OfficialPricingConfig;
   canEdit: boolean;
@@ -64,11 +73,29 @@ interface AIAssistantViewProps {
   onViewAllTrips?: () => void;
 }
 
-const EXAMPLE_COMMANDS = [
-  'João, 275 quilômetros.',
-  'João, 275 quilômetros, pedágio de 38,90.',
-  'Maria, 120 km, pedágio de 22 reais.',
-  'Carlos, VUC, 320 km, dois pedágios, 18,50 e 12,90.',
+type WorkspaceTab = 'manual' | 'copilot' | 'conferencia';
+
+interface ReconcileDhlItem {
+  tripDate: string;
+  driverMentionedName: string;
+  driverMatchId: string | null;
+  vehiclePlate: string;
+  vehicleCategory: string;
+  km: number;
+  statementAmount: number;
+  tollAmount: number;
+  status: 'conferido' | 'divergente' | 'nao_lancada';
+  matchedTripId: string | null;
+  matchedTripNumber: string | null;
+  systemAmount: number | null;
+  note: string;
+}
+
+const COPILOT_SUGGESTIONS = [
+  'Qual motorista deu mais lucro este mês?',
+  'Quanto falta receber da DHL e quantas faturas estão abertas?',
+  'Quanto paguei de pedágio por conta da empresa?',
+  'Qual categoria de veículo tem melhor margem líquida?',
 ];
 
 const TOLL_STATUS_OPTIONS: Array<{ value: TollReimbursementStatus; label: string }> = [
@@ -87,6 +114,9 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   categories,
   trips,
   tolls,
+  invoices = [],
+  payments = [],
+  agentPayments = [],
   settings,
   pricingConfig,
   canEdit,
@@ -99,18 +129,42 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   onEditTrip,
   onViewAllTrips,
 }) => {
-  const [command, setCommand] = useState('');
-  const [isParsing, setIsParsing] = useState(false);
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('manual');
   const [isParsingRomaneio, setIsParsingRomaneio] = useState(false);
-  const [isTranscribing, setIsTranscribing] = useState(false);
-  const [isListening, setIsListening] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [assistantMsg, setAssistantMsg] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<ParsedTripDraft[]>([]);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [savingAll, setSavingAll] = useState(false);
   const [showSimulator, setShowSimulator] = useState(false);
+
+  // Manual-first quick form state
+  const [quickDriverId, setQuickDriverId] = useState<string>('');
+  const [quickVehicleKey, setQuickVehicleKey] = useState<string>('');
+  const [quickKm, setQuickKm] = useState<string>('');
+  const [quickTripDate, setQuickTripDate] = useState<string>(() => getLocalIsoDate());
+  const [quickClientId, setQuickClientId] = useState<string>('');
+  const [quickAgentId, setQuickAgentId] = useState<string>('');
+  const [quickAgentComm, setQuickAgentComm] = useState<number>(0);
+  const [quickAgentManual, setQuickAgentManual] = useState<boolean>(false);
+  const [quickTollAmount, setQuickTollAmount] = useState<string>('');
+  const [quickTollRule, setQuickTollRule] = useState<TollReimbursementStatus>('reembolsavel_cliente');
+  const [quickExtraPay, setQuickExtraPay] = useState<string>('');
+  const [quickExpenses, setQuickExpenses] = useState<string>('');
+  const [quickNotes, setQuickNotes] = useState<string>('');
+  const [savingQuick, setSavingQuick] = useState<boolean>(false);
+
+  // Financial Copilot AI state
+  const [copilotQuestion, setCopilotQuestion] = useState<string>('');
+  const [copilotAnswer, setCopilotAnswer] = useState<string | null>(null);
+  const [copilotLoading, setCopilotLoading] = useState<boolean>(false);
+  const [copilotError, setCopilotError] = useState<string | null>(null);
+
+  // DHL Reconciliation AI state
+  const [reconcileLoading, setReconcileLoading] = useState<boolean>(false);
+  const [reconcileError, setReconcileError] = useState<string | null>(null);
+  const [reconcileSummary, setReconcileSummary] = useState<string | null>(null);
+  const [reconcileItems, setReconcileItems] = useState<ReconcileDhlItem[]>([]);
 
   // Quick Simulator state
   const [simCategory, setSimCategory] = useState('VAN');
@@ -119,11 +173,9 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   const [simExtraPay, setSimExtraPay] = useState<number>(0);
   const [simWithAgent, setSimWithAgent] = useState<boolean>(true);
 
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const quickKmInputRef = useRef<HTMLInputElement | null>(null);
   const romaneioInputRef = useRef<HTMLInputElement | null>(null);
-  const recognitionRef = useRef<unknown>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const reconcileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeDrivers = useMemo(
     () => drivers.filter((d) => d.status === 'ativo'),
@@ -162,32 +214,57 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   const defaultTollRule: TollReimbursementStatus =
     settings?.defaultTollRule ?? 'reembolsavel_cliente';
 
-  // Recording duration timer
+  // Initialize Quick Form defaults cleanly when drivers/settings load
   useEffect(() => {
-    if (!isListening) {
-      setRecordingSeconds(0);
-      return;
+    if (!quickDriverId && activeDrivers.length > 0) {
+      const first = activeDrivers[0];
+      setQuickDriverId(first.id);
+      const firstVeh = first.vehicles[0];
+      const cat = firstVeh?.category || first.defaultVehicleCategory || 'VAN';
+      const plate = firstVeh?.plate || first.defaultPlate || '';
+      setQuickVehicleKey(`${cat}|${plate}`);
+      if (!quickAgentManual) {
+        setQuickAgentComm(resolveDefaultAgentCommission(cat, settings?.agentCommissionByCategory));
+      }
     }
-    const timer = window.setInterval(() => {
-      setRecordingSeconds((s) => s + 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isListening]);
+  }, [activeDrivers, quickDriverId, quickAgentManual, settings?.agentCommissionByCategory]);
+
+  useEffect(() => {
+    if (!quickClientId && defaultClientForDraft) {
+      setQuickClientId(defaultClientForDraft.id);
+      setQuickTollRule(defaultClientForDraft.defaultTollRule ?? defaultTollRule);
+    }
+  }, [defaultClientForDraft, quickClientId, defaultTollRule]);
+
+  useEffect(() => {
+    if (!quickAgentId && defaultAgentForDraft) {
+      setQuickAgentId(defaultAgentForDraft.id);
+    }
+  }, [defaultAgentForDraft, quickAgentId]);
 
   // Handle preselected driver launch from DriversView or Command Palette
   useEffect(() => {
     if (!preselectDriverRequest) return;
     const drv = activeDrivers.find((d) => d.id === preselectDriverRequest.driverId);
     if (!drv) return;
-    openManualDraft(drv, simKm || 100);
+    setWorkspaceTab('manual');
+    setQuickDriverId(drv.id);
+    const v0 = drv.vehicles[0];
+    const cat = v0?.category || drv.defaultVehicleCategory || 'VAN';
+    const plate = v0?.plate || drv.defaultPlate || '';
+    setQuickVehicleKey(`${cat}|${plate}`);
+    if (!quickAgentManual && quickAgentId !== '__none__') {
+      setQuickAgentComm(resolveDefaultAgentCommission(cat, settings?.agentCommissionByCategory));
+    }
+    setTimeout(() => quickKmInputRef.current?.focus(), 60);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preselectDriverRequest?.nonce]);
 
   useEffect(() => {
     if (manualDraftSignal && manualDraftSignal > 0) {
-      openManualDraft(activeDrivers[0] ?? null, 100);
+      setWorkspaceTab('manual');
+      setTimeout(() => quickKmInputRef.current?.focus(), 60);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manualDraftSignal]);
 
   useEffect(() => {
@@ -271,6 +348,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     };
 
     setErrorMsg(null);
+    setWorkspaceTab('manual');
     setAssistantMsg(
       `Rota ${src.tripNumber} (${src.driverName} · ${src.km} km) duplicada com a data de hoje. Revise ou clique em Confirmar e Salvar.`
     );
@@ -310,153 +388,234 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     };
   }, [trips]);
 
-  const mapParsedTripsToDrafts = (
-    rawTrips: unknown[],
-    sourceMode: 'ia_texto' | 'ia_voz',
-    todayDate: string
-  ): ParsedTripDraft[] => {
-    return rawTrips.map((item) => {
-      const t = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-      const matchedDriver = activeDrivers.find((d) => d.id === t.driverMatchId);
-      const matchedClient = activeClients.find((c) => c.id === t.clientId);
-      const clientRule = matchedClient?.defaultTollRule ?? defaultTollRule;
+  const quickSelectedDriver = useMemo(
+    () => activeDrivers.find((d) => d.id === quickDriverId) ?? null,
+    [activeDrivers, quickDriverId]
+  );
 
-      const rawTolls = Array.isArray(t.tolls) ? t.tolls : [];
-      const parsedTolls: ParsedTollDraft[] = rawTolls.map((tl: Record<string, unknown>) => {
-        const reimb = (tl.reimbursementStatus as TollReimbursementStatus) || clientRule;
-        const paidBy: TollPaidBy =
-          (tl.paidBy as TollPaidBy) ||
-          (reimb === 'adiantado_motorista' ? 'motorista' : 'empresa');
-        const op = (tl.tagOperator as TollTagOperator) || 'Sem Parar';
-        return {
-          id: makeId('dtol'),
-          amount: Number(tl.amount || 0),
-          highway: typeof tl.highway === 'string' ? tl.highway : '',
-          plaza: typeof tl.plaza === 'string' ? tl.plaza : '',
-          paidBy,
-          paymentMethod: paidBy === 'motorista' ? 'dinheiro' : 'tag',
-          tagOperator: op,
-          reimbursementStatus: reimb,
-          receiptRef: '',
-        };
-      });
+  const [quickCategory, quickPlate] = useMemo(() => {
+    if (quickVehicleKey.includes('|')) {
+      const [c, p] = quickVehicleKey.split('|');
+      return [c || 'VAN', p || ''];
+    }
+    return [
+      quickSelectedDriver?.defaultVehicleCategory || 'VAN',
+      quickSelectedDriver?.defaultPlate || '',
+    ];
+  }, [quickVehicleKey, quickSelectedDriver]);
 
-      const parsedCategory =
-        (typeof t.vehicleCategory === 'string' && t.vehicleCategory) ||
-        matchedDriver?.defaultVehicleCategory ||
-        'VAN';
+  const quickKmNumber = Math.max(0, Number(quickKm || 0));
+  const quickTollNumber = Math.max(0, Number(quickTollAmount || 0));
+  const quickExtraNumber = Math.max(0, Number(quickExtraPay || 0));
+  const quickExpensesNumber = Math.max(0, Number(quickExpenses || 0));
+  const quickEffectiveAgentComm =
+    quickAgentId === '__none__'
+      ? 0
+      : Math.max(
+          0,
+          Number(
+            quickAgentComm ??
+              resolveDefaultAgentCommission(quickCategory, settings?.agentCommissionByCategory)
+          )
+        );
 
-      return {
-        draftId: makeId('draft'),
-        driverMatchId: matchedDriver?.id ?? null,
-        driverMatchedName: matchedDriver?.name ?? null,
-        driverMentionedName: String(t.driverMentionedName || ''),
-        needsDriverClarification: Boolean(t.needsDriverClarification) || !matchedDriver,
-        vehicleCategory: parsedCategory,
-        vehiclePlate:
-          (typeof t.vehiclePlate === 'string' && t.vehiclePlate) ||
-          matchedDriver?.defaultPlate ||
-          '',
-        needsVehicleClarification: Boolean(t.needsVehicleClarification),
-        clientId: matchedClient?.id ?? defaultClientForDraft?.id ?? '',
-        clientName:
-          matchedClient?.name ?? defaultClientForDraft?.name ?? defaultClientLabel,
-        agentId: defaultAgentForDraft?.id ?? '',
-        agentName: defaultAgentForDraft?.name ?? '',
-        agentCommissionAmount: resolveDefaultAgentCommission(
-          parsedCategory,
-          settings?.agentCommissionByCategory
-        ),
-        agentCommissionManual: false,
-        km: Number(t.km || 0),
-        tripDate:
-          typeof t.tripDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.tripDate)
-            ? t.tripDate
-            : todayDate,
-        tolls: parsedTolls,
-        companyExpenses: 0,
-        driverExtraPayment: 0,
-        notes: typeof t.notes === 'string' ? t.notes : '',
-        ambiguityReason: typeof t.ambiguityReason === 'string' ? t.ambiguityReason : null,
-        source: sourceMode,
-      };
-    });
+  const quickCalc = useMemo(
+    () =>
+      calculateTripFinancials({
+        km: quickKmNumber > 0 ? quickKmNumber : 1,
+        vehicleCategory: quickCategory,
+        tripDate: quickTripDate,
+        clientId: quickClientId && quickClientId !== '__unlinked__' ? quickClientId : undefined,
+        tolls:
+          quickTollNumber > 0
+            ? [{ amount: quickTollNumber, reimbursementStatus: quickTollRule }]
+            : [],
+        companyExpenses: quickExpensesNumber,
+        driverExtraPayment: quickExtraNumber,
+        agentCommissionAmount: quickEffectiveAgentComm,
+        pricingConfig,
+      }),
+    [
+      quickKmNumber,
+      quickCategory,
+      quickTripDate,
+      quickClientId,
+      quickTollNumber,
+      quickTollRule,
+      quickExpensesNumber,
+      quickExtraNumber,
+      quickEffectiveAgentComm,
+      pricingConfig,
+    ]
+  );
+
+  const tripAuditFindings = useMemo(() => auditTripsAnomalies(trips), [trips]);
+
+  const handleSelectQuickDriver = (drvId: string) => {
+    setQuickDriverId(drvId);
+    const drv = activeDrivers.find((d) => d.id === drvId);
+    if (!drv) return;
+    const v0 = drv.vehicles[0];
+    const cat = v0?.category || drv.defaultVehicleCategory || 'VAN';
+    const plate = v0?.plate || drv.defaultPlate || '';
+    setQuickVehicleKey(`${cat}|${plate}`);
+    if (!quickAgentManual && quickAgentId !== '__none__') {
+      setQuickAgentComm(resolveDefaultAgentCommission(cat, settings?.agentCommissionByCategory));
+    }
   };
 
-  const handleParseCommand = async (
-    inputText?: string,
-    sourceMode: 'ia_texto' | 'ia_voz' = 'ia_texto'
-  ) => {
-    const text = (inputText ?? command).trim();
-    if (!text) return;
+  const handleQuickSaveTrip = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEdit) {
+      setErrorMsg('Seu perfil é apenas visualizador.');
+      return;
+    }
+    if (!quickSelectedDriver) {
+      setErrorMsg('Selecione um motorista antes de confirmar.');
+      return;
+    }
+    if (!quickPlate || !quickCategory) {
+      setErrorMsg('Selecione o veículo e a placa utilizados nesta rota.');
+      return;
+    }
+    if (!quickKmNumber || quickKmNumber <= 0) {
+      setErrorMsg('Informe uma quilometragem válida.');
+      return;
+    }
+    if (quickCalc.outOfRange) {
+      setErrorMsg(
+        'KM fora da tabela padrão. Clique em "Abrir em Rascunho Detalhado" para informar valor combinado.'
+      );
+      return;
+    }
+
+    const client =
+      quickClientId && quickClientId !== '__unlinked__'
+        ? activeClients.find((c) => c.id === quickClientId) ?? defaultClientForDraft
+        : null;
+    const clientNameStr =
+      quickClientId === '__unlinked__' ? undefined : client?.name || defaultClientLabel;
+    const agent =
+      quickAgentId && quickAgentId !== '__none__'
+        ? activeAgents.find((a) => a.id === quickAgentId) ?? null
+        : null;
+
+    const quickTolls: ParsedTollDraft[] =
+      quickTollNumber > 0
+        ? [
+            {
+              id: makeId('qtol'),
+              amount: quickTollNumber,
+              highway: '',
+              plaza: '',
+              paidBy: quickTollRule === 'adiantado_motorista' ? 'motorista' : 'empresa',
+              paymentMethod: quickTollRule === 'adiantado_motorista' ? 'dinheiro' : 'tag',
+              tagOperator: 'Sem Parar',
+              reimbursementStatus: quickTollRule,
+              receiptRef: '',
+            },
+          ]
+        : [];
+
+    setSavingQuick(true);
     setErrorMsg(null);
     setAssistantMsg(null);
-    setIsParsing(true);
-
     try {
-      const token = await user.getIdToken();
-      const todayDate = getLocalIsoDate();
-
-      const response = await fetch('/api/ai/parse-trips', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          command: text,
-          drivers: activeDrivers.map((d) => ({
-            id: d.id,
-            name: d.name,
-            defaultVehicleCategory: d.defaultVehicleCategory,
-            defaultPlate: d.defaultPlate,
-            vehicles: d.vehicles,
-          })),
-          clients: activeClients.map((c) => ({
-            id: c.id,
-            name: c.name,
-            defaultTollRule: c.defaultTollRule,
-          })),
-          categories: activeCategories.length
-            ? activeCategories
-            : ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'],
-          defaultTollRule,
-          todayDate,
-        }),
+      const res = await createTripWithTolls({
+        user,
+        authorizedUids,
+        settings,
+        pricingConfig,
+        driver: quickSelectedDriver,
+        vehicleCategory: quickCategory,
+        vehiclePlate: quickPlate,
+        client,
+        clientName: clientNameStr,
+        agent,
+        agentCommissionAmount: quickEffectiveAgentComm,
+        km: quickKmNumber,
+        tripDate: quickTripDate,
+        tolls: quickTolls,
+        companyExpenses: quickExpensesNumber,
+        driverExtraPayment: quickExtraNumber,
+        notes: quickNotes.trim(),
+        source: 'manual',
       });
-
-      const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      const rawText = await response.text();
-      if (!contentType.includes('application/json')) {
-        throw new Error(
-          'Assistente de IA indisponível neste modo sem servidor ativo. Utilize o lançamento manual.'
-        );
-      }
-      const data = rawText ? JSON.parse(rawText) : {};
-      if (!response.ok) {
-        throw new Error(data.error || 'Erro ao interpretar comando.');
-      }
-
-      setAssistantMsg(data.assistantMessage || null);
-
-      const parsedTrips = mapParsedTripsToDrafts(
-        Array.isArray(data.trips) ? data.trips : [],
-        sourceMode,
-        todayDate
+      onTripSaved(
+        `Viagem ${res.tripNumber} (${quickSelectedDriver.name}, ${quickKmNumber} km) lançada com sucesso.`
       );
-
-      if (parsedTrips.length === 0) {
-        setErrorMsg(
-          'Não foi possível identificar nenhuma viagem no comando. Tente informar motorista e quilometragem.'
-        );
-      } else {
-        setDrafts(parsedTrips);
-      }
+      setQuickKm('');
+      setQuickTollAmount('');
+      setQuickExtraPay('');
+      setQuickExpenses('');
+      setQuickNotes('');
+      quickKmInputRef.current?.focus();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao processar comando.');
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao salvar viagem.');
     } finally {
-      setIsParsing(false);
+      setSavingQuick(false);
     }
+  };
+
+  const handlePushQuickToDraft = () => {
+    const client =
+      quickClientId && quickClientId !== '__unlinked__'
+        ? activeClients.find((c) => c.id === quickClientId) ?? defaultClientForDraft
+        : null;
+    const agent =
+      quickAgentId && quickAgentId !== '__none__'
+        ? activeAgents.find((a) => a.id === quickAgentId) ?? null
+        : null;
+    const quickTolls: ParsedTollDraft[] =
+      quickTollNumber > 0
+        ? [
+            {
+              id: makeId('qtol'),
+              amount: quickTollNumber,
+              highway: '',
+              plaza: '',
+              paidBy: quickTollRule === 'adiantado_motorista' ? 'motorista' : 'empresa',
+              paymentMethod: quickTollRule === 'adiantado_motorista' ? 'dinheiro' : 'tag',
+              tagOperator: 'Sem Parar',
+              reimbursementStatus: quickTollRule,
+              receiptRef: '',
+            },
+          ]
+        : [];
+
+    setDrafts((prev) => [
+      {
+        draftId: makeId('manual'),
+        driverMatchId: quickSelectedDriver?.id ?? null,
+        driverMatchedName: quickSelectedDriver?.name ?? null,
+        driverMentionedName: quickSelectedDriver?.name ?? '',
+        needsDriverClarification: !quickSelectedDriver,
+        vehicleCategory: quickCategory,
+        vehiclePlate: quickPlate,
+        needsVehicleClarification: false,
+        clientId: quickClientId === '__unlinked__' ? '' : client?.id ?? '',
+        clientName:
+          quickClientId === '__unlinked__' ? '' : client?.name ?? defaultClientLabel,
+        agentId: quickAgentId === '__none__' ? '__none__' : agent?.id ?? '',
+        agentName: quickAgentId === '__none__' ? '' : agent?.name ?? '',
+        agentCommissionAmount: quickEffectiveAgentComm,
+        agentCommissionManual: quickAgentManual,
+        km: quickKmNumber > 0 ? quickKmNumber : 100,
+        tripDate: quickTripDate,
+        tolls: quickTolls,
+        companyExpenses: quickExpensesNumber,
+        driverExtraPayment: quickExtraNumber,
+        notes: quickNotes.trim(),
+        ambiguityReason: null,
+        source: 'manual',
+      },
+      ...prev,
+    ]);
+    setQuickKm('');
+    setQuickTollAmount('');
+    setQuickExtraPay('');
+    setQuickExpenses('');
+    setQuickNotes('');
   };
 
   const handleRomaneioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -472,7 +631,10 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
       file.type === 'application/csv';
 
     const inferMimeType = (): string => {
-      if (file.type && ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.type.toLowerCase())) {
+      if (
+        file.type &&
+        ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.type.toLowerCase())
+      ) {
         return file.type.toLowerCase();
       }
       if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
@@ -495,6 +657,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
 
     setErrorMsg(null);
     setAssistantMsg(null);
+    setWorkspaceTab('manual');
     setIsParsingRomaneio(true);
 
     try {
@@ -559,11 +722,73 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
         throw new Error(data.error || 'Erro ao ler romaneio.');
       }
 
-      const parsedTrips = mapParsedTripsToDrafts(
-        Array.isArray(data.trips) ? data.trips : [],
-        'ia_texto',
-        todayDate
-      );
+      const rawList = Array.isArray(data.trips) ? data.trips : [];
+      const parsedTrips: ParsedTripDraft[] = rawList.map((item: unknown) => {
+        const t = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+        const matchedDriver = activeDrivers.find((d) => d.id === t.driverMatchId);
+        const matchedClient = activeClients.find((c) => c.id === t.clientId);
+        const clientRule = matchedClient?.defaultTollRule ?? defaultTollRule;
+
+        const rawTolls = Array.isArray(t.tolls) ? t.tolls : [];
+        const parsedTolls: ParsedTollDraft[] = rawTolls.map((tl: Record<string, unknown>) => {
+          const reimb = (tl.reimbursementStatus as TollReimbursementStatus) || clientRule;
+          const paidBy: TollPaidBy =
+            (tl.paidBy as TollPaidBy) ||
+            (reimb === 'adiantado_motorista' ? 'motorista' : 'empresa');
+          const op = (tl.tagOperator as TollTagOperator) || 'Sem Parar';
+          return {
+            id: makeId('dtol'),
+            amount: Number(tl.amount || 0),
+            highway: typeof tl.highway === 'string' ? tl.highway : '',
+            plaza: typeof tl.plaza === 'string' ? tl.plaza : '',
+            paidBy,
+            paymentMethod: paidBy === 'motorista' ? 'dinheiro' : 'tag',
+            tagOperator: op,
+            reimbursementStatus: reimb,
+            receiptRef: '',
+          };
+        });
+
+        const parsedCategory =
+          (typeof t.vehicleCategory === 'string' && t.vehicleCategory) ||
+          matchedDriver?.defaultVehicleCategory ||
+          'VAN';
+
+        return {
+          draftId: makeId('draft'),
+          driverMatchId: matchedDriver?.id ?? null,
+          driverMatchedName: matchedDriver?.name ?? null,
+          driverMentionedName: String(t.driverMentionedName || ''),
+          needsDriverClarification: Boolean(t.needsDriverClarification) || !matchedDriver,
+          vehicleCategory: parsedCategory,
+          vehiclePlate:
+            (typeof t.vehiclePlate === 'string' && t.vehiclePlate) ||
+            matchedDriver?.defaultPlate ||
+            '',
+          needsVehicleClarification: Boolean(t.needsVehicleClarification),
+          clientId: matchedClient?.id ?? defaultClientForDraft?.id ?? '',
+          clientName:
+            matchedClient?.name ?? defaultClientForDraft?.name ?? defaultClientLabel,
+          agentId: defaultAgentForDraft?.id ?? '',
+          agentName: defaultAgentForDraft?.name ?? '',
+          agentCommissionAmount: resolveDefaultAgentCommission(
+            parsedCategory,
+            settings?.agentCommissionByCategory
+          ),
+          agentCommissionManual: false,
+          km: Number(t.km || 0),
+          tripDate:
+            typeof t.tripDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.tripDate)
+              ? t.tripDate
+              : todayDate,
+          tolls: parsedTolls,
+          companyExpenses: 0,
+          driverExtraPayment: 0,
+          notes: typeof t.notes === 'string' ? t.notes : '',
+          ambiguityReason: typeof t.ambiguityReason === 'string' ? t.ambiguityReason : null,
+          source: 'ia_texto',
+        };
+      });
 
       if (parsedTrips.length === 0) {
         setErrorMsg(
@@ -583,154 +808,332 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     }
   };
 
-  // Fallback audio recorder -> Gemini 3.5 Transcribe
-  const startAudioFallbackRecorder = async () => {
+  const buildCopilotSummaryContext = () => {
+    const activeTrips = trips.filter((t) => t.paymentStatus !== 'cancelada');
+    const nowIso = getLocalIsoDate();
+    const currentMonthPrefix = nowIso.slice(0, 7);
+    const monthTrips = activeTrips.filter((t) => t.tripDate.startsWith(currentMonthPrefix));
+    const recSummary = computeReceivablesSummary(activeTrips, invoices, nowIso);
+
+    const byDriverMap = new Map<
+      string,
+      { viagens: number; km: number; faturamento: number; agregado: number; lucroFinal: number }
+    >();
+    const byCategoryMap = new Map<
+      string,
+      { viagens: number; faturamento: number; lucroFinal: number }
+    >();
+    let companyTolls = 0;
+    let reimbursedTolls = 0;
+    let driverAdvancedTolls = 0;
+
+    for (const t of activeTrips) {
+      companyTolls += t.tollsPaidByCompany;
+      reimbursedTolls += t.tollsReimbursedByClient;
+      driverAdvancedTolls += t.tollsAdvancedByDriver;
+
+      const dCur = byDriverMap.get(t.driverName) || {
+        viagens: 0,
+        km: 0,
+        faturamento: 0,
+        agregado: 0,
+        lucroFinal: 0,
+      };
+      dCur.viagens += 1;
+      dCur.km += t.km;
+      dCur.faturamento += t.clientBilling;
+      dCur.agregado += t.aggregatePayment;
+      dCur.lucroFinal += t.netResult;
+      byDriverMap.set(t.driverName, dCur);
+
+      const cCur = byCategoryMap.get(t.vehicleCategory) || {
+        viagens: 0,
+        faturamento: 0,
+        lucroFinal: 0,
+      };
+      cCur.viagens += 1;
+      cCur.faturamento += t.clientBilling;
+      cCur.lucroFinal += t.netResult;
+      byCategoryMap.set(t.vehicleCategory, cCur);
+    }
+
+    return {
+      dataHoje: nowIso,
+      mesAtual: currentMonthPrefix,
+      resumoGeral: {
+        totalViagensAtivas: activeTrips.length,
+        faturamentoTotal: activeTrips.reduce((s, t) => s + t.clientBilling, 0),
+        pagamentoAgregadosTotal: activeTrips.reduce((s, t) => s + t.aggregatePayment, 0),
+        lucroFinalTotal: activeTrips.reduce((s, t) => s + t.netResult, 0),
+        comissoesAgenciadoresTotal: activeTrips.reduce(
+          (s, t) => s + Number(t.agentCommissionAmount ?? 0),
+          0
+        ),
+        pagamentosPendentesAgregados: activeTrips
+          .filter((t) => t.paymentStatus === 'pendente')
+          .reduce((s, t) => s + t.aggregatePayment + t.tollsAdvancedByDriver, 0),
+        pagamentosRealizadosCount: payments.filter((p) => p.status !== 'estornado').length,
+        comissoesPagasCount: agentPayments.filter((ap) => ap.status !== 'estornado').length,
+      },
+      resumoMesAtual: {
+        viagens: monthTrips.length,
+        faturamento: monthTrips.reduce((s, t) => s + t.clientBilling, 0),
+        lucroFinal: monthTrips.reduce((s, t) => s + t.netResult, 0),
+        porMotoristaNoMes: Array.from(
+          monthTrips.reduce((acc, t) => {
+            const cur = acc.get(t.driverName) || { viagens: 0, faturamento: 0, lucroFinal: 0 };
+            cur.viagens += 1;
+            cur.faturamento += t.clientBilling;
+            cur.lucroFinal += t.netResult;
+            acc.set(t.driverName, cur);
+            return acc;
+          }, new Map<string, { viagens: number; faturamento: number; lucroFinal: number }>())
+        )
+          .map(([motorista, v]) => ({ motorista, ...v }))
+          .sort((a, b) => b.lucroFinal - a.lucroFinal)
+          .slice(0, 15),
+      },
+      pedagios: {
+        pagoPelaEmpresa: companyTolls,
+        reembolsadoPeloCliente: reimbursedTolls,
+        adiantadoPeloMotorista: driverAdvancedTolls,
+      },
+      contasAReceber: {
+        aFaturar: recSummary.toBillAmount,
+        faturasEmAbertoNoPrazo: recSummary.openOnTimeAmount,
+        faturasVencidas: recSummary.overdueAmount,
+        totalPendenteAReceber: recSummary.totalPendingToReceive,
+        jaRecebido: recSummary.receivedAmount,
+        faturasAbertasCount: invoices.filter((i) => i.status === 'aberta').length,
+      },
+      porMotoristaGeral: Array.from(byDriverMap.entries())
+        .map(([motorista, v]) => ({ motorista, ...v }))
+        .sort((a, b) => b.lucroFinal - a.lucroFinal)
+        .slice(0, 15),
+      porCategoria: Array.from(byCategoryMap.entries()).map(([categoria, v]) => ({
+        categoria,
+        ...v,
+      })),
+    };
+  };
+
+  const handleAskCopilot = async (customQuestion?: string) => {
+    const q = (customQuestion ?? copilotQuestion).trim();
+    if (!q) return;
+    if (customQuestion) setCopilotQuestion(customQuestion);
+    setCopilotError(null);
+    setCopilotAnswer(null);
+    setCopilotLoading(true);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      audioChunksRef.current = [];
-      mediaRecorderRef.current = recorder;
-      setIsListening(true);
-
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) audioChunksRef.current.push(e.data);
-      };
-
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((tr) => tr.stop());
-        setIsListening(false);
-        const blob = new Blob(audioChunksRef.current, {
-          type: recorder.mimeType || 'audio/webm',
-        });
-        if (blob.size < 200) return;
-
-        setIsTranscribing(true);
-        try {
-          const base64 = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onloadend = () => {
-              const result = String(reader.result || '');
-              resolve(result.split(',')[1] || '');
-            };
-            reader.onerror = reject;
-            reader.readAsDataURL(blob);
-          });
-
-          const token = await user.getIdToken();
-          const res = await fetch('/api/ai/transcribe', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              audioBase64: base64,
-              mimeType: blob.type || 'audio/webm',
-            }),
-          });
-          const contentType = (res.headers.get('content-type') || '').toLowerCase();
-          const rawText = await res.text();
-          if (!contentType.includes('application/json')) {
-            throw new Error(
-              'Transcrição por servidor indisponível neste modo estático. Digite o comando ou use o lançamento manual.'
-            );
-          }
-          const data = rawText ? JSON.parse(rawText) : {};
-          if (!res.ok) throw new Error(data.error || 'Erro ao transcrever áudio.');
-          if (data.transcript) {
-            setCommand(data.transcript);
-            await handleParseCommand(data.transcript, 'ia_voz');
-          } else {
-            setErrorMsg('Não foi possível reconhecer fala no áudio gravado.');
-          }
-        } catch (err) {
-          setErrorMsg(err instanceof Error ? err.message : 'Falha na transcrição.');
-        } finally {
-          setIsTranscribing(false);
-        }
-      };
-
-      recorder.start();
-    } catch {
-      setIsListening(false);
-      setErrorMsg('Permissão de microfone negada ou indisponível neste dispositivo.');
+      const token = await user.getIdToken();
+      const response = await fetch('/api/ai/financial-copilot', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          question: q,
+          summaryContext: buildCopilotSummaryContext(),
+        }),
+      });
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const rawText = await response.text();
+      if (!contentType.includes('application/json')) {
+        throw new Error('Consultor financeiro indisponível sem o servidor ativo.');
+      }
+      const data = rawText ? JSON.parse(rawText) : {};
+      if (!response.ok) throw new Error(data.error || 'Erro ao consultar analista financeiro.');
+      setCopilotAnswer(data.answer || 'Sem resposta.');
+    } catch (err) {
+      setCopilotError(err instanceof Error ? err.message : 'Erro ao consultar analista.');
+    } finally {
+      setCopilotLoading(false);
     }
   };
 
-  // Voice Input: tries Web Speech API first, seamlessly falls back to MediaRecorder + Gemini 3.5 Transcribe
-  const startVoiceCapture = async () => {
-    setErrorMsg(null);
-    const w = window as unknown as {
-      SpeechRecognition?: new () => {
-        lang: string;
-        interimResults: boolean;
-        maxAlternatives: number;
-        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onerror: (e: { error: string }) => void;
-        onend: () => void;
-        start: () => void;
-        stop: () => void;
-      };
-      webkitSpeechRecognition?: new () => {
-        lang: string;
-        interimResults: boolean;
-        maxAlternatives: number;
-        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onerror: (e: { error: string }) => void;
-        onend: () => void;
-        start: () => void;
-        stop: () => void;
-      };
+  const handleReconcileDhlUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    const isTextLike =
+      ext === 'csv' ||
+      ext === 'txt' ||
+      file.type.startsWith('text/') ||
+      file.type === 'application/csv';
+    const inferMimeType = (): string => {
+      if (
+        file.type &&
+        ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.type.toLowerCase())
+      ) {
+        return file.type.toLowerCase();
+      }
+      if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+      if (ext === 'png') return 'image/png';
+      if (ext === 'webp') return 'image/webp';
+      if (ext === 'pdf') return 'application/pdf';
+      return '';
     };
 
-    const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
-
-    if (SpeechRec) {
-      try {
-        const rec = new SpeechRec();
-        rec.lang = 'pt-BR';
-        rec.interimResults = false;
-        rec.maxAlternatives = 1;
-        recognitionRef.current = rec;
-        setIsListening(true);
-
-        rec.onresult = (event) => {
-          const transcript = event.results[0]?.[0]?.transcript || '';
-          if (transcript.trim()) {
-            setCommand(transcript);
-            handleParseCommand(transcript, 'ia_voz');
-          }
-        };
-        rec.onerror = (ev) => {
-          setIsListening(false);
-          if (ev.error === 'not-allowed' || ev.error === 'permission-denied') {
-            setErrorMsg('Permissão de microfone negada pelo navegador.');
-          } else {
-            startAudioFallbackRecorder();
-          }
-        };
-        rec.onend = () => {
-          setIsListening(false);
-        };
-        rec.start();
-        return;
-      } catch {
-        setIsListening(false);
-      }
+    const resolvedMime = isTextLike ? '' : inferMimeType();
+    if (!isTextLike && !resolvedMime) {
+      setReconcileError('Formato não suportado. Envie JPG, PNG, WEBP, PDF ou CSV/TXT.');
+      return;
+    }
+    if (!isTextLike && file.size > 7 * 1024 * 1024) {
+      setReconcileError('Arquivo muito grande. Limite máximo de 7 MB.');
+      return;
     }
 
-    await startAudioFallbackRecorder();
+    setReconcileError(null);
+    setReconcileSummary(null);
+    setReconcileItems([]);
+    setReconcileLoading(true);
+    try {
+      const token = await user.getIdToken();
+      const todayDate = getLocalIsoDate();
+      let fileBase64: string | undefined;
+      let rawTextContent: string | undefined;
+
+      if (isTextLike) {
+        rawTextContent = await file.text();
+      } else {
+        fileBase64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const result = String(reader.result || '');
+            resolve(result.split(',')[1] || '');
+          };
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+      }
+
+      const existingTripsSlice = trips
+        .filter((t) => t.paymentStatus !== 'cancelada')
+        .slice(0, 250)
+        .map((t) => ({
+          id: t.id,
+          tripNumber: t.tripNumber,
+          tripDate: t.tripDate,
+          driverId: t.driverId,
+          driverName: t.driverName,
+          vehiclePlate: t.vehiclePlate,
+          vehicleCategory: t.vehicleCategory,
+          km: t.km,
+          clientBilling: t.clientBilling,
+          tollsReimbursedByClient: t.tollsReimbursedByClient,
+          totalClientWithTolls: t.clientBilling + t.tollsReimbursedByClient,
+        }));
+
+      const response = await fetch('/api/ai/reconcile-dhl', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fileBase64,
+          mimeType: resolvedMime || undefined,
+          rawText: rawTextContent,
+          existingTrips: existingTripsSlice,
+          drivers: activeDrivers.map((d) => ({
+            id: d.id,
+            name: d.name,
+            defaultVehicleCategory: d.defaultVehicleCategory,
+            defaultPlate: d.defaultPlate,
+            vehicles: d.vehicles,
+          })),
+          todayDate,
+        }),
+      });
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const bodyText = await response.text();
+      if (!contentType.includes('application/json')) {
+        throw new Error('Conciliação com IA indisponível sem o servidor ativo.');
+      }
+      const data = bodyText ? JSON.parse(bodyText) : {};
+      if (!response.ok) throw new Error(data.error || 'Erro ao conciliar extrato DHL.');
+      setReconcileSummary(data.summary || null);
+      setReconcileItems(Array.isArray(data.items) ? data.items : []);
+    } catch (err) {
+      setReconcileError(err instanceof Error ? err.message : 'Erro ao conciliar extrato.');
+    } finally {
+      setReconcileLoading(false);
+    }
   };
 
-  const stopVoiceCapture = () => {
-    const rec = recognitionRef.current as { stop?: () => void } | null;
-    if (rec?.stop) {
-      rec.stop();
-    }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    }
-    setIsListening(false);
+  const handleCreateDraftFromReconcile = (item: ReconcileDhlItem) => {
+    const matchedDriver =
+      (item.driverMatchId ? activeDrivers.find((d) => d.id === item.driverMatchId) : null) ??
+      activeDrivers.find(
+        (d) =>
+          d.name.trim().toLowerCase() === item.driverMentionedName.trim().toLowerCase() ||
+          (item.vehiclePlate &&
+            d.vehicles.some((v) => v.plate.toUpperCase() === item.vehiclePlate.toUpperCase()))
+      ) ??
+      null;
+
+    const category =
+      item.vehicleCategory || matchedDriver?.defaultVehicleCategory || 'VAN';
+    const plate = item.vehiclePlate || matchedDriver?.defaultPlate || '';
+    const tollDrafts: ParsedTollDraft[] =
+      item.tollAmount > 0
+        ? [
+            {
+              id: makeId('dtol'),
+              amount: item.tollAmount,
+              highway: '',
+              plaza: '',
+              paidBy: 'empresa',
+              paymentMethod: 'tag',
+              tagOperator: 'Sem Parar',
+              reimbursementStatus: 'reembolsavel_cliente',
+              receiptRef: '',
+            },
+          ]
+        : [];
+
+    setDrafts((prev) => [
+      {
+        draftId: makeId('dhl'),
+        driverMatchId: matchedDriver?.id ?? null,
+        driverMatchedName: matchedDriver?.name ?? null,
+        driverMentionedName: item.driverMentionedName,
+        needsDriverClarification: !matchedDriver,
+        vehicleCategory: category,
+        vehiclePlate: plate,
+        needsVehicleClarification: false,
+        clientId: defaultClientForDraft?.id ?? '',
+        clientName: defaultClientForDraft?.name ?? defaultClientLabel,
+        agentId: defaultAgentForDraft?.id ?? '',
+        agentName: defaultAgentForDraft?.name ?? '',
+        agentCommissionAmount: resolveDefaultAgentCommission(
+          category,
+          settings?.agentCommissionByCategory
+        ),
+        agentCommissionManual: false,
+        km: item.km > 0 ? item.km : 100,
+        tripDate: item.tripDate || getLocalIsoDate(),
+        tolls: tollDrafts,
+        companyExpenses: 0,
+        driverExtraPayment: 0,
+        notes: item.note || 'Importado da conferência de extrato DHL',
+        ambiguityReason: !matchedDriver
+          ? `Motorista "${item.driverMentionedName}" não localizado automaticamente. Selecione o motorista abaixo.`
+          : item.km <= 0
+          ? 'Quilometragem não constava no extrato; preencha o KM antes de confirmar.'
+          : null,
+        source: 'ia_texto',
+      },
+      ...prev,
+    ]);
+    setWorkspaceTab('manual');
+    setAssistantMsg(
+      `Rota de ${item.driverMentionedName} (${item.tripDate}) enviada para confirmação abaixo.`
+    );
   };
 
   const updateDraft = (draftId: string, updater: (d: ParsedTripDraft) => ParsedTripDraft) => {
@@ -848,7 +1251,6 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
       setDrafts((prev) => prev.filter((d) => d.draftId !== draft.draftId));
       onTripSaved(`Viagem ${res.tripNumber} (${driver.name}, ${draft.km} km) salva com sucesso.`);
       if (drafts.length <= 1) {
-        setCommand('');
         setAssistantMsg(null);
       }
       return true;
@@ -933,7 +1335,6 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
       if (savedCount > 0) {
         onTripSaved(`${savedCount} viagens confirmadas e lançadas com sucesso.`);
         if (readyDrafts.length === drafts.length) {
-          setCommand('');
           setAssistantMsg(null);
         }
       }
@@ -986,10 +1387,10 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
               </span>
             </div>
             <h1 className="mt-1.5 font-display text-2xl font-bold tracking-tight text-[#1D1D1F] dark:text-white sm:text-[28px]">
-              Assistente Operacional Inteligente
+              Central Operacional de Viagens
             </h1>
             <p className="mt-1 max-w-2xl text-sm text-[#636366] dark:text-[#AEAEB2]">
-              Digite ou fale o motorista, quilometragem e pedágios. O sistema cruza as duas tabelas oficiais e pede confirmação antes de gravar.
+              Lançamento manual direto com cálculo automático pelas tabelas oficiais, além de leitura de romaneios, consultor financeiro e conferência DHL por IA.
             </p>
           </div>
 
@@ -1023,7 +1424,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                 />
                 <button
                   type="button"
-                  disabled={isParsingRomaneio || isParsing}
+                  disabled={isParsingRomaneio}
                   onClick={() => romaneioInputRef.current?.click()}
                   className="ios-btn-secondary"
                   title="Ler foto, PDF ou CSV de romaneio/manifesto com IA"
@@ -1035,16 +1436,42 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   )}
                   {isParsingRomaneio ? 'Lendo Romaneio...' : 'Importar Romaneio'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => openManualDraft(activeDrivers[0] ?? null, 100)}
-                  className="ios-btn-secondary"
-                >
-                  <Plus className="h-4 w-4" />
-                  Lançamento Manual
-                </button>
               </>
             )}
+          </div>
+        </div>
+
+        {/* Workspace Mode Switcher */}
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4 dark:border-white/[0.08]">
+          <div className="ios-segmented">
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('manual')}
+              className={`ios-segmented-item whitespace-nowrap shrink-0 ${
+                workspaceTab === 'manual' ? 'ios-segmented-active' : 'ios-segmented-idle'
+              }`}
+            >
+              Lançamento Manual
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('copilot')}
+              className={`ios-segmented-item whitespace-nowrap shrink-0 ${
+                workspaceTab === 'copilot' ? 'ios-segmented-active' : 'ios-segmented-idle'
+              }`}
+            >
+              Consultor Financeiro IA
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('conferencia')}
+              className={`ios-segmented-item whitespace-nowrap shrink-0 ${
+                workspaceTab === 'conferencia' ? 'ios-segmented-active' : 'ios-segmented-idle'
+              }`}
+            >
+              Conferência DHL & Auditoria
+              {tripAuditFindings.length > 0 ? ` (${tripAuditFindings.length})` : ''}
+            </button>
           </div>
         </div>
 
@@ -1247,129 +1674,650 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
           </div>
         )}
 
-        {/* Spotlight-Inspired Command Input Box */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleParseCommand(undefined, 'ia_texto');
-          }}
-          className="mt-6"
-        >
-          <div
-            className={`ios-command-box flex flex-col gap-2 sm:flex-row sm:items-center ${
-              isListening
-                ? 'border-[#D92D20]/50 ring-4 ring-[#D92D20]/12 dark:border-[#FF453A]/55 dark:ring-[#FF453A]/15'
-                : ''
-            }`}
-          >
-            <div className="relative flex-1">
-              <input
-                ref={inputRef}
-                type="text"
-                value={command}
-                onChange={(e) => setCommand(e.target.value)}
-                placeholder='Ex: "João, 275 quilômetros, pedágio de 38,90"'
-                disabled={isParsing || isTranscribing}
-                className="w-full bg-transparent px-3.5 py-2.5 pr-10 text-base text-[#1D1D1F] placeholder:text-[#8E8E93] focus:outline-none dark:text-white"
-              />
-              {command && (
+        {/* TAB 1: LANÇAMENTO MANUAL DIRETO */}
+        {workspaceTab === 'manual' && (
+          <div className="mt-5 space-y-5">
+            {!canEdit ? (
+              <p className="rounded-[14px] bg-[#F2F2F7] px-4 py-6 text-center text-xs text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]">
+                Seu perfil atual é apenas visualizador. Solicite perfil de Operador ou Administrador para lançar viagens.
+              </p>
+            ) : activeDrivers.length === 0 ? (
+              <div className="rounded-[14px] bg-[#F2F2F7] px-5 py-6 text-center dark:bg-[#2C2C2E]">
+                <p className="text-sm font-semibold text-[#1D1D1F] dark:text-white">
+                  Cadastre o primeiro motorista para lançar viagens
+                </p>
+                <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  Com o motorista e veículo cadastrados, o lançamento manual calcula automaticamente frete, pedágio, comissão e lucro final.
+                </p>
                 <button
                   type="button"
-                  onClick={() => setCommand('')}
-                  className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-black/[0.08] text-[#636366] hover:bg-black/[0.14] dark:bg-white/[0.12] dark:text-[#AEAEB2]"
-                  aria-label="Limpar texto"
+                  onClick={onOpenDriverModal}
+                  className="ios-btn-primary mt-4"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <UserPlus className="h-4 w-4" />
+                  Cadastrar 1º Motorista
                 </button>
-              )}
-            </div>
+              </div>
+            ) : (
+              <form onSubmit={handleQuickSaveTrip} className="space-y-4">
+                {/* Quick Driver Pick Chips */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-[#636366] dark:text-[#AEAEB2]">
+                    Motoristas rápidos:
+                  </span>
+                  {activeDrivers.slice(0, 8).map((drv) => {
+                    const selected = quickDriverId === drv.id;
+                    return (
+                      <button
+                        key={drv.id}
+                        type="button"
+                        onClick={() => {
+                          handleSelectQuickDriver(drv.id);
+                          quickKmInputRef.current?.focus();
+                        }}
+                        className={`rounded-[10px] px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                          selected
+                            ? 'bg-[#007AFF] text-white dark:bg-[#0A84FF]'
+                            : 'bg-[#F2F2F7] text-[#1D1D1F] hover:bg-[#007AFF]/12 hover:text-[#007AFF] dark:bg-[#2C2C2E] dark:text-[#F5F5F7] dark:hover:bg-[#0A84FF]/20 dark:hover:text-[#0A84FF]'
+                        }`}
+                      >
+                        {drv.name} · {drv.defaultVehicleCategory}
+                      </button>
+                    );
+                  })}
+                </div>
 
-            <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={isListening ? stopVoiceCapture : startVoiceCapture}
-                disabled={isParsing || isTranscribing}
-                className={`inline-flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-[12px] px-4 py-2.5 text-sm font-semibold transition-all active:scale-[0.98] whitespace-nowrap shrink-0 ${
-                  isListening
-                    ? 'bg-[#D92D20] text-white hover:bg-[#B42318] dark:bg-[#FF453A]'
-                    : 'bg-white text-[#1D1D1F] shadow-xs hover:bg-[#E5E5EA] dark:bg-[#3A3A3C] dark:text-white dark:hover:bg-[#48484A]'
-                }`}
-              >
-                {isListening ? (
-                  <>
-                    <MicOff className="h-4 w-4" />
-                    Parar ({String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:
-                    {String(recordingSeconds % 60).padStart(2, '0')})
-                  </>
-                ) : (
-                  <>
-                    <Mic className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
-                    {isTranscribing ? 'Transcrevendo...' : 'Falar'}
-                  </>
+                {/* Primary Entry Row */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Motorista *
+                    </label>
+                    <select
+                      required
+                      value={quickDriverId}
+                      onChange={(e) => handleSelectQuickDriver(e.target.value)}
+                      className="ios-input mt-1 w-full py-2 text-xs font-medium"
+                    >
+                      <option value="">Selecionar motorista...</option>
+                      {activeDrivers.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Veículo / Placa *
+                    </label>
+                    {quickSelectedDriver && quickSelectedDriver.vehicles.length > 0 ? (
+                      <select
+                        value={quickVehicleKey}
+                        onChange={(e) => {
+                          setQuickVehicleKey(e.target.value);
+                          const [newCat] = e.target.value.split('|');
+                          if (!quickAgentManual && quickAgentId !== '__none__' && newCat) {
+                            setQuickAgentComm(
+                              resolveDefaultAgentCommission(
+                                newCat,
+                                settings?.agentCommissionByCategory
+                              )
+                            );
+                          }
+                        }}
+                        className="ios-input mt-1 w-full py-2 text-xs font-medium"
+                      >
+                        {quickSelectedDriver.vehicles.map((v) => (
+                          <option key={v.id} value={`${v.category}|${v.plate}`}>
+                            {v.category} · {v.plate} {v.model ? `(${v.model})` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        readOnly
+                        value={quickPlate ? `${quickCategory} · ${quickPlate}` : 'Selecione o motorista'}
+                        className="ios-input mt-1 w-full py-2 text-xs opacity-75"
+                      />
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Quilometragem (km) *
+                    </label>
+                    <input
+                      ref={quickKmInputRef}
+                      type="number"
+                      required
+                      min={1}
+                      max={5000}
+                      placeholder="Ex: 275"
+                      value={quickKm}
+                      onChange={(e) => setQuickKm(e.target.value)}
+                      className="ios-input mt-1 w-full py-2 font-mono text-sm font-bold"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Cliente
+                    </label>
+                    <select
+                      value={quickClientId}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setQuickClientId(val);
+                        const cli = activeClients.find((c) => c.id === val);
+                        if (cli?.defaultTollRule) setQuickTollRule(cli.defaultTollRule);
+                      }}
+                      className="ios-input mt-1 w-full py-2 text-xs"
+                    >
+                      <option value="">{defaultClientLabel} (Padrão)</option>
+                      <option value="__unlinked__">Sem cliente vinculado</option>
+                      {activeClients.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Data da Rota *
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={quickTripDate}
+                      onChange={(e) => setQuickTripDate(e.target.value)}
+                      className="ios-input mt-1 w-full py-2 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Secondary Financial Adjustments Row */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Agenciador
+                    </label>
+                    <select
+                      value={quickAgentId}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setQuickAgentId(val);
+                        if (val === '__none__') {
+                          setQuickAgentComm(0);
+                        } else if (!quickAgentManual) {
+                          setQuickAgentComm(
+                            resolveDefaultAgentCommission(
+                              quickCategory,
+                              settings?.agentCommissionByCategory
+                            )
+                          );
+                        }
+                      }}
+                      className="ios-input mt-1 w-full py-1.5 text-xs"
+                    >
+                      <option value="">Comissão padrão</option>
+                      <option value="__none__">Sem agenciador</option>
+                      {activeAgents.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Comissão Agenc. (R$)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      disabled={quickAgentId === '__none__'}
+                      value={quickAgentId === '__none__' ? 0 : quickAgentComm}
+                      onChange={(e) => {
+                        setQuickAgentComm(Math.max(0, Number(e.target.value) || 0));
+                        setQuickAgentManual(true);
+                      }}
+                      className="ios-input mt-1 w-full py-1.5 font-mono text-xs disabled:opacity-50"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Pedágio Total (R$)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      placeholder="0,00"
+                      value={quickTollAmount}
+                      onChange={(e) => setQuickTollAmount(e.target.value)}
+                      className="ios-input mt-1 w-full py-1.5 font-mono text-xs"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Regra do Pedágio
+                    </label>
+                    <select
+                      value={quickTollRule}
+                      onChange={(e) => setQuickTollRule(e.target.value as TollReimbursementStatus)}
+                      className="ios-input mt-1 w-full py-1.5 text-xs"
+                    >
+                      {TOLL_STATUS_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Adicional Agregado (R$)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      placeholder="0,00"
+                      value={quickExtraPay}
+                      onChange={(e) => setQuickExtraPay(e.target.value)}
+                      className="ios-input mt-1 w-full py-1.5 font-mono text-xs"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Despesas Empresa (R$)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      placeholder="0,00"
+                      value={quickExpenses}
+                      onChange={(e) => setQuickExpenses(e.target.value)}
+                      className="ios-input mt-1 w-full py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Live Financial Calculation Strip + Actions */}
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] bg-[#F2F2F7] p-4 dark:bg-[#2C2C2E]">
+                  {quickKmNumber <= 0 ? (
+                    <span className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                      Informe a quilometragem (km) acima para visualizar faturamento, repasse ao agregado e lucro líquido em tempo real.
+                    </span>
+                  ) : quickCalc.outOfRange ? (
+                    <span className="text-xs font-medium text-[#B45309] dark:text-[#FF9F0A]">
+                      {quickCalc.errorMessage} Use "Adicionar em Rascunhos" para informar valor combinado.
+                    </span>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-5 text-xs">
+                      <div>
+                        <span className="text-[#636366] dark:text-[#AEAEB2]">
+                          Cliente ({quickCalc.clientBracketLabel})
+                        </span>
+                        <p className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                          {formatBRL(quickCalc.clientBilling)}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="text-[#636366] dark:text-[#AEAEB2]">
+                          Agregado ({quickCalc.aggregateBracketLabel})
+                        </span>
+                        <p className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                          {formatBRL(quickCalc.aggregatePayment)}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="text-[#636366] dark:text-[#AEAEB2]">Agenciador</span>
+                        <p className="font-mono font-bold text-[#B45309] dark:text-[#FF9F0A]">
+                          -{formatBRL(quickCalc.agentCommissionAmount)}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="text-[#636366] dark:text-[#AEAEB2]">
+                          Lucro Final (Res.)
+                        </span>
+                        <p
+                          className={`font-mono text-sm font-bold ${
+                            quickCalc.netResult > 0
+                              ? 'text-[#15803D] dark:text-[#30D158]'
+                              : 'text-[#D92D20] dark:text-[#FF453A]'
+                          }`}
+                        >
+                          {formatBRL(quickCalc.netResult)}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={quickNotes}
+                      onChange={(e) => setQuickNotes(e.target.value)}
+                      placeholder="Obs. opcional (DT / destino)"
+                      className="ios-input w-48 bg-white py-2 text-xs dark:bg-[#1C1C1E]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handlePushQuickToDraft}
+                      className="ios-btn-secondary py-2 text-xs"
+                      title="Enviar para lista de rascunhos caso queira adicionar várias praças de pedágio ou valor combinado"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Rascunho Detalhado
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingQuick || !quickSelectedDriver || quickKmNumber <= 0 || quickCalc.outOfRange}
+                      className="inline-flex items-center gap-2 rounded-[12px] bg-[#15803D] px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-[#166534] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 dark:bg-[#248A3D] whitespace-nowrap shrink-0"
+                    >
+                      {savingQuick ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-4 w-4" />
+                      )}
+                      Confirmar e Lançar Viagem
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {/* TAB 2: CONSULTOR FINANCEIRO IA */}
+        {workspaceTab === 'copilot' && (
+          <div className="mt-5 space-y-4">
+            <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+              Faça perguntas em linguagem simples sobre faturamento, lucro por motorista, pedágios, comissões de agenciadores e contas a receber da DHL.
+            </p>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleAskCopilot();
+              }}
+              className="ios-command-box flex flex-col gap-2 sm:flex-row sm:items-center"
+            >
+              <div className="relative flex-1">
+                <input
+                  type="text"
+                  value={copilotQuestion}
+                  onChange={(e) => setCopilotQuestion(e.target.value)}
+                  placeholder="Ex: Qual motorista deu mais lucro este mês?"
+                  disabled={copilotLoading}
+                  className="w-full bg-transparent px-3.5 py-2.5 pr-9 text-sm text-[#1D1D1F] placeholder:text-[#8E8E93] focus:outline-none dark:text-white"
+                />
+                {copilotQuestion && (
+                  <button
+                    type="button"
+                    onClick={() => setCopilotQuestion('')}
+                    className="absolute right-2 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full bg-black/[0.08] text-[#636366] dark:bg-white/[0.12] dark:text-[#AEAEB2]"
+                    aria-label="Limpar pergunta"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
                 )}
-              </button>
-
+              </div>
               <button
                 type="submit"
-                disabled={isParsing || isTranscribing || !command.trim()}
-                className="ios-btn-primary flex-1 sm:flex-none px-5 py-2.5 text-sm"
+                disabled={copilotLoading || !copilotQuestion.trim()}
+                className="ios-btn-primary px-5 py-2.5 text-sm"
               >
-                {isParsing ? (
+                {copilotLoading ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <Send className="h-4 w-4" />
                 )}
-                Interpretar
+                Perguntar
               </button>
-            </div>
-          </div>
-        </form>
+            </form>
 
-        {/* Quick Driver Shortcuts + Examples */}
-        <div className="mt-4 space-y-2.5">
-          {activeDrivers.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-medium text-[#636366] dark:text-[#AEAEB2]">
-                Motoristas rápidos:
+                Perguntas rápidas:
               </span>
-              {activeDrivers.slice(0, 8).map((drv) => (
+              {COPILOT_SUGGESTIONS.map((q) => (
                 <button
-                  key={drv.id}
+                  key={q}
                   type="button"
-                  onClick={() => {
-                    const firstName = drv.name.split(' ')[0];
-                    setCommand((prev) =>
-                      prev.trim() ? `${prev.trim()} e ${firstName}, ` : `${firstName}, `
-                    );
-                    inputRef.current?.focus();
-                  }}
-                  className="rounded-[10px] bg-[#F2F2F7] px-3 py-1.5 text-xs font-semibold text-[#1D1D1F] transition-colors hover:bg-[#007AFF]/12 hover:text-[#007AFF] dark:bg-[#2C2C2E] dark:text-[#F5F5F7] dark:hover:bg-[#0A84FF]/20 dark:hover:text-[#0A84FF] whitespace-nowrap"
+                  disabled={copilotLoading}
+                  onClick={() => void handleAskCopilot(q)}
+                  className="rounded-[10px] border border-black/[0.06] bg-white/80 px-2.5 py-1 text-xs text-[#3A3A3C] transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF] dark:border-white/[0.08] dark:bg-[#2C2C2E]/70 dark:text-[#AEAEB2] dark:hover:text-[#0A84FF]"
                 >
-                  {drv.name} · {drv.defaultVehicleCategory}
+                  {q}
                 </button>
               ))}
             </div>
-          )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-medium text-[#636366] dark:text-[#AEAEB2]">
-              Exemplos:
-            </span>
-            {EXAMPLE_COMMANDS.map((ex) => (
-              <button
-                key={ex}
-                type="button"
-                onClick={() => {
-                  setCommand(ex);
-                  inputRef.current?.focus();
-                }}
-                className="rounded-[10px] border border-black/[0.06] bg-white/80 px-2.5 py-1 text-xs text-[#3A3A3C] transition-colors hover:border-[#007AFF]/40 hover:text-[#007AFF] dark:border-white/[0.08] dark:bg-[#2C2C2E]/70 dark:text-[#AEAEB2] dark:hover:text-[#0A84FF]"
-              >
-                {ex}
-              </button>
-            ))}
+            {copilotError && (
+              <div className="flex items-start gap-2 rounded-[14px] border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{copilotError}</span>
+              </div>
+            )}
+
+            {copilotAnswer && (
+              <div className="rounded-[16px] border border-[#007AFF]/20 bg-[#007AFF]/[0.06] p-5 dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/[0.12]">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#007AFF] dark:text-[#0A84FF]">
+                  <MessageSquareText className="h-4 w-4" />
+                  Análise Financeira Baseada nos Seus Registros
+                </div>
+                <p className="mt-2.5 whitespace-pre-wrap text-sm leading-relaxed text-[#1D1D1F] dark:text-[#F5F5F7]">
+                  {copilotAnswer}
+                </p>
+              </div>
+            )}
           </div>
-        </div>
+        )}
+
+        {/* TAB 3: CONFERÊNCIA DHL & AUDITORIA */}
+        {workspaceTab === 'conferencia' && (
+          <div className="mt-5 space-y-6">
+            {/* Deterministic Operational Audit */}
+            <div className="rounded-[16px] bg-[#F2F2F7] p-4 dark:bg-[#2C2C2E]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 text-[#B45309] dark:text-[#FF9F0A]" />
+                  <h2 className="font-display text-sm font-bold text-[#1D1D1F] dark:text-white">
+                    Auditoria Automática da Operação
+                  </h2>
+                </div>
+                <span className="font-mono text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  {tripAuditFindings.length === 0
+                    ? '0 alertas detectados'
+                    : `${tripAuditFindings.length} ponto(s) para revisão`}
+                </span>
+              </div>
+
+              {tripAuditFindings.length === 0 ? (
+                <p className="mt-2.5 flex items-center gap-2 text-xs font-medium text-[#15803D] dark:text-[#30D158]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  Nenhuma viagem duplicada, lucro negativo ou pedágio acima do padrão encontrado.
+                </p>
+              ) : (
+                <div className="mt-3 space-y-2">
+                  {tripAuditFindings.slice(0, 12).map((finding) => {
+                    const targetTrip = trips.find((t) => t.id === finding.tripId);
+                    return (
+                      <div
+                        key={finding.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] bg-white px-3.5 py-2.5 text-xs dark:bg-[#1C1C1E]"
+                      >
+                        <div className="flex min-w-0 items-start gap-2.5">
+                          <AlertTriangle
+                            className={`mt-0.5 h-4 w-4 shrink-0 ${
+                              finding.severity === 'critical'
+                                ? 'text-[#D92D20] dark:text-[#FF453A]'
+                                : 'text-[#B45309] dark:text-[#FF9F0A]'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <p className="font-bold text-[#1D1D1F] dark:text-white">
+                              {finding.title}
+                            </p>
+                            <p className="text-[#636366] dark:text-[#AEAEB2]">{finding.detail}</p>
+                          </div>
+                        </div>
+                        {onEditTrip && targetTrip && (
+                          <button
+                            type="button"
+                            onClick={() => onEditTrip(targetTrip)}
+                            className="ios-btn-secondary px-3 py-1.5 text-xs whitespace-nowrap"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            Revisar Viagem
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* AI DHL Statement Reconciliation */}
+            <div className="space-y-3 border-t border-black/[0.06] pt-4 dark:border-white/[0.08]">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-sm font-bold text-[#1D1D1F] dark:text-white">
+                    Conferência de Extrato / Fechamento DHL (IA)
+                  </h2>
+                  <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                    Envie o demonstrativo de pagamento ou planilha da DHL para localizar rotas esquecidas ou divergências de valor.
+                  </p>
+                </div>
+
+                <input
+                  ref={reconcileInputRef}
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.webp,.pdf,.csv,.txt"
+                  onChange={handleReconcileDhlUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={reconcileLoading}
+                  onClick={() => reconcileInputRef.current?.click()}
+                  className="ios-btn-primary"
+                >
+                  {reconcileLoading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <FileCheck2 className="h-4 w-4" />
+                  )}
+                  {reconcileLoading ? 'Conferindo Extrato...' : 'Enviar Extrato DHL'}
+                </button>
+              </div>
+
+              {reconcileError && (
+                <div className="flex items-start gap-2 rounded-[12px] border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{reconcileError}</span>
+                </div>
+              )}
+
+              {reconcileSummary && (
+                <div className="rounded-[12px] border border-[#007AFF]/20 bg-[#007AFF]/[0.06] px-4 py-3 text-xs font-medium text-[#1D1D1F] dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/15 dark:text-white">
+                  {reconcileSummary}
+                </div>
+              )}
+
+              {reconcileItems.length > 0 && (
+                <div className="overflow-x-auto rounded-[14px] border border-black/[0.06] dark:border-white/[0.08]">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-black/[0.06] bg-[#F2F2F7] text-[#636366] dark:border-white/[0.08] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]">
+                        <th className="px-4 py-2.5">Data</th>
+                        <th className="px-3 py-2.5">Motorista / Placa</th>
+                        <th className="px-3 py-2.5 text-right">KM</th>
+                        <th className="px-3 py-2.5 text-right">Extrato DHL</th>
+                        <th className="px-3 py-2.5 text-right">Sistema</th>
+                        <th className="px-3 py-2.5">Status</th>
+                        <th className="px-4 py-2.5 text-right">Ação</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                      {reconcileItems.map((it, i) => (
+                        <tr key={`${it.tripDate}_${i}`}>
+                          <td className="px-4 py-2.5 font-mono">{it.tripDate}</td>
+                          <td className="px-3 py-2.5">
+                            <span className="font-semibold text-[#1D1D1F] dark:text-white">
+                              {it.driverMentionedName}
+                            </span>
+                            {it.vehiclePlate && (
+                              <span className="ml-1.5 font-mono text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                                ({it.vehiclePlate})
+                              </span>
+                            )}
+                            {it.note && (
+                              <p className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                                {it.note}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono">
+                            {it.km > 0 ? `${it.km} km` : '—'}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold">
+                            {formatBRL(it.statementAmount)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono">
+                            {it.systemAmount !== null ? formatBRL(it.systemAmount) : '—'}
+                          </td>
+                          <td className="px-3 py-2.5 font-semibold">
+                            {it.status === 'conferido' ? (
+                              <span className="text-[#15803D] dark:text-[#30D158]">
+                                Conferido {it.matchedTripNumber ? `(${it.matchedTripNumber})` : ''}
+                              </span>
+                            ) : it.status === 'divergente' ? (
+                              <span className="text-[#B45309] dark:text-[#FF9F0A]">
+                                Divergente {it.matchedTripNumber ? `(${it.matchedTripNumber})` : ''}
+                              </span>
+                            ) : (
+                              <span className="text-[#D92D20] dark:text-[#FF453A]">
+                                Não Lançada
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            {it.status === 'nao_lancada' && canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => handleCreateDraftFromReconcile(it)}
+                                className="ios-btn-secondary px-2.5 py-1 text-[11px]"
+                              >
+                                <Plus className="h-3 w-3" />
+                                Criar Rascunho
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {errorMsg && (
           <div className="mt-4 flex items-start gap-2.5 rounded-[14px] border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200">
@@ -1481,10 +2429,8 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   <div>
                     <p className="text-xs font-medium text-[#636366] dark:text-[#AEAEB2]">
                       Pré-lançamento #{idx + 1} ·{' '}
-                      {draft.source === 'ia_voz'
-                        ? 'Comando de Voz'
-                        : draft.source === 'ia_texto'
-                        ? 'Comando de Texto'
+                      {draft.source === 'ia_texto'
+                        ? 'Leitura IA (Romaneio / Conferência)'
                         : 'Manual'}{' '}
                       · Aguardando confirmação
                     </p>
@@ -2205,8 +3151,8 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
             </p>
             <p className="mt-1 max-w-sm text-xs text-[#636366] dark:text-[#AEAEB2]">
               {activeDrivers.length === 0
-                ? 'Cadastre seus motoristas agregados primeiro e depois digite ou fale o comando acima.'
-                : 'Digite ou fale um comando acima para calcular e confirmar sua primeira viagem.'}
+                ? 'Cadastre seus motoristas agregados primeiro e depois lance as rotas no formulário manual acima.'
+                : 'Preencha os campos do lançamento manual acima ou importe um romaneio para registrar sua primeira viagem.'}
             </p>
           </div>
         ) : (

@@ -6,7 +6,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
-  Bot,
   Briefcase,
   CheckCircle2,
   ClipboardList,
@@ -22,6 +21,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  PlusCircle,
   Receipt,
   RefreshCw,
   Search,
@@ -102,7 +102,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
   {
     title: 'Operação',
     items: [
-      { id: 'assistente', label: 'Assistente IA', icon: Bot },
+      { id: 'assistente', label: 'Lançar Viagens', icon: PlusCircle },
       { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
       { id: 'viagens', label: 'Viagens', icon: ClipboardList },
       { id: 'pedagios', label: 'Pedágios', icon: Receipt },
@@ -1125,6 +1125,9 @@ function MainApp() {
                 categories={categories}
                 trips={trips}
                 tolls={tolls}
+                invoices={clientInvoices}
+                payments={payments}
+                agentPayments={agentPayments}
                 settings={activeSettings}
                 pricingConfig={activePricingConfig}
                 canEdit={canEdit}
@@ -1311,7 +1314,7 @@ function MainApp() {
       >
         {(
           [
-            { id: 'assistente', label: 'IA', icon: Bot },
+            { id: 'assistente', label: 'Lançar', icon: PlusCircle },
             { id: 'viagens', label: 'Viagens', icon: ClipboardList },
             { id: 'motoristas', label: 'Motoristas', icon: Users },
             { id: 'pagamentos', label: 'Pagar', icon: CreditCard },

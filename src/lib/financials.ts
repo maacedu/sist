@@ -158,3 +158,87 @@ export function computeClosingAdjustmentsImpact(params: {
     hasAnyAdjustment,
   };
 }
+
+export interface TripAuditFinding {
+  id: string;
+  tripId: string;
+  tripNumber: string;
+  tripDate: string;
+  driverName: string;
+  severity: 'critical' | 'warning';
+  kind: 'duplicidade' | 'lucro_negativo' | 'pedagio_alto';
+  title: string;
+  detail: string;
+}
+
+/**
+ * Auditoria determinística antes do fechamento:
+ * - Possível duplicidade: mesmo motorista + mesma data + mesma placa + mesma km (> 0)
+ * - Lucro líquido negativo ou zerado em viagem ativa
+ * - Pedágio muito elevado em relação ao faturamento (>= 45% e >= R$ 80)
+ */
+export function auditTripsAnomalies(trips: Trip[]): TripAuditFinding[] {
+  const active = trips.filter((t) => t.paymentStatus !== 'cancelada');
+  const findings: TripAuditFinding[] = [];
+  const dupGroups = new Map<string, Trip[]>();
+
+  for (const t of active) {
+    const key = `${t.driverId}|${t.tripDate}|${(t.vehiclePlate || '').toUpperCase()}|${t.km}`;
+    const arr = dupGroups.get(key) || [];
+    arr.push(t);
+    dupGroups.set(key, arr);
+
+    if (t.netResult <= 0) {
+      findings.push({
+        id: `neg_${t.id}`,
+        tripId: t.id,
+        tripNumber: t.tripNumber,
+        tripDate: t.tripDate,
+        driverName: t.driverName,
+        severity: 'critical',
+        kind: 'lucro_negativo',
+        title: `${t.tripNumber} com lucro ${t.netResult < 0 ? 'negativo' : 'zerado'}`,
+        detail: `${t.driverName} em ${t.tripDate}: resultado final de R$ ${t.netResult.toFixed(2).replace('.', ',')}.`,
+      });
+    }
+
+    if (t.clientBilling > 0 && t.tollsTotal >= 80 && t.tollsTotal > t.clientBilling * 0.45) {
+      findings.push({
+        id: `toll_${t.id}`,
+        tripId: t.id,
+        tripNumber: t.tripNumber,
+        tripDate: t.tripDate,
+        driverName: t.driverName,
+        severity: 'warning',
+        kind: 'pedagio_alto',
+        title: `${t.tripNumber} com pedágio acima de 45% do frete`,
+        detail: `${t.driverName} em ${t.tripDate}: R$ ${t.tollsTotal.toFixed(2).replace('.', ',')} de pedágio vs. R$ ${t.clientBilling.toFixed(2).replace('.', ',')} cobrado.`,
+      });
+    }
+  }
+
+  for (const group of dupGroups.values()) {
+    if (group.length > 1) {
+      const sorted = [...group].sort((a, b) => a.tripNumber.localeCompare(b.tripNumber));
+      for (let i = 1; i < sorted.length; i++) {
+        const dup = sorted[i];
+        findings.push({
+          id: `dup_${dup.id}`,
+          tripId: dup.id,
+          tripNumber: dup.tripNumber,
+          tripDate: dup.tripDate,
+          driverName: dup.driverName,
+          severity: 'critical',
+          kind: 'duplicidade',
+          title: `Possível rota duplicada (${dup.tripNumber})`,
+          detail: `${dup.driverName} possui ${group.length} viagens idênticas de ${dup.km} km (${dup.vehiclePlate}) em ${dup.tripDate}.`,
+        });
+      }
+    }
+  }
+
+  return findings.sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === 'critical' ? -1 : 1;
+    return b.tripDate.localeCompare(a.tripDate);
+  });
+}

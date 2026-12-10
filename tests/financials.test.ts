@@ -10,6 +10,7 @@ import {
   runMandatoryFinancialTests,
 } from '../src/lib/pricing';
 import {
+  auditTripsAnomalies,
   computeClosingAdjustmentsImpact,
   computeReceivablesSummary,
 } from '../src/lib/financials';
@@ -317,3 +318,85 @@ test('computeClosingAdjustmentsImpact aggregates driver, agent, and invoice adju
   assert.equal(impact.netAdjustmentImpact, 17);
   assert.equal(impact.hasAnyAdjustment, true);
 });
+
+test('auditTripsAnomalies detects duplicates, zero/negative profit, and high toll ratio while ignoring canceled trips', () => {
+  const cleanTrips: Trip[] = [
+    makeMinimalTrip({
+      id: 't_clean_1',
+      tripNumber: 'ELN-0010',
+      tripDate: '2026-12-08',
+      km: 275,
+      clientBilling: 521,
+      tollsTotal: 35,
+      netResult: 50,
+    }),
+    makeMinimalTrip({
+      id: 't_clean_2',
+      tripNumber: 'ELN-0011',
+      tripDate: '2026-12-09',
+      km: 275,
+      clientBilling: 521,
+      tollsTotal: 20,
+      netResult: 50,
+    }),
+  ];
+  assert.equal(auditTripsAnomalies(cleanTrips).length, 0);
+
+  const anomalousTrips: Trip[] = [
+    makeMinimalTrip({
+      id: 't_dup_1',
+      tripNumber: 'ELN-0020',
+      tripDate: '2026-12-09',
+      driverId: 'drv_1',
+      vehiclePlate: 'ABC1D23',
+      km: 180,
+      netResult: 45,
+    }),
+    makeMinimalTrip({
+      id: 't_dup_2',
+      tripNumber: 'ELN-0021',
+      tripDate: '2026-12-09',
+      driverId: 'drv_1',
+      vehiclePlate: 'abc1d23',
+      km: 180,
+      netResult: 45,
+    }),
+    makeMinimalTrip({
+      id: 't_dup_canceled',
+      tripNumber: 'ELN-0022',
+      tripDate: '2026-12-09',
+      driverId: 'drv_1',
+      vehiclePlate: 'ABC1D23',
+      km: 180,
+      netResult: -10,
+      paymentStatus: 'cancelada',
+    }),
+    makeMinimalTrip({
+      id: 't_neg',
+      tripNumber: 'ELN-0023',
+      tripDate: '2026-12-07',
+      driverId: 'drv_2',
+      vehiclePlate: 'XYZ9K88',
+      km: 95,
+      netResult: -25,
+    }),
+    makeMinimalTrip({
+      id: 't_toll',
+      tripNumber: 'ELN-0024',
+      tripDate: '2026-12-06',
+      driverId: 'drv_3',
+      vehiclePlate: 'QWE4R56',
+      km: 150,
+      clientBilling: 200,
+      tollsTotal: 110,
+      netResult: 20,
+    }),
+  ];
+
+  const findings = auditTripsAnomalies(anomalousTrips);
+  assert.equal(findings.length, 3);
+  assert.ok(findings.some((f) => f.kind === 'duplicidade' && f.tripId === 't_dup_2' && f.severity === 'critical'));
+  assert.ok(findings.some((f) => f.kind === 'lucro_negativo' && f.tripId === 't_neg' && f.severity === 'critical'));
+  assert.ok(findings.some((f) => f.kind === 'pedagio_alto' && f.tripId === 't_toll' && f.severity === 'warning'));
+});
+

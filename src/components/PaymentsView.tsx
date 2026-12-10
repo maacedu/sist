@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Copy,
   Eye,
@@ -12,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { addDaysLocalIso, getLocalIsoDate } from '../lib/date';
+import { auditTripsAnomalies } from '../lib/financials';
 import { formatBRL } from '../lib/pricing';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import {
@@ -175,6 +177,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
 
   const batchTotalTripsCount = useMemo(
     () => selectedBatchRows.reduce((s, r) => s + r.trips.length, 0),
+    [selectedBatchRows]
+  );
+
+  const batchAuditWarnings = useMemo(
+    () => auditTripsAnomalies(selectedBatchRows.flatMap((r) => r.trips)),
     [selectedBatchRows]
   );
 
@@ -1395,6 +1402,38 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                       })}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {batchAuditWarnings.length > 0 && (
+                <div className="rounded-[14px] border border-[#FF9500]/30 bg-[#FF9500]/10 px-4 py-3 text-xs dark:border-[#FF9F0A]/30 dark:bg-[#FF9F0A]/12">
+                  <div className="flex items-center gap-2 font-semibold text-[#B45309] dark:text-[#FF9F0A]">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>
+                      Auditoria pré-fechamento: {batchAuditWarnings.length} alerta(s) nas viagens selecionadas
+                    </span>
+                  </div>
+                  <ul className="mt-2 space-y-1 text-[11px] text-[#78350F] dark:text-[#FDE68A]">
+                    {batchAuditWarnings.slice(0, 4).map((w) => (
+                      <li key={w.id} className="flex items-start gap-1.5">
+                        <span
+                          className={`mt-1 inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                            w.severity === 'critical'
+                              ? 'bg-[#D92D20] dark:bg-[#FF453A]'
+                              : 'bg-[#D97706] dark:bg-[#FF9F0A]'
+                          }`}
+                        />
+                        <span>
+                          <strong>{w.title}:</strong> {w.detail}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  {batchAuditWarnings.length > 4 && (
+                    <p className="mt-1.5 text-[11px] font-medium text-[#92400E] dark:text-[#FCD34D]">
+                      +{batchAuditWarnings.length - 4} alerta(s) adicional(is) na aba Lançar Viagens &gt; Conferência DHL &amp; Auditoria.
+                    </p>
+                  )}
                 </div>
               )}
 
