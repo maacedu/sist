@@ -625,16 +625,16 @@ function MainApp() {
                 Controle de rotas, agregados e lucro em segundos.
               </h1>
               <p className="mt-3.5 max-w-xl text-[15px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
-                Lance viagens por voz ou texto com cruzamento automático entre a tabela oficial de faturamento dos clientes e a tabela de pagamento dos motoristas agregados.
+                Lance viagens manualmente ou importe romaneios com cruzamento automático entre a tabela oficial de faturamento dos clientes e a tabela de pagamento dos motoristas agregados.
               </p>
 
               <div className="mt-7 grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="rounded-[14px] bg-[#F2F2F7]/85 p-3.5 dark:bg-[#2C2C2E]/80">
                   <p className="text-xs font-bold text-[#1D1D1F] dark:text-white">
-                    Voz e Texto com IA
+                    Lançamento &amp; Conferência
                   </p>
                   <p className="mt-1 text-[11px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
-                    Pré-lançamento automático com conferência antes de salvar.
+                    Cadastro manual rápido, leitura de romaneios, consultor financeiro e auditoria DHL.
                   </p>
                 </div>
                 <div className="rounded-[14px] bg-[#F2F2F7]/85 p-3.5 dark:bg-[#2C2C2E]/80">

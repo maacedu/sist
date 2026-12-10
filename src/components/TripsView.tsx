@@ -603,7 +603,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
               Nenhuma viagem encontrada com os filtros atuais
             </p>
             <p className="mt-1 text-xs text-[#8E8E93]">
-              Ajuste os filtros acima ou lance uma nova viagem no Assistente IA.
+              Ajuste os filtros acima ou lance uma nova viagem na aba Lançar Viagens.
             </p>
           </div>
         ) : (
