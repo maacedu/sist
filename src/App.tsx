@@ -41,6 +41,7 @@ import {
 import {
   bootstrapWorkspaceForUser,
   forceCloudResync,
+  isRootAdminEmail,
   resolveActivePricingTable,
   stopFirestoreSync,
   subscribeCloudSyncStatus,
@@ -79,6 +80,7 @@ import type {
   Toll,
   Trip,
   UserProfile,
+  UserRole,
   VehicleCategory,
 } from './types';
 
@@ -515,8 +517,33 @@ function MainApp() {
     ).slice(0, 25);
   }, [user, cloudSyncStatus.firebaseUid, baseAuthorizedUids, usersList, activeSettings]);
 
-  const isAdmin = true;
-  const canEdit = true;
+  const activeCloudMember = useMemo(() => {
+    const fbEmail = cloudSyncStatus.firebaseEmail?.trim().toLowerCase();
+    const fbUid = cloudSyncStatus.firebaseUid;
+    if (!fbEmail && !fbUid) return null;
+    return (
+      usersList.find(
+        (u) =>
+          (fbUid && u.uid === fbUid) ||
+          (fbEmail && u.email.trim().toLowerCase() === fbEmail)
+      ) ?? null
+    );
+  }, [usersList, cloudSyncStatus.firebaseEmail, cloudSyncStatus.firebaseUid]);
+
+  const effectiveUserRole: UserRole = useMemo(() => {
+    const fbEmail = cloudSyncStatus.firebaseEmail;
+    // Modo proprietário único (PIN local / anônimo) ou e-mail raiz tem acesso total
+    if (!fbEmail || isRootAdminEmail(fbEmail)) {
+      return 'admin';
+    }
+    if (!activeCloudMember || activeCloudMember.status !== 'ativo') {
+      return 'visualizador';
+    }
+    return activeCloudMember.role;
+  }, [cloudSyncStatus.firebaseEmail, activeCloudMember]);
+
+  const isAdmin = effectiveUserRole === 'admin';
+  const canEdit = effectiveUserRole === 'admin' || effectiveUserRole === 'operador';
 
   const pendingPaymentsCount = useMemo(
     () => trips.filter((t) => t.paymentStatus === 'pendente').length,
@@ -809,9 +836,18 @@ function MainApp() {
   }
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeModule);
-  const userLabel = profile.displayName || 'El Nathan Transportes';
+  const userLabel =
+    activeCloudMember?.displayName ||
+    cloudSyncStatus.firebaseEmail ||
+    profile.displayName ||
+    'El Nathan Transportes';
   const userInitials = getUserInitials(userLabel);
-  const roleLabel = 'Administrador';
+  const roleLabel =
+    effectiveUserRole === 'admin'
+      ? 'Administrador'
+      : effectiveUserRole === 'operador'
+      ? 'Operador'
+      : 'Visualizador (Leitura)';
 
   const renderSidebarNav = (onAfterSelect?: () => void) => (
     <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
@@ -988,40 +1024,51 @@ function MainApp() {
             <button
               type="button"
               onClick={async () => {
-                if (cloudSyncStatus.state === 'error' || cloudSyncStatus.state === 'offline') {
+                if (
+                  (cloudSyncStatus.state === 'error' || cloudSyncStatus.state === 'offline') &&
+                  cloudSyncStatus.pendingCount === 0
+                ) {
                   setActiveModule('admin');
                   return;
                 }
                 const status = await forceCloudResync(user);
-                if (status.state === 'synced') {
+                if (status.state === 'synced' && status.pendingCount === 0) {
                   notify('Nuvem Firebase sincronizada.');
+                } else if (status.pendingCount > 0) {
+                  notify(
+                    `${status.pendingCount} alteração(ões) na fila aguardando conexão com a nuvem.`
+                  );
                 } else {
                   setActiveModule('admin');
                 }
               }}
               className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors sm:inline-flex ${
-                cloudSyncStatus.state === 'synced'
+                cloudSyncStatus.state === 'synced' && cloudSyncStatus.pendingCount === 0
                   ? 'border-[#34C759]/30 bg-[#34C759]/10 text-[#15803D] dark:border-[#30D158]/30 dark:bg-[#30D158]/15 dark:text-[#30D158]'
-                  : cloudSyncStatus.state === 'syncing'
+                  : cloudSyncStatus.state === 'syncing' || cloudSyncStatus.pendingCount > 0
                   ? 'border-[#007AFF]/30 bg-[#007AFF]/10 text-[#0051D5] dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/15 dark:text-[#64D2FF]'
                   : 'border-amber-400/40 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-950/35 dark:text-amber-300'
               }`}
               title={
                 cloudSyncStatus.lastError ||
-                (cloudSyncStatus.state === 'synced'
+                (cloudSyncStatus.pendingCount > 0
+                  ? `${cloudSyncStatus.pendingCount} alteração(ões) salva(s) localmente aguardando envio à nuvem`
+                  : cloudSyncStatus.state === 'synced'
                   ? 'Sincronizado com Firebase · Clique para re-sincronizar'
                   : 'Sincronização em modo local · Clique para configurar na Administração')
               }
             >
               {cloudSyncStatus.state === 'syncing' ? (
                 <RefreshCw className="h-3 w-3 animate-spin" />
-              ) : cloudSyncStatus.state === 'synced' ? (
+              ) : cloudSyncStatus.state === 'synced' && cloudSyncStatus.pendingCount === 0 ? (
                 <Cloud className="h-3 w-3" />
               ) : (
                 <CloudOff className="h-3 w-3" />
               )}
               <span>
-                {cloudSyncStatus.state === 'synced'
+                {cloudSyncStatus.pendingCount > 0
+                  ? `Fila (${cloudSyncStatus.pendingCount})`
+                  : cloudSyncStatus.state === 'synced'
                   ? 'Nuvem'
                   : cloudSyncStatus.state === 'syncing'
                   ? 'Sincronizando'

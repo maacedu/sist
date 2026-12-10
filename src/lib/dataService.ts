@@ -5,6 +5,7 @@ import {
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   Timestamp,
@@ -65,6 +66,27 @@ export const ROOT_ADMIN_EMAIL = 'elnathan.transportes@gmail.com';
 const LEGACY_STORAGE_KEY = 'elnathan_local_workspace_v1';
 const STORAGE_KEY = 'elnathan_local_workspace_v2';
 const CUSTOM_DEFAULT_PRICING_KEY = 'elnathan_custom_default_pricing_v1';
+const PENDING_SYNC_QUEUE_KEY = 'elnathan_pending_sync_queue_v1';
+const LAST_BACKUP_AT_KEY = 'elnathan_last_backup_at_v1';
+
+export function getLastBackupAt(): string | null {
+  try {
+    const val = localStorage.getItem(LAST_BACKUP_AT_KEY);
+    return val && val.trim() ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function recordBackupTimestamp(iso?: string): string {
+  const stamp = iso || nowIso();
+  try {
+    localStorage.setItem(LAST_BACKUP_AT_KEY, stamp);
+  } catch {
+    // ignore storage errors
+  }
+  return stamp;
+}
 
 interface SavedDefaultPricing {
   version: number;
@@ -243,11 +265,86 @@ type SyncOp =
 
 const cloudMetaCache = new Map<string, { ownerId?: string; createdAt?: unknown }>();
 
+let pendingQueueCache: SyncOp[] | null = null;
+let syncFlushPromise: Promise<void> | null = null;
+let onlineListenerRegistered = false;
+
+function loadPendingSyncQueue(): SyncOp[] {
+  if (pendingQueueCache) return pendingQueueCache;
+  try {
+    const raw = localStorage.getItem(PENDING_SYNC_QUEUE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        pendingQueueCache = parsed.filter(
+          (item): item is SyncOp =>
+            Boolean(
+              item &&
+                typeof item === 'object' &&
+                (item.kind === 'set' || item.kind === 'delete') &&
+                Array.isArray(item.path) &&
+                item.path.length >= 2
+            )
+        );
+        return pendingQueueCache;
+      }
+    }
+  } catch {
+    // ignore malformed queue
+  }
+  pendingQueueCache = [];
+  return pendingQueueCache;
+}
+
+function savePendingSyncQueue(ops: SyncOp[]): void {
+  pendingQueueCache = ops;
+  try {
+    if (ops.length === 0) {
+      localStorage.removeItem(PENDING_SYNC_QUEUE_KEY);
+    } else {
+      localStorage.setItem(PENDING_SYNC_QUEUE_KEY, JSON.stringify(ops));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function enqueuePendingSyncOps(newOps: SyncOp[]): SyncOp[] {
+  if (newOps.length === 0) return loadPendingSyncQueue();
+  const byKey = new Map<string, SyncOp>();
+  for (const op of loadPendingSyncQueue()) {
+    byKey.set(op.path.join('/'), op);
+  }
+  for (const op of newOps) {
+    if (op.kind === 'delete' && (op.path[0] === 'auditLogs' || op.path[0] === 'appSettings' || op.path[0] === 'users')) {
+      continue;
+    }
+    byKey.set(op.path.join('/'), op);
+  }
+  const merged = Array.from(byKey.values());
+  savePendingSyncQueue(merged);
+  return merged;
+}
+
+function removeCommittedSyncOps(committedKeys: Set<string>): SyncOp[] {
+  const remaining = loadPendingSyncQueue().filter((op) => !committedKeys.has(op.path.join('/')));
+  savePendingSyncQueue(remaining);
+  return remaining;
+}
+
+function getPendingSyncOpMap(): Map<string, SyncOp> {
+  const map = new Map<string, SyncOp>();
+  for (const op of loadPendingSyncQueue()) {
+    map.set(op.path.join('/'), op);
+  }
+  return map;
+}
+
 let cloudSyncStatus: CloudSyncStatus = {
   state: 'offline',
   lastSyncedAt: null,
   lastError: null,
-  pendingCount: 0,
+  pendingCount: loadPendingSyncQueue().length,
   firebaseUid: null,
   firebaseEmail: null,
   isAnonymous: false,
@@ -343,9 +440,13 @@ function isFirebaseRootAdminActive(): boolean {
 function buildCollectionQuery(
   colName: string,
   limitCount: number,
-  effectiveUid: string
+  effectiveUid: string,
+  orderByField?: string
 ) {
   if (isFirebaseRootAdminActive()) {
+    if (orderByField) {
+      return query(collection(db, colName), orderBy(orderByField, 'desc'), limit(limitCount));
+    }
     return query(collection(db, colName), limit(limitCount));
   }
   if (colName === 'users') {
@@ -363,18 +464,19 @@ const COLLECTION_SYNC_MAP: Array<{
   colName: string;
   idField: 'id' | 'uid';
   limitCount: number;
+  orderByField?: string;
 }> = [
   { storeKey: 'drivers', colName: 'drivers', idField: 'id', limitCount: 500 },
   { storeKey: 'agents', colName: 'agents', idField: 'id', limitCount: 200 },
   { storeKey: 'clients', colName: 'clients', idField: 'id', limitCount: 500 },
   { storeKey: 'categories', colName: 'vehicleCategories', idField: 'id', limitCount: 50 },
   { storeKey: 'pricingTables', colName: 'pricingTables', idField: 'id', limitCount: 20 },
-  { storeKey: 'trips', colName: 'trips', idField: 'id', limitCount: 1000 },
-  { storeKey: 'tolls', colName: 'tolls', idField: 'id', limitCount: 1000 },
-  { storeKey: 'payments', colName: 'payments', idField: 'id', limitCount: 1000 },
-  { storeKey: 'agentPayments', colName: 'agentPayments', idField: 'id', limitCount: 1000 },
-  { storeKey: 'clientInvoices', colName: 'clientInvoices', idField: 'id', limitCount: 1000 },
-  { storeKey: 'auditLogs', colName: 'auditLogs', idField: 'id', limitCount: 150 },
+  { storeKey: 'trips', colName: 'trips', idField: 'id', limitCount: 1500, orderByField: 'tripDate' },
+  { storeKey: 'tolls', colName: 'tolls', idField: 'id', limitCount: 1500, orderByField: 'tollDate' },
+  { storeKey: 'payments', colName: 'payments', idField: 'id', limitCount: 1000, orderByField: 'paymentDate' },
+  { storeKey: 'agentPayments', colName: 'agentPayments', idField: 'id', limitCount: 1000, orderByField: 'paymentDate' },
+  { storeKey: 'clientInvoices', colName: 'clientInvoices', idField: 'id', limitCount: 1000, orderByField: 'issueDate' },
+  { storeKey: 'auditLogs', colName: 'auditLogs', idField: 'id', limitCount: 200, orderByField: 'createdAt' },
   { storeKey: 'settingsList', colName: 'appSettings', idField: 'id', limitCount: 10 },
   { storeKey: 'usersList', colName: 'users', idField: 'uid', limitCount: 50 },
 ];
@@ -421,8 +523,12 @@ function toFirestoreSetPayload(
   const docKey = path.join('/');
   const existingMeta = cloudMetaCache.get(docKey);
 
-  // Local PIN profile ('elnathan_admin') is not synced to /users/{authUid} unless UIDs match
-  if (colName === 'users' && docId !== effectiveUid) {
+  // Local PIN profile ('elnathan_admin') is not synced to /users/{authUid};
+  // Admin can sync updates to other real user profiles (/users/{memberUid})
+  if (colName === 'users' && docId === 'elnathan_admin') {
+    return null;
+  }
+  if (colName === 'users' && docId !== effectiveUid && !isFirebaseRootAdminActive()) {
     return null;
   }
 
@@ -439,7 +545,7 @@ function toFirestoreSetPayload(
   const isPii = path.length === 4 && path[2] === 'private' && path[3] === 'pii';
 
   if (colName === 'users') {
-    payload.uid = effectiveUid;
+    payload.uid = docId;
     if (existingMeta?.createdAt) {
       payload.createdAt = existingMeta.createdAt;
     } else {
@@ -502,90 +608,162 @@ function toFirestoreSetPayload(
   return payload;
 }
 
-async function commitFirestoreOps(ops: SyncOp[]) {
-  if (ops.length === 0) return;
-  const session = await ensureFirebaseSession();
-  if (!session) {
-    emitCloudSyncStatus({
-      state: 'offline',
-      pendingCount: ops.length,
-      lastError: getLastFirebaseAuthError() || 'Sessão Firebase indisponível. Dados salvos localmente.',
-    });
-    return;
-  }
-
-  const effectiveUid = session.uid;
-  const orderedOps = sortSyncOps(ops);
-  const preparedOps: Array<{ kind: 'set' | 'delete'; path: string[]; data?: Record<string, unknown> }> = [];
-
-  for (const op of orderedOps) {
-    if (op.kind === 'delete') {
-      if (op.path[0] === 'auditLogs' || op.path[0] === 'appSettings' || op.path[0] === 'users') {
-        continue;
-      }
-      preparedOps.push({ kind: 'delete', path: op.path });
-    } else {
-      const payload = toFirestoreSetPayload(op.path, op.data, effectiveUid);
-      if (payload) {
-        preparedOps.push({ kind: 'set', path: op.path, data: payload });
-      }
+function ensureOnlineSyncListener() {
+  if (onlineListenerRegistered || typeof window === 'undefined') return;
+  onlineListenerRegistered = true;
+  window.addEventListener('online', () => {
+    if (loadPendingSyncQueue().length > 0) {
+      void flushPendingSyncQueue();
     }
-  }
-
-  if (preparedOps.length === 0) return;
-
-  emitCloudSyncStatus({
-    state: 'syncing',
-    pendingCount: preparedOps.length,
-    lastError: null,
   });
+}
 
-  const CHUNK_SIZE = 350;
-  for (let i = 0; i < preparedOps.length; i += CHUNK_SIZE) {
-    const slice = preparedOps.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const op of slice) {
-      const ref = doc(db, op.path[0], ...op.path.slice(1));
-      if (op.kind === 'set' && op.data) {
-        batch.set(ref, op.data);
-      } else if (op.kind === 'delete') {
-        batch.delete(ref);
-      }
-    }
-    try {
-      await batch.commit();
-      for (const op of slice) {
-        const key = op.path.join('/');
-        if (op.kind === 'delete') {
-          cloudMetaCache.delete(key);
-        } else if (op.data && !cloudMetaCache.has(key)) {
-          cloudMetaCache.set(key, {
-            ownerId: typeof op.data.ownerId === 'string' ? op.data.ownerId : effectiveUid,
-            createdAt: Timestamp.now(),
-          });
-        }
-      }
-    } catch (err) {
-      emitCloudSyncStatus({
-        state: 'error',
-        pendingCount: preparedOps.length - i,
-        lastError: describeFirestoreError(err),
-      });
-      try {
-        handleFirestoreError(err, OperationType.WRITE, slice[0]?.path.join('/') ?? null);
-      } catch {
-        // Logged via handleFirestoreError; local cache stays intact
-      }
+async function flushPendingSyncQueue(): Promise<void> {
+  ensureOnlineSyncListener();
+  if (syncFlushPromise) {
+    return syncFlushPromise;
+  }
+
+  syncFlushPromise = (async () => {
+    const queued = loadPendingSyncQueue();
+    if (queued.length === 0) {
       return;
     }
-  }
 
-  emitCloudSyncStatus({
-    state: 'synced',
-    lastSyncedAt: nowIso(),
-    lastError: null,
-    pendingCount: 0,
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      emitCloudSyncStatus({
+        state: 'offline',
+        pendingCount: queued.length,
+        lastError: 'Sem internet. Alterações na fila serão enviadas ao reconectar.',
+      });
+      return;
+    }
+
+    const session = await ensureFirebaseSession();
+    if (!session) {
+      emitCloudSyncStatus({
+        state: 'offline',
+        pendingCount: queued.length,
+        lastError:
+          getLastFirebaseAuthError() ||
+          'Sessão Firebase indisponível. Alterações na fila serão enviadas ao reconectar.',
+      });
+      return;
+    }
+
+    const effectiveUid = session.uid;
+    const orderedOps = sortSyncOps(queued);
+    const preparedOps: Array<{
+      kind: 'set' | 'delete';
+      path: string[];
+      key: string;
+      data?: Record<string, unknown>;
+    }> = [];
+    const skippedKeys = new Set<string>();
+
+    for (const op of orderedOps) {
+      const key = op.path.join('/');
+      if (op.kind === 'delete') {
+        if (op.path[0] === 'auditLogs' || op.path[0] === 'appSettings' || op.path[0] === 'users') {
+          skippedKeys.add(key);
+          continue;
+        }
+        preparedOps.push({ kind: 'delete', path: op.path, key });
+      } else {
+        const payload = toFirestoreSetPayload(op.path, op.data, effectiveUid);
+        if (payload) {
+          preparedOps.push({ kind: 'set', path: op.path, key, data: payload });
+        } else {
+          skippedKeys.add(key);
+        }
+      }
+    }
+
+    if (skippedKeys.size > 0) {
+      removeCommittedSyncOps(skippedKeys);
+    }
+
+    if (preparedOps.length === 0) {
+      emitCloudSyncStatus({
+        state: 'synced',
+        lastSyncedAt: nowIso(),
+        lastError: null,
+        pendingCount: loadPendingSyncQueue().length,
+      });
+      return;
+    }
+
+    emitCloudSyncStatus({
+      state: 'syncing',
+      pendingCount: preparedOps.length,
+      lastError: null,
+    });
+
+    const CHUNK_SIZE = 350;
+    for (let i = 0; i < preparedOps.length; i += CHUNK_SIZE) {
+      const slice = preparedOps.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const op of slice) {
+        const ref = doc(db, op.path[0], ...op.path.slice(1));
+        if (op.kind === 'set' && op.data) {
+          batch.set(ref, op.data);
+        } else if (op.kind === 'delete') {
+          batch.delete(ref);
+        }
+      }
+      try {
+        await batch.commit();
+        const committedKeys = new Set<string>();
+        for (const op of slice) {
+          committedKeys.add(op.key);
+          if (op.kind === 'delete') {
+            cloudMetaCache.delete(op.key);
+          } else if (op.data && !cloudMetaCache.has(op.key)) {
+            cloudMetaCache.set(op.key, {
+              ownerId: typeof op.data.ownerId === 'string' ? op.data.ownerId : effectiveUid,
+              createdAt: Timestamp.now(),
+            });
+          }
+        }
+        const remaining = removeCommittedSyncOps(committedKeys);
+        emitCloudSyncStatus({
+          pendingCount: remaining.length,
+        });
+      } catch (err) {
+        const remainingCount = loadPendingSyncQueue().length;
+        emitCloudSyncStatus({
+          state: typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error',
+          pendingCount: remainingCount,
+          lastError: describeFirestoreError(err),
+        });
+        try {
+          handleFirestoreError(err, OperationType.WRITE, slice[0]?.path.join('/') ?? null);
+        } catch {
+          // Logged via handleFirestoreError; pending ops remain safely queued in localStorage
+        }
+        return;
+      }
+    }
+
+    const finalPending = loadPendingSyncQueue().length;
+    emitCloudSyncStatus({
+      state: finalPending > 0 ? 'syncing' : 'synced',
+      lastSyncedAt: nowIso(),
+      lastError: null,
+      pendingCount: finalPending,
+    });
+  })().finally(() => {
+    syncFlushPromise = null;
   });
+
+  await syncFlushPromise;
+}
+
+async function commitFirestoreOps(ops: SyncOp[]) {
+  if (ops.length === 0) return;
+  const merged = enqueuePendingSyncOps(ops);
+  emitCloudSyncStatus({ pendingCount: merged.length });
+  await flushPendingSyncQueue();
 }
 
 async function syncDiffToFirestore(prev: WorkspaceSnapshot, next: WorkspaceSnapshot) {
@@ -756,12 +934,45 @@ export function stopFirestoreSync() {
   activeCloudUnsubs = [];
 }
 
+function mergeDocsWithPendingQueue(
+  colName: string,
+  idField: 'id' | 'uid',
+  incomingDocs: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+  const pendingMap = getPendingSyncOpMap();
+  if (pendingMap.size === 0) return incomingDocs;
+
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const d of incomingDocs) {
+    const id = String(d[idField] || '');
+    if (!id) continue;
+    const key = `${colName}/${id}`;
+    const pending = pendingMap.get(key);
+    if (pending?.kind === 'delete') continue;
+    if (pending?.kind === 'set') {
+      byId.set(id, { ...pending.data, [idField]: id });
+    } else {
+      byId.set(id, d);
+    }
+  }
+  for (const op of pendingMap.values()) {
+    if (op.kind === 'set' && op.path[0] === colName && op.path[1]) {
+      const id = op.path[1];
+      if (!byId.has(id)) {
+        byId.set(id, { ...op.data, [idField]: id });
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
 function startFirestoreSync(effectiveUid: string | null) {
   stopFirestoreSync();
+  ensureOnlineSyncListener();
   if (!effectiveUid) return;
 
   for (const cfg of COLLECTION_SYNC_MAP) {
-    const q = buildCollectionQuery(cfg.colName, cfg.limitCount, effectiveUid);
+    const q = buildCollectionQuery(cfg.colName, cfg.limitCount, effectiveUid, cfg.orderByField);
     const unsub = onSnapshot(
       q,
       (snapshot) => {
@@ -771,7 +982,7 @@ function startFirestoreSync(effectiveUid: string | null) {
         if (snapshot.empty && snapshot.metadata.fromCache && existingDocs.length > 0) {
           return;
         }
-        const docs = snapshot.docs.map((d) => {
+        const rawCloudDocs = snapshot.docs.map((d) => {
           const rawData = d.data() as Record<string, unknown>;
           recordCloudMeta(`${cfg.colName}/${d.id}`, rawData);
           const normalized = normalizeFirestoreValue(rawData) as Record<string, unknown>;
@@ -780,10 +991,13 @@ function startFirestoreSync(effectiveUid: string | null) {
             [cfg.idField]: (normalized[cfg.idField] as string) || d.id,
           };
         });
+        const docs = mergeDocsWithPendingQueue(cfg.colName, cfg.idField, rawCloudDocs);
+        const pendingTotal = loadPendingSyncQueue().length;
         emitCloudSyncStatus({
-          state: 'synced',
+          state: pendingTotal > 0 ? 'syncing' : 'synced',
           lastSyncedAt: nowIso(),
           lastError: null,
+          pendingCount: pendingTotal,
         });
         // Preserve essential bootstrap defaults if Firestore collection is empty
         if (
@@ -1058,19 +1272,27 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
   let cloudHasSettings = false;
   let cloudReachable = false;
 
+  ensureOnlineSyncListener();
   if (firebaseUser) {
-    emitCloudSyncStatus({ state: 'syncing', lastError: null });
+    if (loadPendingSyncQueue().length > 0) {
+      await flushPendingSyncQueue();
+    }
+    emitCloudSyncStatus({
+      state: 'syncing',
+      lastError: null,
+      pendingCount: loadPendingSyncQueue().length,
+    });
     try {
       await Promise.all(
         COLLECTION_SYNC_MAP.map(async (cfg) => {
-          const q = buildCollectionQuery(cfg.colName, cfg.limitCount, effectiveUid);
+          const q = buildCollectionQuery(cfg.colName, cfg.limitCount, effectiveUid, cfg.orderByField);
           const snap = await getDocs(q);
           cloudReachable = true;
           if (cfg.storeKey === 'categories') cloudHasCategories = !snap.empty;
           if (cfg.storeKey === 'pricingTables') cloudHasPricing = !snap.empty;
           if (cfg.storeKey === 'settingsList') cloudHasSettings = !snap.empty;
           if (!snap.empty) {
-            const docs = snap.docs.map((d) => {
+            const rawDocs = snap.docs.map((d) => {
               const rawData = d.data() as Record<string, unknown>;
               recordCloudMeta(`${cfg.colName}/${d.id}`, rawData);
               const normalized = normalizeFirestoreValue(rawData) as Record<string, unknown>;
@@ -1079,19 +1301,22 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
                 [cfg.idField]: (normalized[cfg.idField] as string) || d.id,
               };
             });
-            (store as unknown as Record<string, unknown>)[cfg.storeKey] = docs;
+            const mergedDocs = mergeDocsWithPendingQueue(cfg.colName, cfg.idField, rawDocs);
+            (store as unknown as Record<string, unknown>)[cfg.storeKey] = mergedDocs;
           }
         })
       );
+      const remaining = loadPendingSyncQueue().length;
       emitCloudSyncStatus({
-        state: 'synced',
+        state: remaining > 0 ? 'syncing' : 'synced',
         lastSyncedAt: nowIso(),
         lastError: null,
-        pendingCount: 0,
+        pendingCount: remaining,
       });
     } catch (err) {
       emitCloudSyncStatus({
         state: 'error',
+        pendingCount: loadPendingSyncQueue().length,
         lastError: describeFirestoreError(err),
       });
       try {
@@ -1103,13 +1328,44 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
   } else {
     emitCloudSyncStatus({
       state: 'offline',
+      pendingCount: loadPendingSyncQueue().length,
       lastError: getLastFirebaseAuthError() || 'Sincronização em nuvem aguardando conexão.',
     });
   }
 
   let profile =
-    store.usersList.find((u) => u.uid === user.uid || u.uid === effectiveUid) || null;
-  if (!profile) {
+    store.usersList.find(
+      (u) =>
+        (firebaseUser && u.uid === firebaseUser.uid) ||
+        (firebaseUser?.email && u.email.toLowerCase() === firebaseUser.email.toLowerCase()) ||
+        u.uid === user.uid ||
+        u.uid === effectiveUid
+    ) || null;
+  if (firebaseUser && !firebaseUser.isAnonymous && firebaseUser.email) {
+    const fbEmail = firebaseUser.email;
+    const isRoot = isRootAdminEmail(fbEmail);
+    const existingByUid = store.usersList.find((u) => u.uid === firebaseUser.uid);
+    if (!existingByUid) {
+      const createdProfile: UserProfile = {
+        uid: firebaseUser.uid,
+        email: fbEmail,
+        displayName: firebaseUser.displayName || fbEmail.split('@')[0] || 'Operador',
+        role: isRoot ? 'admin' : 'visualizador',
+        status: 'ativo',
+        createdAt: stamp,
+        updatedAt: stamp,
+      };
+      store.usersList.push(createdProfile);
+      profile = createdProfile;
+    } else {
+      if (isRoot && existingByUid.role !== 'admin') {
+        existingByUid.role = 'admin';
+        existingByUid.status = 'ativo';
+        existingByUid.updatedAt = stamp;
+      }
+      profile = existingByUid;
+    }
+  } else if (!profile) {
     profile = {
       uid: user.uid,
       email: user.email || '',
@@ -1316,10 +1572,12 @@ export async function forceCloudResync(user: AppSessionUser): Promise<CloudSyncS
   if (!session) {
     emitCloudSyncStatus({
       state: 'offline',
+      pendingCount: loadPendingSyncQueue().length,
       lastError: getLastFirebaseAuthError() || 'Autenticação Firebase indisponível.',
     });
     return cloudSyncStatus;
   }
+  await flushPendingSyncQueue();
   const store = cloneStore(loadWorkspace());
   const pushOps: SyncOp[] = [];
   for (const cfg of COLLECTION_SYNC_MAP) {
@@ -3418,6 +3676,33 @@ export async function savePricingTable(params: {
     updatedAt: stamp,
   };
 
+  if (existingDoc && Number(existingDoc.version ?? 0) >= 1 && Number(existingDoc.version) < nextVersion) {
+    const archiveId = `archive_v${existingDoc.version}`;
+    if (!store.pricingTables.some((p) => p.id === archiveId)) {
+      const archiveSnapshot: PricingTableDoc = {
+        id: archiveId,
+        ownerId: existingDoc.ownerId || params.user.uid,
+        authorizedUids: uids,
+        name: `${existingDoc.name || 'Tabela Oficial'} (Histórico v${existingDoc.version})`,
+        version: existingDoc.version,
+        aggregateBrackets: existingDoc.aggregateBrackets,
+        clientBrackets: existingDoc.clientBrackets,
+        bonusCampaigns: existingDoc.bonusCampaigns ?? DEFAULT_BONUS_CAMPAIGNS,
+        updatedBy: existingDoc.updatedBy || 'Sistema',
+        createdAt: existingDoc.createdAt || stamp,
+        updatedAt: typeof existingDoc.updatedAt === 'string' ? existingDoc.updatedAt : stamp,
+      };
+      store.pricingTables.push(archiveSnapshot);
+    }
+    const archives = store.pricingTables
+      .filter((p) => p.id !== targetId)
+      .sort((a, b) => (Number(b.version) || 0) - (Number(a.version) || 0))
+      .slice(0, 8);
+    store.pricingTables = store.pricingTables
+      .filter((p) => p.id === targetId)
+      .concat(archives);
+  }
+
   const idx = store.pricingTables.findIndex((p) => p.id === targetId);
   if (idx >= 0) {
     store.pricingTables[idx] = nextDoc;
@@ -3694,6 +3979,9 @@ export async function updateUserAccess(params: {
   role: UserRole;
   status: RecordStatus;
 }): Promise<void> {
+  if (isRootAdminEmail(params.targetUser.email) && params.role !== 'admin') {
+    throw new Error('O administrador principal não pode ter o perfil rebaixado.');
+  }
   const store = cloneStore(loadWorkspace());
   const idx = store.usersList.findIndex((u) => u.uid === params.targetUser.uid);
   if (idx >= 0) {
@@ -3715,6 +4003,32 @@ export async function updateUserAccess(params: {
   });
 
   persistWorkspace(store);
+
+  // Sync admin registry document when promoting/demoting a real Google user
+  if (
+    isFirebaseRootAdminActive() &&
+    params.targetUser.uid &&
+    params.targetUser.uid !== 'elnathan_admin' &&
+    params.targetUser.email
+  ) {
+    try {
+      const adminRef = doc(db, 'admins', params.targetUser.uid);
+      const batch = writeBatch(db);
+      if (params.role === 'admin' && params.status === 'ativo') {
+        batch.set(adminRef, {
+          uid: params.targetUser.uid,
+          email: params.targetUser.email,
+          grantedBy: auth.currentUser?.uid || params.actor.uid,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        batch.delete(adminRef);
+      }
+      await batch.commit();
+    } catch {
+      // Non-fatal if admins doc already exists or permission differs
+    }
+  }
 }
 
 export async function syncTeamAuthorizedUids(params: {
@@ -4026,6 +4340,7 @@ export async function restoreWorkspaceFromBackup(params: {
     summary: `Restaurou backup JSON (${nextStore.drivers.length} motoristas, ${nextStore.trips.length} viagens, ${nextStore.payments.length} pagamentos)`,
   });
 
+  recordBackupTimestamp(stamp);
   persistWorkspace(nextStore);
 
   return {

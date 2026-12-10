@@ -5,6 +5,7 @@ import {
   CheckCheck,
   CheckCircle2,
   Edit3,
+  FileUp,
   Loader2,
   Mic,
   MicOff,
@@ -100,6 +101,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
 }) => {
   const [command, setCommand] = useState('');
   const [isParsing, setIsParsing] = useState(false);
+  const [isParsingRomaneio, setIsParsingRomaneio] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -118,6 +120,7 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
   const [simWithAgent, setSimWithAgent] = useState<boolean>(true);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const romaneioInputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<unknown>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -307,6 +310,79 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
     };
   }, [trips]);
 
+  const mapParsedTripsToDrafts = (
+    rawTrips: unknown[],
+    sourceMode: 'ia_texto' | 'ia_voz',
+    todayDate: string
+  ): ParsedTripDraft[] => {
+    return rawTrips.map((item) => {
+      const t = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const matchedDriver = activeDrivers.find((d) => d.id === t.driverMatchId);
+      const matchedClient = activeClients.find((c) => c.id === t.clientId);
+      const clientRule = matchedClient?.defaultTollRule ?? defaultTollRule;
+
+      const rawTolls = Array.isArray(t.tolls) ? t.tolls : [];
+      const parsedTolls: ParsedTollDraft[] = rawTolls.map((tl: Record<string, unknown>) => {
+        const reimb = (tl.reimbursementStatus as TollReimbursementStatus) || clientRule;
+        const paidBy: TollPaidBy =
+          (tl.paidBy as TollPaidBy) ||
+          (reimb === 'adiantado_motorista' ? 'motorista' : 'empresa');
+        const op = (tl.tagOperator as TollTagOperator) || 'Sem Parar';
+        return {
+          id: makeId('dtol'),
+          amount: Number(tl.amount || 0),
+          highway: typeof tl.highway === 'string' ? tl.highway : '',
+          plaza: typeof tl.plaza === 'string' ? tl.plaza : '',
+          paidBy,
+          paymentMethod: paidBy === 'motorista' ? 'dinheiro' : 'tag',
+          tagOperator: op,
+          reimbursementStatus: reimb,
+          receiptRef: '',
+        };
+      });
+
+      const parsedCategory =
+        (typeof t.vehicleCategory === 'string' && t.vehicleCategory) ||
+        matchedDriver?.defaultVehicleCategory ||
+        'VAN';
+
+      return {
+        draftId: makeId('draft'),
+        driverMatchId: matchedDriver?.id ?? null,
+        driverMatchedName: matchedDriver?.name ?? null,
+        driverMentionedName: String(t.driverMentionedName || ''),
+        needsDriverClarification: Boolean(t.needsDriverClarification) || !matchedDriver,
+        vehicleCategory: parsedCategory,
+        vehiclePlate:
+          (typeof t.vehiclePlate === 'string' && t.vehiclePlate) ||
+          matchedDriver?.defaultPlate ||
+          '',
+        needsVehicleClarification: Boolean(t.needsVehicleClarification),
+        clientId: matchedClient?.id ?? defaultClientForDraft?.id ?? '',
+        clientName:
+          matchedClient?.name ?? defaultClientForDraft?.name ?? defaultClientLabel,
+        agentId: defaultAgentForDraft?.id ?? '',
+        agentName: defaultAgentForDraft?.name ?? '',
+        agentCommissionAmount: resolveDefaultAgentCommission(
+          parsedCategory,
+          settings?.agentCommissionByCategory
+        ),
+        agentCommissionManual: false,
+        km: Number(t.km || 0),
+        tripDate:
+          typeof t.tripDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.tripDate)
+            ? t.tripDate
+            : todayDate,
+        tolls: parsedTolls,
+        companyExpenses: 0,
+        driverExtraPayment: 0,
+        notes: typeof t.notes === 'string' ? t.notes : '',
+        ambiguityReason: typeof t.ambiguityReason === 'string' ? t.ambiguityReason : null,
+        source: sourceMode,
+      };
+    });
+  };
+
   const handleParseCommand = async (
     inputText?: string,
     sourceMode: 'ia_texto' | 'ia_voz' = 'ia_texto'
@@ -363,72 +439,10 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
 
       setAssistantMsg(data.assistantMessage || null);
 
-      const parsedTrips: ParsedTripDraft[] = (Array.isArray(data.trips) ? data.trips : []).map(
-        (t: Record<string, unknown>) => {
-          const matchedDriver = activeDrivers.find((d) => d.id === t.driverMatchId);
-          const matchedClient = activeClients.find((c) => c.id === t.clientId);
-          const clientRule = matchedClient?.defaultTollRule ?? defaultTollRule;
-
-          const rawTolls = Array.isArray(t.tolls) ? t.tolls : [];
-          const tolls: ParsedTollDraft[] = rawTolls.map((tl: Record<string, unknown>) => {
-            const reimb = (tl.reimbursementStatus as TollReimbursementStatus) || clientRule;
-            const paidBy: TollPaidBy =
-              (tl.paidBy as TollPaidBy) ||
-              (reimb === 'adiantado_motorista' ? 'motorista' : 'empresa');
-            const op = (tl.tagOperator as TollTagOperator) || 'Sem Parar';
-            return {
-              id: makeId('dtol'),
-              amount: Number(tl.amount || 0),
-              highway: typeof tl.highway === 'string' ? tl.highway : '',
-              plaza: typeof tl.plaza === 'string' ? tl.plaza : '',
-              paidBy,
-              paymentMethod: paidBy === 'motorista' ? 'dinheiro' : 'tag',
-              tagOperator: op,
-              reimbursementStatus: reimb,
-              receiptRef: '',
-            };
-          });
-
-          const parsedCategory =
-            (typeof t.vehicleCategory === 'string' && t.vehicleCategory) ||
-            matchedDriver?.defaultVehicleCategory ||
-            'VAN';
-
-          return {
-            draftId: makeId('draft'),
-            driverMatchId: matchedDriver?.id ?? null,
-            driverMatchedName: matchedDriver?.name ?? null,
-            driverMentionedName: String(t.driverMentionedName || ''),
-            needsDriverClarification: Boolean(t.needsDriverClarification) || !matchedDriver,
-            vehicleCategory: parsedCategory,
-            vehiclePlate:
-              (typeof t.vehiclePlate === 'string' && t.vehiclePlate) ||
-              matchedDriver?.defaultPlate ||
-              '',
-            needsVehicleClarification: Boolean(t.needsVehicleClarification),
-            clientId: matchedClient?.id ?? defaultClientForDraft?.id ?? '',
-            clientName:
-              matchedClient?.name ?? defaultClientForDraft?.name ?? defaultClientLabel,
-            agentId: defaultAgentForDraft?.id ?? '',
-            agentName: defaultAgentForDraft?.name ?? '',
-            agentCommissionAmount: resolveDefaultAgentCommission(
-              parsedCategory,
-              settings?.agentCommissionByCategory
-            ),
-            agentCommissionManual: false,
-            km: Number(t.km || 0),
-            tripDate:
-              typeof t.tripDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.tripDate)
-                ? t.tripDate
-                : todayDate,
-            tolls,
-            companyExpenses: 0,
-            driverExtraPayment: 0,
-            notes: typeof t.notes === 'string' ? t.notes : '',
-            ambiguityReason: typeof t.ambiguityReason === 'string' ? t.ambiguityReason : null,
-            source: sourceMode,
-          };
-        }
+      const parsedTrips = mapParsedTripsToDrafts(
+        Array.isArray(data.trips) ? data.trips : [],
+        sourceMode,
+        todayDate
       );
 
       if (parsedTrips.length === 0) {
@@ -442,6 +456,130 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao processar comando.');
     } finally {
       setIsParsing(false);
+    }
+  };
+
+  const handleRomaneioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    const isTextLike =
+      ext === 'csv' ||
+      ext === 'txt' ||
+      file.type.startsWith('text/') ||
+      file.type === 'application/csv';
+
+    const inferMimeType = (): string => {
+      if (file.type && ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.type.toLowerCase())) {
+        return file.type.toLowerCase();
+      }
+      if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+      if (ext === 'png') return 'image/png';
+      if (ext === 'webp') return 'image/webp';
+      if (ext === 'pdf') return 'application/pdf';
+      return '';
+    };
+
+    const resolvedMime = isTextLike ? '' : inferMimeType();
+    if (!isTextLike && !resolvedMime) {
+      setErrorMsg('Formato não suportado. Envie foto (JPG, PNG, WEBP), PDF ou planilha CSV/TXT.');
+      return;
+    }
+
+    if (!isTextLike && file.size > 7 * 1024 * 1024) {
+      setErrorMsg('Arquivo muito grande. Envie uma foto ou PDF de até 7 MB.');
+      return;
+    }
+
+    setErrorMsg(null);
+    setAssistantMsg(null);
+    setIsParsingRomaneio(true);
+
+    try {
+      const token = await user.getIdToken();
+      const todayDate = getLocalIsoDate();
+      let fileBase64: string | undefined;
+      let rawTextContent: string | undefined;
+
+      if (isTextLike) {
+        rawTextContent = await file.text();
+      } else {
+        fileBase64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const result = String(reader.result || '');
+            resolve(result.split(',')[1] || '');
+          };
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+      }
+
+      const response = await fetch('/api/ai/parse-romaneio', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fileBase64,
+          mimeType: resolvedMime || undefined,
+          rawText: rawTextContent,
+          drivers: activeDrivers.map((d) => ({
+            id: d.id,
+            name: d.name,
+            defaultVehicleCategory: d.defaultVehicleCategory,
+            defaultPlate: d.defaultPlate,
+            vehicles: d.vehicles,
+          })),
+          clients: activeClients.map((c) => ({
+            id: c.id,
+            name: c.name,
+            defaultTollRule: c.defaultTollRule,
+          })),
+          categories: activeCategories.length
+            ? activeCategories
+            : ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'],
+          defaultTollRule,
+          todayDate,
+        }),
+      });
+
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const bodyText = await response.text();
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Leitura de romaneio por IA indisponível neste modo sem servidor ativo. Utilize o lançamento manual.'
+        );
+      }
+      const data = bodyText ? JSON.parse(bodyText) : {};
+      if (!response.ok) {
+        throw new Error(data.error || 'Erro ao ler romaneio.');
+      }
+
+      const parsedTrips = mapParsedTripsToDrafts(
+        Array.isArray(data.trips) ? data.trips : [],
+        'ia_texto',
+        todayDate
+      );
+
+      if (parsedTrips.length === 0) {
+        setErrorMsg(
+          `Não foi possível identificar rotas no arquivo "${file.name}". Verifique se a imagem/PDF está legível.`
+        );
+      } else {
+        setAssistantMsg(
+          data.assistantMessage ||
+            `${parsedTrips.length} rota(s) extraída(s) de "${file.name}". Revise e confirme antes de gravar.`
+        );
+        setDrafts((prev) => [...parsedTrips, ...prev]);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao interpretar romaneio.');
+    } finally {
+      setIsParsingRomaneio(false);
     }
   };
 
@@ -875,14 +1013,37 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
               </button>
             )}
             {canEdit && (
-              <button
-                type="button"
-                onClick={() => openManualDraft(activeDrivers[0] ?? null, 100)}
-                className="ios-btn-secondary"
-              >
-                <Plus className="h-4 w-4" />
-                Lançamento Manual
-              </button>
+              <>
+                <input
+                  ref={romaneioInputRef}
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.webp,.pdf,.csv,.txt"
+                  onChange={handleRomaneioUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={isParsingRomaneio || isParsing}
+                  onClick={() => romaneioInputRef.current?.click()}
+                  className="ios-btn-secondary"
+                  title="Ler foto, PDF ou CSV de romaneio/manifesto com IA"
+                >
+                  {isParsingRomaneio ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-[#007AFF] dark:text-[#0A84FF]" />
+                  ) : (
+                    <FileUp className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                  )}
+                  {isParsingRomaneio ? 'Lendo Romaneio...' : 'Importar Romaneio'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openManualDraft(activeDrivers[0] ?? null, 100)}
+                  className="ios-btn-secondary"
+                >
+                  <Plus className="h-4 w-4" />
+                  Lançamento Manual
+                </button>
+              </>
             )}
           </div>
         </div>

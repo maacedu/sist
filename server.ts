@@ -364,7 +364,13 @@ const clearPinAttempts = (req: Request) => {
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ status: 'ok', service: 'el-nathan-inteligente' });
+  res.json({
+    status: 'ok',
+    service: 'el-nathan-inteligente',
+    uptimeSec: Math.round(process.uptime()),
+    aiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+    pinConfigured: Boolean(getConfiguredEnvPin() || claimedPinRecord),
+  });
 });
 
 app.get('/api/auth/status', (_req: Request, res: Response) => {
@@ -646,116 +652,13 @@ REGRAS CRÍTICAS (INVIOLÁVEIS):
       }>(response.text ?? '{}');
 
       // Server-side integrity guard: never allow hallucinated IDs or invalid numeric/date outputs
-      const driverMap = new Map(safeDrivers.map((d) => [d.id, d]));
-      const clientMap = new Map(safeClients.map((c) => [c.id, c]));
-      const validPaidBy = new Set(['motorista', 'empresa', 'cliente']);
-      const validTagOps = new Set(['Sem Parar', 'ConectCar', 'Veloe', 'Outras', 'Nenhum']);
-
-      const sanitizedTrips = Array.isArray(parsed.trips)
-        ? parsed.trips.slice(0, 30).map((t) => {
-            const matchedDriver =
-              typeof t.driverMatchId === 'string' ? driverMap.get(t.driverMatchId) : undefined;
-            const matchedClient =
-              typeof t.clientId === 'string' ? clientMap.get(t.clientId) : undefined;
-
-            let needsVehicleClarification = Boolean(t.needsVehicleClarification);
-            let vehicleCategory =
-              typeof t.vehicleCategory === 'string' && t.vehicleCategory.trim()
-                ? t.vehicleCategory.trim().toUpperCase().slice(0, 30)
-                : null;
-            if (vehicleCategory && ['3/4', 'MEDIO 3/4', 'MEDIO', 'MÉDIO'].includes(vehicleCategory)) {
-              vehicleCategory = 'MÉDIO 3/4';
-            }
-            let vehiclePlate =
-              typeof t.vehiclePlate === 'string' && t.vehiclePlate.trim()
-                ? t.vehiclePlate.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 10)
-                : null;
-            let ambiguityReason =
-              typeof t.ambiguityReason === 'string' && t.ambiguityReason.trim()
-                ? t.ambiguityReason.trim().slice(0, 280)
-                : null;
-
-            const vehicles = Array.isArray(matchedDriver?.vehicles) ? matchedDriver!.vehicles : [];
-            if (matchedDriver) {
-              if (vehicles.length > 1 && !vehicleCategory && !vehiclePlate) {
-                needsVehicleClarification = true;
-                ambiguityReason =
-                  ambiguityReason ||
-                  `${matchedDriver.name} possui ${vehicles.length} veículos cadastrados. Selecione qual foi utilizado.`;
-              } else if (vehicles.length === 1) {
-                vehicleCategory =
-                  vehicleCategory || vehicles[0].category || matchedDriver.defaultVehicleCategory;
-                vehiclePlate =
-                  vehiclePlate || vehicles[0].plate || matchedDriver.defaultPlate;
-              } else if (vehicleCategory && !vehiclePlate) {
-                const foundVehicle = vehicles.find(
-                  (v) => v.category.toUpperCase() === vehicleCategory?.toUpperCase()
-                );
-                if (foundVehicle) {
-                  vehiclePlate = foundVehicle.plate;
-                }
-              }
-            }
-
-            const rawKm = Number(t.km);
-            const km =
-              Number.isFinite(rawKm) && rawKm > 0 && rawKm <= 5000
-                ? Math.round((rawKm + Number.EPSILON) * 100) / 100
-                : null;
-
-            const rawDate = typeof t.tripDate === 'string' ? t.tripDate.trim() : '';
-            const tripDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : refDate;
-
-            const rawTolls = Array.isArray(t.tolls) ? t.tolls : [];
-            const sanitizedTolls = rawTolls
-              .slice(0, 50)
-              .map((tl: unknown) => {
-                if (!tl || typeof tl !== 'object') return null;
-                const item = tl as Record<string, unknown>;
-                const amt = Number(item.amount);
-                if (!Number.isFinite(amt) || amt <= 0 || amt > 50_000) return null;
-                const rawPaidBy = typeof item.paidBy === 'string' ? item.paidBy.trim().toLowerCase() : '';
-                const rawReimb =
-                  typeof item.reimbursementStatus === 'string'
-                    ? item.reimbursementStatus.trim().toLowerCase()
-                    : '';
-                const rawOp = typeof item.tagOperator === 'string' ? item.tagOperator.trim() : '';
-                return {
-                  amount: Math.round((amt + Number.EPSILON) * 100) / 100,
-                  highway: typeof item.highway === 'string' ? item.highway.trim().slice(0, 100) : null,
-                  plaza: typeof item.plaza === 'string' ? item.plaza.trim().slice(0, 100) : null,
-                  tagOperator: validTagOps.has(rawOp) ? rawOp : null,
-                  paidBy: validPaidBy.has(rawPaidBy) ? rawPaidBy : null,
-                  reimbursementStatus: validRules.has(rawReimb) ? rawReimb : null,
-                };
-              })
-              .filter(Boolean);
-
-            return {
-              driverMatchId: matchedDriver ? matchedDriver.id : null,
-              driverMatchedName: matchedDriver ? matchedDriver.name : null,
-              driverMentionedName:
-                typeof t.driverMentionedName === 'string'
-                  ? t.driverMentionedName.trim().slice(0, 80)
-                  : '',
-              needsDriverClarification: !matchedDriver || Boolean(t.needsDriverClarification),
-              vehicleCategory,
-              vehiclePlate,
-              needsVehicleClarification,
-              clientId: matchedClient ? matchedClient.id : null,
-              clientMatchedName: matchedClient ? matchedClient.name : null,
-              clientMentionedName:
-                typeof t.clientMentionedName === 'string'
-                  ? t.clientMentionedName.trim().slice(0, 100)
-                  : null,
-              km,
-              tripDate,
-              tolls: sanitizedTolls,
-              notes: typeof t.notes === 'string' ? t.notes.trim().slice(0, 300) : '',
-              ambiguityReason,
-            };
-          })
-        : [];
+      const sanitizedTrips = sanitizeAiParsedTrips({
+        rawTrips: parsed.trips,
+        safeDrivers,
+        safeClients,
+        safeDefaultRule,
+        refDate,
+      });
 
       res.json({
         assistantMessage:
@@ -766,6 +669,331 @@ REGRAS CRÍTICAS (INVIOLÁVEIS):
       console.error('Erro ao interpretar comando com IA:', error);
       res.status(500).json({
         error: 'Não foi possível processar o comando com a IA agora. Verifique a conexão ou tente novamente.',
+      });
+    }
+  }
+);
+
+function sanitizeAiParsedTrips(params: {
+  rawTrips: unknown;
+  safeDrivers: DriverContextItem[];
+  safeClients: ClientContextItem[];
+  safeDefaultRule: string;
+  refDate: string;
+}) {
+  const { rawTrips, safeDrivers, safeClients, safeDefaultRule, refDate } = params;
+  const driverMap = new Map(safeDrivers.map((d) => [d.id, d]));
+  const clientMap = new Map(safeClients.map((c) => [c.id, c]));
+  const validPaidBy = new Set(['motorista', 'empresa', 'cliente']);
+  const validTagOps = new Set(['Sem Parar', 'ConectCar', 'Veloe', 'Outras', 'Nenhum']);
+  const validRules = new Set([
+    'reembolsavel_cliente',
+    'pago_empresa',
+    'adiantado_motorista',
+    'acerto_separado',
+  ]);
+
+  if (!Array.isArray(rawTrips)) return [];
+
+  return rawTrips.slice(0, 40).map((rawItem) => {
+    const t = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+    const matchedDriver =
+      typeof t.driverMatchId === 'string' ? driverMap.get(t.driverMatchId) : undefined;
+    const matchedClient =
+      typeof t.clientId === 'string' ? clientMap.get(t.clientId) : undefined;
+
+    let needsVehicleClarification = Boolean(t.needsVehicleClarification);
+    let vehicleCategory =
+      typeof t.vehicleCategory === 'string' && t.vehicleCategory.trim()
+        ? t.vehicleCategory.trim().toUpperCase().slice(0, 30)
+        : null;
+    if (vehicleCategory && ['3/4', 'MEDIO 3/4', 'MEDIO', 'MÉDIO'].includes(vehicleCategory)) {
+      vehicleCategory = 'MÉDIO 3/4';
+    }
+    let vehiclePlate =
+      typeof t.vehiclePlate === 'string' && t.vehiclePlate.trim()
+        ? t.vehiclePlate.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 10)
+        : null;
+    let ambiguityReason =
+      typeof t.ambiguityReason === 'string' && t.ambiguityReason.trim()
+        ? t.ambiguityReason.trim().slice(0, 280)
+        : null;
+
+    const vehicles = Array.isArray(matchedDriver?.vehicles) ? matchedDriver!.vehicles : [];
+    if (matchedDriver) {
+      if (vehicles.length > 1 && !vehicleCategory && !vehiclePlate) {
+        needsVehicleClarification = true;
+        ambiguityReason =
+          ambiguityReason ||
+          `${matchedDriver.name} possui ${vehicles.length} veículos cadastrados. Selecione qual foi utilizado.`;
+      } else if (vehicles.length === 1) {
+        vehicleCategory =
+          vehicleCategory || vehicles[0].category || matchedDriver.defaultVehicleCategory;
+        vehiclePlate = vehiclePlate || vehicles[0].plate || matchedDriver.defaultPlate;
+      } else if (vehicleCategory && !vehiclePlate) {
+        const foundVehicle = vehicles.find(
+          (v) => v.category.toUpperCase() === vehicleCategory?.toUpperCase()
+        );
+        if (foundVehicle) {
+          vehiclePlate = foundVehicle.plate;
+        }
+      }
+    }
+
+    const rawKm = Number(t.km);
+    const km =
+      Number.isFinite(rawKm) && rawKm > 0 && rawKm <= 5000
+        ? Math.round((rawKm + Number.EPSILON) * 100) / 100
+        : null;
+
+    const rawDate = typeof t.tripDate === 'string' ? t.tripDate.trim() : '';
+    const tripDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : refDate;
+
+    const rawTolls = Array.isArray(t.tolls) ? t.tolls : [];
+    const sanitizedTolls = rawTolls
+      .slice(0, 50)
+      .map((tl: unknown) => {
+        if (!tl || typeof tl !== 'object') return null;
+        const item = tl as Record<string, unknown>;
+        const amt = Number(item.amount);
+        if (!Number.isFinite(amt) || amt <= 0 || amt > 50_000) return null;
+        const rawPaidBy = typeof item.paidBy === 'string' ? item.paidBy.trim().toLowerCase() : '';
+        const rawReimb =
+          typeof item.reimbursementStatus === 'string'
+            ? item.reimbursementStatus.trim().toLowerCase()
+            : '';
+        const rawOp = typeof item.tagOperator === 'string' ? item.tagOperator.trim() : '';
+        return {
+          amount: Math.round((amt + Number.EPSILON) * 100) / 100,
+          highway: typeof item.highway === 'string' ? item.highway.trim().slice(0, 100) : null,
+          plaza: typeof item.plaza === 'string' ? item.plaza.trim().slice(0, 100) : null,
+          tagOperator: validTagOps.has(rawOp) ? rawOp : null,
+          paidBy: validPaidBy.has(rawPaidBy) ? rawPaidBy : null,
+          reimbursementStatus: validRules.has(rawReimb) ? rawReimb : safeDefaultRule,
+        };
+      })
+      .filter(Boolean);
+
+    return {
+      driverMatchId: matchedDriver ? matchedDriver.id : null,
+      driverMatchedName: matchedDriver ? matchedDriver.name : null,
+      driverMentionedName:
+        typeof t.driverMentionedName === 'string'
+          ? t.driverMentionedName.trim().slice(0, 80)
+          : '',
+      needsDriverClarification: !matchedDriver || Boolean(t.needsDriverClarification),
+      vehicleCategory,
+      vehiclePlate,
+      needsVehicleClarification,
+      clientId: matchedClient ? matchedClient.id : null,
+      clientMatchedName: matchedClient ? matchedClient.name : null,
+      clientMentionedName:
+        typeof t.clientMentionedName === 'string' ? t.clientMentionedName.trim().slice(0, 100) : null,
+      km,
+      tripDate,
+      tolls: sanitizedTolls,
+      notes: typeof t.notes === 'string' ? t.notes.trim().slice(0, 300) : '',
+      ambiguityReason,
+    };
+  });
+}
+
+// Parse DHL/client romaneio or manifesto (image, PDF or CSV/text) into trip drafts with Gemini 4 Hydrogen
+app.post(
+  '/api/ai/parse-romaneio',
+  mediaJsonParser,
+  requireAuth,
+  aiRateLimit,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'Chave da API Gemini não configurada no servidor.' });
+        return;
+      }
+
+      const {
+        fileBase64,
+        mimeType,
+        rawText,
+        drivers = [],
+        clients = [],
+        categories = ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'],
+        defaultTollRule = 'reembolsavel_cliente',
+        todayDate,
+      } = req.body as {
+        fileBase64?: string;
+        mimeType?: string;
+        rawText?: string;
+        drivers?: DriverContextItem[];
+        clients?: ClientContextItem[];
+        categories?: string[];
+        defaultTollRule?: string;
+        todayDate?: string;
+      };
+
+      const allowedFileMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+      const hasFile = typeof fileBase64 === 'string' && fileBase64.trim().length > 0;
+      const hasText = typeof rawText === 'string' && rawText.trim().length > 0;
+
+      if (!hasFile && !hasText) {
+        res.status(400).json({ error: 'Envie uma foto, PDF ou texto/CSV do romaneio.' });
+        return;
+      }
+
+      if (hasFile) {
+        if (fileBase64!.length > 10_000_000) {
+          res.status(400).json({ error: 'Arquivo muito grande. Limite máximo de 7 MB.' });
+          return;
+        }
+        if (!mimeType || !allowedFileMimes.has(mimeType.toLowerCase())) {
+          res.status(400).json({
+            error: 'Formato não suportado. Envie JPG, PNG, WEBP, PDF ou CSV/texto.',
+          });
+          return;
+        }
+      }
+
+      const safeDrivers = Array.isArray(drivers) ? drivers.slice(0, 200) : [];
+      const safeClients = Array.isArray(clients) ? clients.slice(0, 200) : [];
+      const safeCategories = Array.isArray(categories)
+        ? categories.slice(0, 30).map((c) => String(c).trim()).filter(Boolean)
+        : ['VAN', 'HR', 'VUC', 'MÉDIO 3/4'];
+      const refDate =
+        typeof todayDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(todayDate)
+          ? todayDate
+          : getBrazilIsoDate();
+
+      const validRules = new Set([
+        'reembolsavel_cliente',
+        'pago_empresa',
+        'adiantado_motorista',
+        'acerto_separado',
+      ]);
+      const safeDefaultRule = validRules.has(defaultTollRule)
+        ? defaultTollRule
+        : 'reembolsavel_cliente';
+
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+      if (hasFile) {
+        parts.push({
+          inlineData: {
+            mimeType: mimeType!.toLowerCase(),
+            data: fileBase64!.trim(),
+          },
+        });
+      }
+
+      const contextText = JSON.stringify({
+        dataReferencia: refDate,
+        categoriasDisponiveis: safeCategories,
+        regraPadraoPedagio: safeDefaultRule,
+        motoristasCadastrados: safeDrivers,
+        clientesCadastrados: safeClients,
+      });
+
+      parts.push({
+        text: `Você é o assistente operacional da El Nathan Transportes. Analise este romaneio, manifesto de carga ou planilha de rotas (como romaneios DHL) e extraia todas as viagens/rotas encontradas para conferência antes do lançamento.
+
+REGRAS CRÍTICAS:
+1. NUNCA invente motoristas, placas ou rotas que não estejam no documento.
+2. Cruze nomes de motoristas ou placas encontrados no romaneio com a lista motoristasCadastrados para preencher driverMatchId, driverMatchedName, vehicleCategory e vehiclePlate. Se não encontrar correspondência exata, deixe driverMatchId = null e marque needsDriverClarification = true informando o nome/placa lido em driverMentionedName.
+3. Identifique a quilometragem (km) quando constar no documento; se não constar, deixe km = null e explique em ambiguityReason ("Quilometragem não informada no romaneio; preencha antes de salvar.").
+4. Identifique cliente (ex: DHL) cruzando com clientesCadastrados quando aplicável, data da rota no formato YYYY-MM-DD (usando ${refDate} se ausente), pedágios listados no romaneio e observações úteis (número de manifesto/DT/rota/destino em notes).
+
+Contexto cadastrado:
+${contextText}
+${hasText ? `\nConteúdo do romaneio/arquivo:\n${rawText!.trim().slice(0, 80_000)}` : ''}`,
+      });
+
+      const response = await callGeminiWithRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                assistantMessage: {
+                  type: Type.STRING,
+                  description: 'Resumo curto em português do que foi extraído do romaneio.',
+                },
+                trips: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      driverMatchId: { type: Type.STRING, nullable: true },
+                      driverMatchedName: { type: Type.STRING, nullable: true },
+                      driverMentionedName: { type: Type.STRING },
+                      needsDriverClarification: { type: Type.BOOLEAN },
+                      vehicleCategory: { type: Type.STRING, nullable: true },
+                      vehiclePlate: { type: Type.STRING, nullable: true },
+                      needsVehicleClarification: { type: Type.BOOLEAN },
+                      clientId: { type: Type.STRING, nullable: true },
+                      clientMatchedName: { type: Type.STRING, nullable: true },
+                      clientMentionedName: { type: Type.STRING, nullable: true },
+                      km: { type: Type.NUMBER, nullable: true },
+                      tripDate: { type: Type.STRING },
+                      tolls: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            amount: { type: Type.NUMBER },
+                            highway: { type: Type.STRING, nullable: true },
+                            plaza: { type: Type.STRING, nullable: true },
+                            tagOperator: { type: Type.STRING, nullable: true },
+                            paidBy: { type: Type.STRING, nullable: true },
+                            reimbursementStatus: { type: Type.STRING, nullable: true },
+                          },
+                          required: ['amount'],
+                        },
+                      },
+                      notes: { type: Type.STRING, nullable: true },
+                      ambiguityReason: { type: Type.STRING, nullable: true },
+                    },
+                    required: [
+                      'driverMentionedName',
+                      'needsDriverClarification',
+                      'needsVehicleClarification',
+                      'tripDate',
+                      'tolls',
+                    ],
+                  },
+                },
+              },
+              required: ['assistantMessage', 'trips'],
+            },
+          },
+        })
+      );
+
+      const parsed = safeParseGeminiJson<{
+        assistantMessage?: string;
+        trips?: Array<Record<string, unknown>>;
+      }>(response.text ?? '{}');
+
+      const sanitizedTrips = sanitizeAiParsedTrips({
+        rawTrips: parsed.trips,
+        safeDrivers,
+        safeClients,
+        safeDefaultRule,
+        refDate,
+      });
+
+      res.json({
+        assistantMessage:
+          typeof parsed.assistantMessage === 'string' && parsed.assistantMessage.trim()
+            ? parsed.assistantMessage.trim().slice(0, 500)
+            : `${sanitizedTrips.length} rota(s) extraída(s) do romaneio para conferência.`,
+        trips: sanitizedTrips,
+      });
+    } catch (error) {
+      console.error('Erro ao ler romaneio com IA:', error);
+      res.status(500).json({
+        error:
+          'Não foi possível ler o romaneio agora. Tente uma imagem/PDF mais nítida ou arquivo CSV.',
       });
     }
   }

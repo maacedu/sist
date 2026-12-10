@@ -6,6 +6,7 @@ import {
   Download,
   Edit3,
   FileSpreadsheet,
+  History,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -39,7 +40,9 @@ import {
   deleteVehicleCategoryAdmin,
   disconnectGoogleCloudSync,
   forceCloudResync,
+  getLastBackupAt,
   makeId,
+  recordBackupTimestamp,
   resetWorkspaceForFreshStart,
   restoreWorkspaceFromBackup,
   saveBonusCampaigns,
@@ -143,6 +146,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [syncingTeam, setSyncingTeam] = useState(false);
   const [cloudBusy, setCloudBusy] = useState(false);
   const [restoreBusy, setRestoreBusy] = useState(false);
+  const [lastBackupAt, setLastBackupAt] = useState<string | null>(() => getLastBackupAt());
   const [restorePreview, setRestorePreview] = useState<{
     filename: string;
     rawJson: string;
@@ -772,6 +776,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
     a.download = `elnathan_backup_${getLocalIsoDate()}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    const ts = recordBackupTimestamp();
+    setLastBackupAt(ts);
     onNotify('Backup JSON completo gerado e baixado.');
   };
 
@@ -808,6 +814,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         authorizedUids,
         rawJson: restorePreview.rawJson,
       });
+      setLastBackupAt(getLastBackupAt());
       setRestorePreview(null);
       onNotify(
         `Backup restaurado: ${res.driversCount} motorista(s), ${res.tripsCount} viagem(ns) e ${res.paymentsCount} pagamento(s).`
@@ -1597,6 +1604,76 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             </div>
           )}
+
+          {(() => {
+            const archivedVersions = pricingTables
+              .filter(
+                (p) =>
+                  p.id !== pricingTableDoc?.id &&
+                  p.version !== pricingTableDoc?.version &&
+                  Array.isArray(p.aggregateBrackets) &&
+                  Array.isArray(p.clientBrackets)
+              )
+              .sort((a, b) => Number(b.version || 0) - Number(a.version || 0));
+            if (archivedVersions.length === 0) return null;
+            return (
+              <div className="ios-card p-5">
+                <div className="flex items-center gap-2 border-b border-black/[0.06] pb-3 dark:border-white/[0.08]">
+                  <History className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-[#1D1D1F] dark:text-white">
+                      Histórico de Versões Anteriores da Tabela
+                    </h3>
+                    <p className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                      Carregue qualquer versão anterior no editor caso precise consultar ou reverter valores.
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                  {archivedVersions.map((v) => (
+                    <div
+                      key={v.id}
+                      className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
+                    >
+                      <div>
+                        <span className="font-mono font-bold text-[#1D1D1F] dark:text-white">
+                          Versão v{v.version}
+                        </span>
+                        <span className="ml-2 text-[#636366] dark:text-[#AEAEB2]">
+                          {v.updatedBy || 'Sistema'} ·{' '}
+                          {typeof v.updatedAt === 'string' || typeof v.updatedAt === 'number'
+                            ? new Date(v.updatedAt).toLocaleString('pt-BR')
+                            : v.updatedAt &&
+                              typeof v.updatedAt === 'object' &&
+                              'seconds' in v.updatedAt
+                            ? new Date(
+                                Number((v.updatedAt as { seconds: number }).seconds) * 1000
+                              ).toLocaleString('pt-BR')
+                            : '—'}
+                        </span>
+                      </div>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAggBrackets(v.aggregateBrackets);
+                            setCliBrackets(v.clientBrackets);
+                            onNotify(
+                              `Versão v${v.version} carregada no editor. Clique em "Salvar e Manter como Padrão" para ativá-la.`
+                            );
+                          }}
+                          className="ios-btn-secondary px-3 py-1.5 text-xs"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                          Carregar no Editor
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -2379,7 +2456,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </span>
               </div>
 
-              <div className="mt-4 grid grid-cols-1 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs sm:grid-cols-2 dark:bg-[#2C2C2E]">
+              <div className="mt-4 grid grid-cols-1 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs sm:grid-cols-3 dark:bg-[#2C2C2E]">
                 <div>
                   <span className="text-[#636366] dark:text-[#AEAEB2]">Sessão Firebase</span>
                   <p className="mt-0.5 font-semibold text-[#1D1D1F] dark:text-white">
@@ -2398,6 +2475,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     {cloudSyncStatus?.lastSyncedAt
                       ? new Date(cloudSyncStatus.lastSyncedAt).toLocaleString('pt-BR')
                       : 'Aguardando'}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[#636366] dark:text-[#AEAEB2]">Fila Offline Pendente</span>
+                  <p
+                    className={`mt-0.5 font-mono font-semibold ${
+                      (cloudSyncStatus?.pendingCount ?? 0) > 0
+                        ? 'text-[#B45309] dark:text-[#FF9F0A]'
+                        : 'text-[#15803D] dark:text-[#30D158]'
+                    }`}
+                  >
+                    {(cloudSyncStatus?.pendingCount ?? 0) > 0
+                      ? `${cloudSyncStatus!.pendingCount} alteração(ões) aguardando rede`
+                      : 'Em dia (0 pendente)'}
                   </p>
                 </div>
               </div>
@@ -2469,6 +2560,34 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   </p>
                 </div>
               </div>
+
+              {(() => {
+                const isOverdue =
+                  trips.length > 0 &&
+                  (!lastBackupAt ||
+                    Date.now() - Date.parse(lastBackupAt) > 7 * 24 * 60 * 60 * 1000);
+                return (
+                  <div
+                    className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 text-xs ${
+                      isOverdue
+                        ? 'border border-amber-300/60 bg-amber-50 text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200'
+                        : 'bg-[#F2F2F7] text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]'
+                    }`}
+                  >
+                    <span>
+                      Último Backup JSON:{' '}
+                      <strong className="font-mono text-[#1D1D1F] dark:text-white">
+                        {lastBackupAt
+                          ? new Date(lastBackupAt).toLocaleString('pt-BR')
+                          : 'Nenhum realizado ainda'}
+                      </strong>
+                    </span>
+                    {isOverdue && (
+                      <span className="font-semibold">Recomendado baixar nova cópia hoje</span>
+                    )}
+                  </div>
+                );
+              })()}
 
               <input
                 ref={backupRestoreInputRef}
@@ -2777,6 +2896,17 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 />
                 {syncingTeam ? 'Sincronizando...' : 'Sincronizar Acesso da Equipe'}
               </button>
+            )}
+          </div>
+          <div className="border-b border-black/[0.06] bg-[#F2F2F7]/70 px-5 py-2.5 text-xs text-[#636366] dark:border-white/[0.08] dark:bg-[#2C2C2E]/60 dark:text-[#AEAEB2]">
+            {cloudSyncStatus?.firebaseEmail ? (
+              <span>
+                Governança ativa via Google (<strong className="text-[#1D1D1F] dark:text-white">{cloudSyncStatus.firebaseEmail}</strong>): novos usuários entram como <strong className="text-[#1D1D1F] dark:text-white">Visualizador</strong> até que o Administrador libere Operador ou Administrador.
+              </span>
+            ) : (
+              <span>
+                Modo Dono Local (PIN): você possui acesso integral de <strong className="text-[#1D1D1F] dark:text-white">Administrador</strong>. Para gerenciar perfis individuais por usuário, conecte uma Conta Google na aba Configurações.
+              </span>
             )}
           </div>
           <div className="overflow-x-auto">

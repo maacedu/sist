@@ -10,6 +10,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { addDaysLocalIso, getLocalIsoDate } from '../lib/date';
+import { getLastBackupAt } from '../lib/dataService';
 import {
   computeClosingAdjustmentsImpact,
   computeReceivablesSummary,
@@ -156,7 +157,7 @@ interface DashboardViewProps {
   agentPayments?: AgentCommissionPayment[];
   onGoToAssistant?: () => void;
   onNavigate?: (
-    module: 'assistente' | 'receber' | 'pagamentos' | 'viagens' | 'agenciadores'
+    module: 'assistente' | 'receber' | 'pagamentos' | 'viagens' | 'agenciadores' | 'admin'
   ) => void;
 }
 
@@ -237,7 +238,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       title: string;
       detail: string;
       actionLabel: string;
-      target: 'receber' | 'pagamentos' | 'agenciadores';
+      target: 'receber' | 'pagamentos' | 'agenciadores' | 'admin';
     }> = [];
 
     if (overdueInvoices.length > 0) {
@@ -304,6 +305,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         actionLabel: 'Ir para Agenciadores',
         target: 'agenciadores',
       });
+    }
+
+    if (trips.length > 0) {
+      const lastBackup = getLastBackupAt();
+      const backupAgeMs = lastBackup ? Date.now() - Date.parse(lastBackup) : Infinity;
+      const isBackupOverdue = !lastBackup || !Number.isFinite(backupAgeMs) || backupAgeMs > 7 * 24 * 60 * 60 * 1000;
+      if (isBackupOverdue) {
+        list.push({
+          id: 'backup_overdue',
+          severity: lastBackup ? 'warning' : 'info',
+          title: lastBackup
+            ? 'Backup JSON desatualizado (+7 dias)'
+            : 'Nenhum backup JSON realizado ainda',
+          detail: lastBackup
+            ? `Última cópia salva em ${new Date(lastBackup).toLocaleDateString('pt-BR')}. Baixe uma cópia atualizada.`
+            : 'Exporte uma cópia de segurança em JSON para proteger todos os registros.',
+          actionLabel: 'Fazer Backup',
+          target: 'admin',
+        });
+      }
     }
 
     return list;

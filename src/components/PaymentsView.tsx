@@ -4,13 +4,16 @@ import {
   Copy,
   Eye,
   FileDown,
+  Layers,
   MessageCircle,
   Search,
   ShieldAlert,
   Trash2,
+  X,
 } from 'lucide-react';
-import { getLocalIsoDate } from '../lib/date';
+import { addDaysLocalIso, getLocalIsoDate } from '../lib/date';
 import { formatBRL } from '../lib/pricing';
+import { useEscapeKey } from '../hooks/useEscapeKey';
 import {
   revealDriverPII,
   reverseDriverPayment,
@@ -80,8 +83,25 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [autoReceiveClient, setAutoReceiveClient] = useState<boolean>(defaultAutoReceive);
   const [clientReceiveMethod, setClientReceiveMethod] = useState<ReceivablePaymentMethod>('TED');
 
+  // Batch weekly settlement state
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchDateFrom, setBatchDateFrom] = useState(() => addDaysLocalIso(getLocalIsoDate(), -6));
+  const [batchDateTo, setBatchDateTo] = useState(() => getLocalIsoDate());
+  const [batchSelectedDrivers, setBatchSelectedDrivers] = useState<Set<string>>(new Set());
+  const [batchPayDate, setBatchPayDate] = useState(() => getLocalIsoDate());
+  const [batchMethod, setBatchMethod] = useState<SettlementMethod>('PIX');
+  const [batchAutoReceive, setBatchAutoReceive] = useState<boolean>(defaultAutoReceive);
+  const [batchClientMethod, setBatchClientMethod] = useState<ReceivablePaymentMethod>('TED');
+  const [batchNotes, setBatchNotes] = useState('');
+  const [batchSettling, setBatchSettling] = useState(false);
+
+  useEscapeKey(batchOpen, () => {
+    if (!batchSettling) setBatchOpen(false);
+  });
+
   useEffect(() => {
     setAutoReceiveClient(defaultAutoReceive);
+    setBatchAutoReceive(defaultAutoReceive);
   }, [defaultAutoReceive]);
 
   const driverSummaries = useMemo(() => {
@@ -112,6 +132,143 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
       })
       .sort((a, b) => b.pendingTotal - a.pendingTotal || a.driver.name.localeCompare(b.driver.name));
   }, [drivers, trips, payments, driverSearch, onlyPendingDrivers]);
+
+  const computeBatchDriverRows = (fromIso: string, toIso: string) => {
+    return drivers
+      .map((d) => {
+        const matchedTrips = trips.filter((t) => {
+          if (t.driverId !== d.id || t.paymentStatus !== 'pendente' || t.paymentId) return false;
+          if (fromIso && t.tripDate < fromIso) return false;
+          if (toIso && t.tripDate > toIso) return false;
+          return true;
+        });
+        const tripsAmount = matchedTrips.reduce((s, t) => s + t.aggregatePayment, 0);
+        const tollReimb = matchedTrips.reduce((s, t) => s + t.tollsAdvancedByDriver, 0);
+        const total = tripsAmount + tollReimb;
+        return {
+          driver: d,
+          trips: matchedTrips,
+          tripsAmount,
+          tollReimb,
+          total,
+        };
+      })
+      .filter((r) => r.trips.length > 0)
+      .sort((a, b) => b.total - a.total || a.driver.name.localeCompare(b.driver.name));
+  };
+
+  const batchDriverRows = useMemo(
+    () => computeBatchDriverRows(batchDateFrom, batchDateTo),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [drivers, trips, batchDateFrom, batchDateTo]
+  );
+
+  const selectedBatchRows = useMemo(
+    () => batchDriverRows.filter((r) => batchSelectedDrivers.has(r.driver.id)),
+    [batchDriverRows, batchSelectedDrivers]
+  );
+
+  const batchGrandTotal = useMemo(
+    () => selectedBatchRows.reduce((s, r) => s + r.total, 0),
+    [selectedBatchRows]
+  );
+
+  const batchTotalTripsCount = useMemo(
+    () => selectedBatchRows.reduce((s, r) => s + r.trips.length, 0),
+    [selectedBatchRows]
+  );
+
+  const openBatchClosureModal = () => {
+    const defFrom = addDaysLocalIso(getLocalIsoDate(), -6);
+    const defTo = getLocalIsoDate();
+    const rows = computeBatchDriverRows(defFrom, defTo);
+    if (rows.length === 0) {
+      setBatchDateFrom('');
+      setBatchDateTo('');
+      const allRows = computeBatchDriverRows('', '');
+      setBatchSelectedDrivers(new Set(allRows.map((r) => r.driver.id)));
+    } else {
+      setBatchDateFrom(defFrom);
+      setBatchDateTo(defTo);
+      setBatchSelectedDrivers(new Set(rows.map((r) => r.driver.id)));
+    }
+    setBatchPayDate(getLocalIsoDate());
+    setBatchAutoReceive(defaultAutoReceive);
+    setBatchNotes('');
+    setBatchOpen(true);
+  };
+
+  const applyBatchDatePreset = (fromIso: string, toIso: string) => {
+    setBatchDateFrom(fromIso);
+    setBatchDateTo(toIso);
+    const rows = computeBatchDriverRows(fromIso, toIso);
+    setBatchSelectedDrivers(new Set(rows.map((r) => r.driver.id)));
+  };
+
+  const handleBatchExportPdf = () => {
+    if (selectedBatchRows.length === 0) return;
+    exportReportToPDF({
+      title: 'Fechamento em Lote de Agregados',
+      subtitle: `Período: ${batchDateFrom || 'início'} a ${batchDateTo || 'hoje'} · ${selectedBatchRows.length} motorista(s) · ${batchTotalTripsCount} viagens`,
+      filename: `fechamento_lote_${batchPayDate}`,
+      headers: ['Motorista', 'Veículo Padrão', 'Viagens', 'Frete Agregado', 'Pedágio Adiant.', 'Total a Pagar'],
+      rows: selectedBatchRows.map((r) => [
+        r.driver.name,
+        `${r.driver.defaultVehicleCategory} (${r.driver.defaultPlate})`,
+        String(r.trips.length),
+        formatBRL(r.tripsAmount),
+        formatBRL(r.tollReimb),
+        formatBRL(r.total),
+      ]),
+      totalsRow: [
+        'TOTAL GERAL',
+        `${selectedBatchRows.length} motoristas`,
+        String(batchTotalTripsCount),
+        formatBRL(selectedBatchRows.reduce((s, r) => s + r.tripsAmount, 0)),
+        formatBRL(selectedBatchRows.reduce((s, r) => s + r.tollReimb, 0)),
+        formatBRL(batchGrandTotal),
+      ],
+    });
+  };
+
+  const handleBatchSettle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEdit || selectedBatchRows.length === 0) return;
+    setBatchSettling(true);
+    setErrorMsg(null);
+    let settledDrivers = 0;
+    let totalAmount = 0;
+    try {
+      for (const row of selectedBatchRows) {
+        await settleDriverPayments({
+          user,
+          authorizedUids,
+          driver: row.driver,
+          selectedTrips: row.trips,
+          adjustmentsAmount: 0,
+          paymentDate: batchPayDate,
+          paymentMethod: batchMethod,
+          receiptRef: '',
+          notes: batchNotes.trim() || 'Fechamento semanal em lote',
+          autoReceiveClient: batchAutoReceive,
+          clientReceiveMethod: batchClientMethod,
+          defaultClientName: defaultClientLabel,
+        });
+        settledDrivers += 1;
+        totalAmount += row.total;
+      }
+      setBatchOpen(false);
+      onNotify(
+        batchAutoReceive
+          ? `Lote liquidado: ${settledDrivers} motorista(s) (${formatBRL(totalAmount)}) pagos e baixados do cliente ${defaultClientLabel}.`
+          : `Lote liquidado: ${settledDrivers} motorista(s) pagos totalizando ${formatBRL(totalAmount)}.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao liquidar fechamento em lote.');
+    } finally {
+      setBatchSettling(false);
+    }
+  };
 
   useEffect(() => {
     if (!selectedDriverId && driverSummaries.length > 0) {
@@ -351,6 +508,16 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           </h2>
 
           <div className="flex flex-wrap items-center gap-3">
+            {canEdit && (
+              <button
+                type="button"
+                onClick={openBatchClosureModal}
+                className="ios-btn-primary py-1.5 text-xs"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                Fechamento em Lote
+              </button>
+            )}
             <div className="relative">
               <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8E8E93]" />
               <input
@@ -1067,6 +1234,287 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           </>
         )}
       </section>
+
+      {/* Batch Weekly Settlement Modal */}
+      {batchOpen && (
+        <div
+          className="ios-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !batchSettling) setBatchOpen(false);
+          }}
+        >
+          <div className="ios-modal-sheet max-w-3xl">
+            <div className="flex items-center justify-between border-b border-black/[0.06] px-6 py-4 dark:border-white/[0.08]">
+              <div>
+                <h3 className="font-display text-lg font-bold text-[#1D1D1F] dark:text-white">
+                  Fechamento Semanal em Lote
+                </h3>
+                <p className="text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  Selecione o período e liquide vários motoristas agregados em uma única operação.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={batchSettling}
+                onClick={() => setBatchOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] text-[#636366] hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-[#AEAEB2]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleBatchSettle} className="space-y-4 p-6">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div className="flex flex-wrap items-end gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      De
+                    </label>
+                    <input
+                      type="date"
+                      value={batchDateFrom}
+                      onChange={(e) => applyBatchDatePreset(e.target.value, batchDateTo)}
+                      className="ios-input mt-1 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                      Até
+                    </label>
+                    <input
+                      type="date"
+                      value={batchDateTo}
+                      onChange={(e) => applyBatchDatePreset(batchDateFrom, e.target.value)}
+                      className="ios-input mt-1 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      applyBatchDatePreset(addDaysLocalIso(getLocalIsoDate(), -6), getLocalIsoDate())
+                    }
+                    className="ios-btn-secondary py-1.5 text-xs"
+                  >
+                    Últimos 7 dias
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyBatchDatePreset('', '')}
+                    className="ios-btn-secondary py-1.5 text-xs"
+                  >
+                    Todas Pendentes
+                  </button>
+                </div>
+              </div>
+
+              {batchDriverRows.length === 0 ? (
+                <div className="rounded-[14px] bg-[#F2F2F7] px-4 py-8 text-center text-xs text-[#8E8E93] dark:bg-[#2C2C2E]">
+                  Nenhuma viagem pendente encontrada para este período. Tente clicar em "Todas Pendentes".
+                </div>
+              ) : (
+                <div className="max-h-64 overflow-y-auto rounded-[14px] bg-[#F2F2F7] dark:bg-[#2C2C2E]">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-black/[0.06] text-[#636366] dark:border-white/[0.08] dark:text-[#AEAEB2]">
+                        <th className="px-3 py-2.5">
+                          <input
+                            type="checkbox"
+                            checked={
+                              batchDriverRows.length > 0 &&
+                              selectedBatchRows.length === batchDriverRows.length
+                            }
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setBatchSelectedDrivers(
+                                  new Set(batchDriverRows.map((r) => r.driver.id))
+                                );
+                              } else {
+                                setBatchSelectedDrivers(new Set());
+                              }
+                            }}
+                            className="h-4 w-4 accent-[#007AFF]"
+                          />
+                        </th>
+                        <th className="px-3 py-2.5">Motorista</th>
+                        <th className="px-3 py-2.5 text-right">Viagens</th>
+                        <th className="px-3 py-2.5 text-right">Frete Agreg.</th>
+                        <th className="px-3 py-2.5 text-right">Pedágio</th>
+                        <th className="px-4 py-2.5 text-right">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.07]">
+                      {batchDriverRows.map((row) => {
+                        const checked = batchSelectedDrivers.has(row.driver.id);
+                        return (
+                          <tr
+                            key={row.driver.id}
+                            onClick={() => {
+                              setBatchSelectedDrivers((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(row.driver.id)) next.delete(row.driver.id);
+                                else next.add(row.driver.id);
+                                return next;
+                              });
+                            }}
+                            className="cursor-pointer transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                          >
+                            <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  setBatchSelectedDrivers((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(row.driver.id)) next.delete(row.driver.id);
+                                    else next.add(row.driver.id);
+                                    return next;
+                                  });
+                                }}
+                                className="h-4 w-4 accent-[#007AFF]"
+                              />
+                            </td>
+                            <td className="px-3 py-2.5 font-semibold text-[#1D1D1F] dark:text-white">
+                              {row.driver.name}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono">{row.trips.length}</td>
+                            <td className="px-3 py-2.5 text-right font-mono">
+                              {formatBRL(row.tripsAmount)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono">
+                              {formatBRL(row.tollReimb)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono font-bold text-[#15803D] dark:text-[#30D158]">
+                              {formatBRL(row.total)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Data do Pagamento
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={batchPayDate}
+                    onChange={(e) => setBatchPayDate(e.target.value)}
+                    className="ios-input mt-1 w-full py-2 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Forma de Pagamento
+                  </label>
+                  <select
+                    value={batchMethod}
+                    onChange={(e) => setBatchMethod(e.target.value as SettlementMethod)}
+                    className="ios-input mt-1 w-full py-2 text-xs"
+                  >
+                    <option value="PIX">PIX</option>
+                    <option value="TED">TED</option>
+                    <option value="Dinheiro">Dinheiro</option>
+                    <option value="Outro">Outro</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                    Observações do Lote
+                  </label>
+                  <input
+                    type="text"
+                    value={batchNotes}
+                    onChange={(e) => setBatchNotes(e.target.value)}
+                    placeholder="Ex: Fechamento semana 49"
+                    className="ios-input mt-1 w-full py-2 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[#007AFF]/15 bg-[#007AFF]/[0.05] px-4 py-3 dark:border-[#0A84FF]/25 dark:bg-[#0A84FF]/[0.08]">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={batchAutoReceive}
+                    onClick={() => setBatchAutoReceive((v) => !v)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      batchAutoReceive
+                        ? 'bg-[#34C759] dark:bg-[#30D158]'
+                        : 'bg-black/15 dark:bg-white/20'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                        batchAutoReceive ? 'translate-x-5.5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                  <span className="text-xs font-semibold text-[#1D1D1F] dark:text-white">
+                    Baixar recebimento do cliente ({defaultClientLabel}) automaticamente
+                  </span>
+                </div>
+                {batchAutoReceive && (
+                  <select
+                    value={batchClientMethod}
+                    onChange={(e) =>
+                      setBatchClientMethod(e.target.value as ReceivablePaymentMethod)
+                    }
+                    className="ios-input py-1.5 text-xs"
+                  >
+                    <option value="TED">TED</option>
+                    <option value="PIX">PIX</option>
+                    <option value="Boleto">Boleto</option>
+                    <option value="Carteira">Carteira</option>
+                    <option value="Outro">Outro</option>
+                  </select>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4 dark:border-white/[0.08]">
+                <div className="font-mono text-xs">
+                  <span className="text-[#636366] dark:text-[#AEAEB2]">
+                    {selectedBatchRows.length} motorista(s) · {batchTotalTripsCount} viagem(ns) ·{' '}
+                  </span>
+                  <strong className="text-sm text-[#15803D] dark:text-[#30D158]">
+                    {formatBRL(batchGrandTotal)}
+                  </strong>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={selectedBatchRows.length === 0}
+                    onClick={handleBatchExportPdf}
+                    className="ios-btn-secondary py-2 text-xs"
+                  >
+                    <FileDown className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                    Resumo em PDF
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={batchSettling || selectedBatchRows.length === 0}
+                    className="inline-flex items-center gap-2 rounded-[12px] bg-[#15803D] px-4 py-2 text-xs font-semibold text-white transition-all hover:bg-[#166534] disabled:opacity-45 dark:bg-[#248A3D]"
+                  >
+                    <CheckCircle2 className="h-4 w-4" />
+                    {batchSettling
+                      ? 'Liquidando Lote...'
+                      : `Liquidar ${selectedBatchRows.length} Motorista(s)`}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
