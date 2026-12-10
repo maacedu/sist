@@ -1,8 +1,19 @@
 import crypto from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 
+const configuredSecretSeed = [
+  (process.env.SESSION_SECRET || '').trim(),
+  (process.env.APP_ACCESS_PIN || '').trim(),
+  (process.env.GEMINI_API_KEY || '').trim(),
+]
+  .filter(Boolean)
+  .join(':');
+
 const SESSION_SIGNING_SECRET =
-  (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+  (process.env.SESSION_SECRET || '').trim() ||
+  (configuredSecretSeed
+    ? crypto.createHmac('sha256', 'elnathan-netlify-session-v1').update(configuredSecretSeed).digest('hex')
+    : crypto.randomBytes(32).toString('hex'));
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
 
 function getConfiguredEnvPin(): string {

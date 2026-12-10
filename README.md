@@ -37,3 +37,13 @@ npm start          # Inicia servidor de produção (node server.ts)
 npm run lint       # Valida tipagem TypeScript (tsc --noEmit)
 npm test           # Executa testes unitários financeiros e de auditoria
 ```
+
+## Deploy na Netlify (via GitHub)
+
+1. Conecte o repositório na Netlify com os comandos padrão do `netlify.toml` (`npm run build`, diretório `dist`, funções em `netlify/functions`).
+2. Em **Site configuration → Environment variables**, cadastre:
+   - `GEMINI_API_KEY` (obrigatória para leitura de romaneio, pedágios, consultor e conferência DHL)
+   - `APP_ACCESS_PIN` (obrigatória para autenticar a sessão no servidor e liberar as rotas `/api/ai/*`)
+   - `SESSION_SECRET` *(opcional)*
+3. No **Firebase Console → Authentication → Settings → Authorized domains**, adicione o domínio `.netlify.app` do seu site para habilitar a sincronização com Google.
+
