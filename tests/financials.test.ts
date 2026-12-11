@@ -117,6 +117,31 @@ test('out of range km triggers error unless valid customOverride is provided', (
   assert.equal(negotiated.customNegotiatedPricing, true);
   assert.equal(negotiated.grossProfit, 250);
   assert.equal(negotiated.netResult, 245);
+
+  const negotiatedInsideRange = calculateTripFinancials({
+    km: 275,
+    vehicleCategory: 'VAN',
+    tripDate: '2026-11-10',
+    customOverride: { clientBilling: 600, aggregatePayment: 500 },
+    agentCommissionAmount: 5,
+  });
+  assert.equal(negotiatedInsideRange.outOfRange, false);
+  assert.equal(negotiatedInsideRange.customNegotiatedPricing, true);
+  assert.equal(negotiatedInsideRange.baseClientBilling, 600);
+  assert.equal(negotiatedInsideRange.baseAggregatePayment, 500);
+  assert.equal(negotiatedInsideRange.netResult, 95);
+});
+
+test('decimal km rounds up with Math.ceil before matching pricing bracket', () => {
+  const calc = calculateTripFinancials({
+    km: 250.5,
+    vehicleCategory: 'VAN',
+    tripDate: '2026-11-10', // outside bonus window
+  });
+  assert.equal(calc.outOfRange, false);
+  assert.equal(calc.km, 250.5);
+  assert.equal(calc.clientBracketLabel, '251–300 km');
+  assert.equal(calc.baseClientBilling, 521);
 });
 
 function makeMinimalTrip(overrides: Partial<Trip>): Trip {

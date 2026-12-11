@@ -17,6 +17,8 @@ import { auditTripsAnomalies } from '../lib/financials';
 import { formatBRL } from '../lib/pricing';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import {
+  fetchDriverPIIQuiet,
+  getCachedDriverPiiMap,
   revealDriverPII,
   reverseDriverPayment,
   settleDriverPayments,
@@ -73,7 +75,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [settling, setSettling] = useState(false);
   const [reversingId, setReversingId] = useState<string | null>(null);
   const [confirmReverseId, setConfirmReverseId] = useState<string | null>(null);
-  const [driverPiiMap, setDriverPiiMap] = useState<Record<string, DriverPrivatePII>>({});
+  const [driverPiiMap, setDriverPiiMap] = useState<Record<string, DriverPrivatePII>>(() =>
+    getCachedDriverPiiMap()
+  );
   const [loadingPix, setLoadingPix] = useState(false);
   const [statementStatus, setStatementStatus] = useState<'all' | 'pendente' | 'pago'>('all');
   const [statementFrom, setStatementFrom] = useState('');
@@ -105,6 +109,13 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     setAutoReceiveClient(defaultAutoReceive);
     setBatchAutoReceive(defaultAutoReceive);
   }, [defaultAutoReceive]);
+
+  useEffect(() => {
+    const cached = getCachedDriverPiiMap();
+    if (Object.keys(cached).length > 0) {
+      setDriverPiiMap((prev) => ({ ...cached, ...prev }));
+    }
+  }, [drivers, payments]);
 
   const driverSummaries = useMemo(() => {
     const q = driverSearch.trim().toLowerCase();
@@ -292,6 +303,42 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     [drivers, driverSummaries, selectedDriverId]
   );
 
+  useEffect(() => {
+    let cancelled = false;
+    const targets: Driver[] = [];
+    const seen = new Set<string>();
+    if (activeDriver && !driverPiiMap[activeDriver.id]) {
+      targets.push(activeDriver);
+      seen.add(activeDriver.id);
+    }
+    for (const p of payments) {
+      if (p.status === 'estornado' || seen.has(p.driverId) || driverPiiMap[p.driverId]) continue;
+      const drv = drivers.find((d) => d.id === p.driverId);
+      if (drv) {
+        targets.push(drv);
+        seen.add(drv.id);
+      }
+      if (targets.length >= 25) break;
+    }
+    if (targets.length === 0) return;
+
+    void (async () => {
+      const updates: Record<string, DriverPrivatePII> = {};
+      for (const drv of targets) {
+        if (cancelled) break;
+        const pii = await fetchDriverPIIQuiet(drv);
+        if (pii) updates[drv.id] = pii;
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setDriverPiiMap((prev) => ({ ...prev, ...updates }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDriver, payments, drivers, driverPiiMap]);
+
   const pendingTripsForDriver = useMemo(() => {
     if (!activeDriver) return [];
     return trips.filter(
@@ -357,6 +404,10 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const handleSettle = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeDriver || selectedTrips.length === 0) return;
+    if (settlementCalc.total < 0) {
+      setErrorMsg('O total líquido do pagamento não pode ser negativo. Reduza o desconto aplicado.');
+      return;
+    }
     setSettling(true);
     setErrorMsg(null);
     try {
@@ -989,7 +1040,13 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                 <div className="flex flex-wrap items-center gap-5 font-mono text-xs">
                   <span>Viagens: {formatBRL(settlementCalc.tripsAmount)}</span>
                   <span>Reemb. Pedágios: {formatBRL(settlementCalc.tollReimb)}</span>
-                  <span className="text-sm font-bold text-[#15803D] dark:text-[#30D158]">
+                  <span
+                    className={`text-sm font-bold ${
+                      settlementCalc.total < 0
+                        ? 'text-[#D92D20] dark:text-[#FF453A]'
+                        : 'text-[#15803D] dark:text-[#30D158]'
+                    }`}
+                  >
                     Total a Liquidar: {formatBRL(settlementCalc.total)}
                   </span>
                 </div>
@@ -1022,7 +1079,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                   {canEdit && (
                     <button
                       type="submit"
-                      disabled={settling || selectedTrips.length === 0}
+                      disabled={settling || selectedTrips.length === 0 || settlementCalc.total < 0}
                       className="inline-flex items-center gap-2 rounded-[12px] bg-[#15803D] px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-[#166534] active:scale-[0.98] disabled:opacity-45 dark:bg-[#248A3D]"
                     >
                       <CheckCircle2 className="h-4 w-4" />

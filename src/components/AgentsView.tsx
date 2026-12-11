@@ -22,6 +22,7 @@ import {
   deleteAgentWithPIIAdmin,
   formatCpfInput,
   formatPhoneInput,
+  getCachedAgentPiiMap,
   revealAgentPII,
   reverseAgentPayment,
   saveAgentWithPII,
@@ -83,12 +84,21 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
   const [stmtDateTo, setStmtDateTo] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
-  const [revealedPII, setRevealedPII] = useState<Record<string, AgentPrivatePII>>({});
+  const [revealedPII, setRevealedPII] = useState<Record<string, AgentPrivatePII>>(() =>
+    getCachedAgentPiiMap()
+  );
   const [revealingId, setRevealingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDeleteAgentId, setConfirmDeleteAgentId] = useState<string | null>(null);
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const cached = getCachedAgentPiiMap();
+    if (Object.keys(cached).length > 0) {
+      setRevealedPII((prev) => ({ ...cached, ...prev }));
+    }
+  }, [agents]);
 
   const [form, setForm] = useState<{
     name: string;
@@ -97,6 +107,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
     pixKey: string;
     status: RecordStatus;
     notes: string;
+    piiLoaded: boolean;
   }>({
     name: '',
     cpf: '',
@@ -104,6 +115,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
     pixKey: '',
     status: 'ativo',
     notes: '',
+    piiLoaded: true,
   });
 
   // Commission Settlement state
@@ -309,6 +321,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
       pixKey: '',
       status: 'ativo',
       notes: '',
+      piiLoaded: true,
     });
     setModalOpen(true);
   };
@@ -316,7 +329,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
   const openEdit = async (agent: Agent) => {
     setErrorMsg(null);
     setEditingAgent(agent);
-    let pii = revealedPII[agent.id];
+    let pii = revealedPII[agent.id] ?? getCachedAgentPiiMap()[agent.id];
     if (!pii && isAdmin) {
       try {
         const fetched = await revealAgentPII(user, authorizedUids, agent);
@@ -335,6 +348,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
       pixKey: pii?.pixKey || '',
       status: agent.status,
       notes: agent.notes || '',
+      piiLoaded: Boolean(pii),
     });
     setModalOpen(true);
   };
@@ -371,11 +385,12 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
       setErrorMsg('Informe o nome completo do agenciador.');
       return;
     }
-    if (!form.cpf.trim()) {
+    const requirePii = !editingAgent || form.piiLoaded;
+    if (requirePii && !form.cpf.trim()) {
       setErrorMsg('Informe o CPF do agenciador.');
       return;
     }
-    if (!form.phone.trim()) {
+    if (requirePii && !form.phone.trim()) {
       setErrorMsg('Informe o telefone do agenciador.');
       return;
     }
@@ -392,6 +407,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
         pixKey: form.pixKey,
         status: form.status,
         notes: form.notes,
+        preserveBlankPii: Boolean(editingAgent && !form.piiLoaded),
       });
       setSelectedAgentId(savedId);
       onNotify(
@@ -429,8 +445,8 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
     if (!canEdit) return;
     setDeletingAgentId(agent.id);
     try {
-      let pii = revealedPII[agent.id];
-      if (!pii) {
+      let pii = revealedPII[agent.id] ?? getCachedAgentPiiMap()[agent.id];
+      if (!pii && isAdmin) {
         try {
           const fetched = await revealAgentPII(user, authorizedUids, agent);
           if (fetched) pii = fetched;
@@ -448,6 +464,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
         pixKey: pii?.pixKey || '',
         status: 'inativo',
         notes: agent.notes,
+        preserveBlankPii: !pii,
       });
       onNotify(`Agenciador ${agent.name} marcado como Inativo.`);
       setConfirmDeleteAgentId(null);
@@ -1569,6 +1586,12 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
               </div>
             )}
 
+            {editingAgent && !form.piiLoaded && (
+              <div className="mt-3 rounded-[12px] border border-amber-300/60 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/35 dark:text-amber-200">
+                CPF, telefone e chave PIX protegidos não foram carregados neste navegador. Deixe-os em branco para preservar os dados originais.
+              </div>
+            )}
+
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="sm:col-span-2">
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
@@ -1585,11 +1608,11 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
-                  CPF * (Acesso Protegido)
+                  CPF {!editingAgent || form.piiLoaded ? '*' : ''} (Acesso Protegido)
                 </label>
                 <input
                   type="text"
-                  required
+                  required={!editingAgent || form.piiLoaded}
                   value={form.cpf}
                   onChange={(e) => setForm((f) => ({ ...f, cpf: formatCpfInput(e.target.value) }))}
                   placeholder="000.000.000-00"
@@ -1598,11 +1621,11 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
-                  Telefone / WhatsApp *
+                  Telefone / WhatsApp {!editingAgent || form.piiLoaded ? '*' : ''}
                 </label>
                 <input
                   type="text"
-                  required
+                  required={!editingAgent || form.piiLoaded}
                   value={form.phone}
                   onChange={(e) =>
                     setForm((f) => ({ ...f, phone: formatPhoneInput(e.target.value) }))

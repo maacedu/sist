@@ -1505,8 +1505,9 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                   </label>
                   <input
                     type="number"
-                    min={1}
+                    min={0.1}
                     max={5000}
+                    step="any"
                     value={simKm || ''}
                     onChange={(e) => setSimKm(Number(e.target.value))}
                     className="ios-input mt-1 w-28 bg-white py-2 font-mono text-xs font-semibold dark:bg-[#1C1C1E]"
@@ -1793,8 +1794,9 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                       ref={quickKmInputRef}
                       type="number"
                       required
-                      min={1}
+                      min={0.1}
                       max={5000}
+                      step="any"
                       placeholder="Ex: 275"
                       value={quickKm}
                       onChange={(e) => setQuickKm(e.target.value)}
@@ -2649,8 +2651,9 @@ export const AIAssistantView: React.FC<AIAssistantViewProps> = ({
                     </label>
                     <input
                       type="number"
-                      min={1}
+                      min={0.1}
                       max={5000}
+                      step="any"
                       value={draft.km || ''}
                       onChange={(e) =>
                         updateDraft(draft.draftId, (cur) => ({

@@ -29,6 +29,7 @@ import {
   INITIAL_VEHICLE_CATEGORIES,
   OFFICIAL_PRICING_CONFIG,
   calculateTripFinancials,
+  normalizeCategoryKey,
   resolveTripBonus,
   roundCurrency,
   type BonusCampaign,
@@ -1564,7 +1565,88 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
   }
 
   startFirestoreSync(firebaseUser ? effectiveUid : null);
+  if (cloudReachable && firebaseUser) {
+    void prefetchMissingPrivatePiiFromCloud();
+  }
   return { profile, authorizedUids };
+}
+
+export function getCachedDriverPiiMap(): Record<string, DriverPrivatePII> {
+  return { ...loadWorkspace().driverPii };
+}
+
+export function getCachedAgentPiiMap(): Record<string, AgentPrivatePII> {
+  return { ...loadWorkspace().agentPii };
+}
+
+export async function prefetchMissingPrivatePiiFromCloud(): Promise<void> {
+  const session = await ensureFirebaseSession();
+  if (!session) return;
+  const initialStore = loadWorkspace();
+  const missingDrivers = initialStore.drivers.filter((d) => !initialStore.driverPii[d.id]).slice(0, 80);
+  const missingAgents = initialStore.agents.filter((a) => !initialStore.agentPii[a.id]).slice(0, 50);
+  if (missingDrivers.length === 0 && missingAgents.length === 0) return;
+
+  const foundDriverPii: Record<string, DriverPrivatePII> = {};
+  const foundAgentPii: Record<string, AgentPrivatePII> = {};
+
+  await Promise.allSettled([
+    ...missingDrivers.map(async (d) => {
+      try {
+        const snap = await getDoc(doc(db, 'drivers', d.id, 'private', 'pii'));
+        if (snap.exists()) {
+          const raw = snap.data() as Record<string, unknown>;
+          recordCloudMeta(`drivers/${d.id}/private/pii`, raw);
+          foundDriverPii[d.id] = normalizeFirestoreValue(raw) as DriverPrivatePII;
+        }
+      } catch {
+        // Ignore restricted/offline PII docs
+      }
+    }),
+    ...missingAgents.map(async (a) => {
+      try {
+        const snap = await getDoc(doc(db, 'agents', a.id, 'private', 'pii'));
+        if (snap.exists()) {
+          const raw = snap.data() as Record<string, unknown>;
+          recordCloudMeta(`agents/${a.id}/private/pii`, raw);
+          foundAgentPii[a.id] = normalizeFirestoreValue(raw) as AgentPrivatePII;
+        }
+      } catch {
+        // Ignore restricted/offline PII docs
+      }
+    }),
+  ]);
+
+  if (Object.keys(foundDriverPii).length === 0 && Object.keys(foundAgentPii).length === 0) {
+    return;
+  }
+  const latest = cloneStore(loadWorkspace());
+  latest.driverPii = { ...foundDriverPii, ...latest.driverPii };
+  latest.agentPii = { ...foundAgentPii, ...latest.agentPii };
+  persistWorkspace(latest, { syncToCloud: false });
+}
+
+export async function fetchDriverPIIQuiet(driver: Driver): Promise<DriverPrivatePII | null> {
+  const current = loadWorkspace();
+  const cached = current.driverPii[driver.id];
+  if (cached) return cached;
+  try {
+    const session = await ensureFirebaseSession();
+    if (!session) return null;
+    const snap = await getDoc(doc(db, 'drivers', driver.id, 'private', 'pii'));
+    if (snap.exists()) {
+      const raw = snap.data() as Record<string, unknown>;
+      recordCloudMeta(`drivers/${driver.id}/private/pii`, raw);
+      const pii = normalizeFirestoreValue(raw) as DriverPrivatePII;
+      const updated = cloneStore(loadWorkspace());
+      updated.driverPii[driver.id] = pii;
+      persistWorkspace(updated, { syncToCloud: false });
+      return pii;
+    }
+  } catch {
+    // Ignore permission or network failures silently
+  }
+  return null;
 }
 
 export async function forceCloudResync(user: AppSessionUser): Promise<CloudSyncStatus> {
@@ -1635,20 +1717,31 @@ export async function saveDriverWithPII(params: {
   vehicles: DriverVehicle[];
   status: RecordStatus;
   notes?: string;
+  preserveBlankPii?: boolean;
 }): Promise<string> {
   const store = cloneStore(loadWorkspace());
   const driverId = params.existingDriver?.id ?? makeId('drv');
   const primaryVehicle = params.vehicles[0];
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
   const stamp = nowIso();
+  const hasNewPiiInput = Boolean(
+    params.cpf.trim() || params.phone.trim() || params.pixKey?.trim()
+  );
+  const preservePii = Boolean(
+    params.existingDriver && params.preserveBlankPii && !hasNewPiiInput
+  );
 
   const driverRecord = cleanObj({
     id: driverId,
     ownerId: params.existingDriver?.ownerId ?? params.user.uid,
     authorizedUids: uids,
     name: params.name.trim(),
-    phonePreview: maskPhonePreview(params.phone),
-    cpfMasked: maskCpf(params.cpf),
+    phonePreview: preservePii
+      ? params.existingDriver?.phonePreview || 'Não informado'
+      : maskPhonePreview(params.phone),
+    cpfMasked: preservePii
+      ? params.existingDriver?.cpfMasked || 'Não informado'
+      : maskCpf(params.cpf),
     defaultVehicleCategory: primaryVehicle.category,
     defaultPlate: primaryVehicle.plate.toUpperCase(),
     vehicles: params.vehicles.map((v) => ({
@@ -1663,21 +1756,22 @@ export async function saveDriverWithPII(params: {
     updatedAt: stamp,
   }) as unknown as Driver;
 
-  const existingPii = store.driverPii[driverId];
-  const piiRecord = cleanObj({
-    ownerId: params.existingDriver?.ownerId ?? params.user.uid,
-    cpf: params.cpf.trim() || 'Não informado',
-    phone: params.phone.trim() || 'Não informado',
-    pixKey: params.pixKey?.trim() || undefined,
-    createdAt: existingPii?.createdAt ?? stamp,
-    updatedAt: stamp,
-  }) as unknown as DriverPrivatePII;
-
   const idx = store.drivers.findIndex((d) => d.id === driverId);
   if (idx >= 0) store.drivers[idx] = driverRecord;
   else store.drivers.push(driverRecord);
 
-  store.driverPii[driverId] = piiRecord;
+  if (!preservePii) {
+    const existingPii = store.driverPii[driverId];
+    const piiRecord = cleanObj({
+      ownerId: params.existingDriver?.ownerId ?? params.user.uid,
+      cpf: params.cpf.trim() || 'Não informado',
+      phone: params.phone.trim() || 'Não informado',
+      pixKey: params.pixKey?.trim() || undefined,
+      createdAt: existingPii?.createdAt ?? stamp,
+      updatedAt: stamp,
+    }) as unknown as DriverPrivatePII;
+    store.driverPii[driverId] = piiRecord;
+  }
 
   appendAuditEntry(store, {
     user: params.user,
@@ -1740,41 +1834,53 @@ export async function saveAgentWithPII(params: {
   pixKey?: string;
   status: RecordStatus;
   notes?: string;
+  preserveBlankPii?: boolean;
 }): Promise<string> {
   const store = cloneStore(loadWorkspace());
   const agentId = params.existingAgent?.id ?? makeId('agt');
   const uids = Array.from(new Set([params.user.uid, ...params.authorizedUids])).slice(0, 25);
   const stamp = nowIso();
   const cleanName = params.name.trim();
+  const hasNewPiiInput = Boolean(
+    params.cpf.trim() || params.phone.trim() || params.pixKey?.trim()
+  );
+  const preservePii = Boolean(
+    params.existingAgent && params.preserveBlankPii && !hasNewPiiInput
+  );
 
   const agentRecord = cleanObj({
     id: agentId,
     ownerId: params.existingAgent?.ownerId ?? params.user.uid,
     authorizedUids: uids,
     name: cleanName,
-    phonePreview: maskPhonePreview(params.phone),
-    cpfMasked: maskCpf(params.cpf),
+    phonePreview: preservePii
+      ? params.existingAgent?.phonePreview || 'Não informado'
+      : maskPhonePreview(params.phone),
+    cpfMasked: preservePii
+      ? params.existingAgent?.cpfMasked || 'Não informado'
+      : maskCpf(params.cpf),
     status: params.status,
     notes: params.notes?.trim() || undefined,
     createdAt: params.existingAgent?.createdAt ?? stamp,
     updatedAt: stamp,
   }) as unknown as Agent;
 
-  const existingPii = store.agentPii[agentId];
-  const piiRecord = cleanObj({
-    ownerId: params.existingAgent?.ownerId ?? params.user.uid,
-    cpf: params.cpf.trim() || 'Não informado',
-    phone: params.phone.trim() || 'Não informado',
-    pixKey: params.pixKey?.trim() || undefined,
-    createdAt: existingPii?.createdAt ?? stamp,
-    updatedAt: stamp,
-  }) as unknown as AgentPrivatePII;
-
   const idx = store.agents.findIndex((a) => a.id === agentId);
   if (idx >= 0) store.agents[idx] = agentRecord;
   else store.agents.push(agentRecord);
 
-  store.agentPii[agentId] = piiRecord;
+  if (!preservePii) {
+    const existingPii = store.agentPii[agentId];
+    const piiRecord = cleanObj({
+      ownerId: params.existingAgent?.ownerId ?? params.user.uid,
+      cpf: params.cpf.trim() || 'Não informado',
+      phone: params.phone.trim() || 'Não informado',
+      pixKey: params.pixKey?.trim() || undefined,
+      createdAt: existingPii?.createdAt ?? stamp,
+      updatedAt: stamp,
+    }) as unknown as AgentPrivatePII;
+    store.agentPii[agentId] = piiRecord;
+  }
 
   // Keep agentName synced on pending trips if renamed
   if (params.existingAgent && params.existingAgent.name !== cleanName) {
@@ -2112,6 +2218,9 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
     recalculateFromTable: boolean;
   };
 }): Promise<void> {
+  if (params.trip.paymentStatus === 'cancelada') {
+    throw new Error('Viagens canceladas não podem ser editadas.');
+  }
   if (!Number.isFinite(params.updates.km) || params.updates.km <= 0 || params.updates.km > 5000) {
     throw new Error('A quilometragem deve estar entre 1 e 5000 km.');
   }
@@ -2229,6 +2338,49 @@ export async function updateTripFinancialsAndRecalcTolls(params: {
   const netResult = roundCurrency(
     grossProfit - calc.tollsPaidByCompany - sanitizedExpenses - sanitizedAgentCommission
   );
+
+  const isDriverSettled = params.trip.paymentStatus === 'pago' || Boolean(params.trip.paymentId);
+  const isClientSettled =
+    params.trip.clientBillingStatus === 'faturado' ||
+    params.trip.clientBillingStatus === 'recebido' ||
+    Boolean(params.trip.clientInvoiceId);
+  if (isDriverSettled || isClientSettled) {
+    const financialOrRouteChanged =
+      params.updates.tripDate !== params.trip.tripDate ||
+      params.updates.driver.id !== params.trip.driverId ||
+      normalizeCategoryKey(params.updates.vehicleCategory) !==
+        normalizeCategoryKey(params.trip.vehicleCategory) ||
+      params.updates.vehiclePlate.trim().toUpperCase() !==
+        params.trip.vehiclePlate.trim().toUpperCase() ||
+      (params.updates.client?.id || '') !== (params.trip.clientId || '') ||
+      (params.updates.agent?.id || '') !== (params.trip.agentId || '') ||
+      Math.abs(params.updates.km - params.trip.km) > 0.0001 ||
+      sanitizedExpenses !== roundCurrency(params.trip.companyExpenses) ||
+      sanitizedExtraPay !== roundCurrency(params.trip.driverExtraPayment ?? 0) ||
+      sanitizedAgentCommission !== roundCurrency(params.trip.agentCommissionAmount ?? 0) ||
+      clientBonusAmount !== roundCurrency(params.trip.clientBonusAmount ?? 0) ||
+      driverBonusAmount !== roundCurrency(params.trip.driverBonusAmount ?? 0) ||
+      clientBilling !== roundCurrency(params.trip.clientBilling) ||
+      aggregatePayment !== roundCurrency(params.trip.aggregatePayment) ||
+      Boolean(params.updates.customOverride);
+
+    if (financialOrRouteChanged) {
+      if (isDriverSettled && isClientSettled) {
+        throw new Error(
+          'Esta viagem já foi paga ao motorista e faturada ao cliente. Estorne o pagamento e a fatura antes de alterar valores, KM ou motorista (somente Referência e Observações podem ser atualizadas).'
+        );
+      }
+      if (isDriverSettled) {
+        throw new Error(
+          'Esta viagem já foi paga ao motorista. Estorne o pagamento antes de alterar valores, KM ou motorista (somente Referência e Observações podem ser atualizadas).'
+        );
+      }
+      throw new Error(
+        'Esta viagem já está faturada ou recebida pelo cliente. Cancele/estorne a fatura antes de alterar valores, KM ou cliente (somente Referência e Observações podem ser atualizadas).'
+      );
+    }
+  }
+
   const store = cloneStore(loadWorkspace());
   const stamp = nowIso();
 
@@ -2468,6 +2620,26 @@ function summarizeTollsForTrip(
   };
 }
 
+function assertTripAllowsTollMutation(trip: Trip): void {
+  if (trip.paymentStatus === 'cancelada') {
+    throw new Error('Não é possível lançar, editar ou remover pedágio de viagem cancelada.');
+  }
+  if (trip.paymentStatus === 'pago' || Boolean(trip.paymentId)) {
+    throw new Error(
+      `A viagem ${trip.tripNumber} já foi paga ao motorista. Estorne o pagamento antes de alterar pedágios.`
+    );
+  }
+  if (
+    trip.clientBillingStatus === 'faturado' ||
+    trip.clientBillingStatus === 'recebido' ||
+    Boolean(trip.clientInvoiceId)
+  ) {
+    throw new Error(
+      `A viagem ${trip.tripNumber} já está faturada ou recebida pelo cliente. Cancele/estorne a fatura antes de alterar pedágios.`
+    );
+  }
+}
+
 export async function addOrUpdateTollAndSyncTrip(params: {
   user: AppSessionUser;
   authorizedUids: string[];
@@ -2487,6 +2659,7 @@ export async function addOrUpdateTollAndSyncTrip(params: {
     notes?: string;
   };
 }): Promise<string> {
+  assertTripAllowsTollMutation(params.trip);
   const sanitizedAmount = roundCurrency(Number(params.tollInput.amount));
   if (!Number.isFinite(sanitizedAmount) || sanitizedAmount <= 0) {
     throw new Error('O valor do pedágio deve ser maior que zero.');
@@ -2603,6 +2776,10 @@ export async function batchAddTollsAndSyncTrips(params: {
     throw new Error('Nenhuma viagem válida vinculada aos pedágios selecionados.');
   }
 
+  for (const tripId of itemsByTrip.keys()) {
+    assertTripAllowsTollMutation(tripMap.get(tripId)!);
+  }
+
   const store = cloneStore(loadWorkspace());
   const stamp = nowIso();
   let importedCount = 0;
@@ -2682,6 +2859,7 @@ export async function deleteTollAndSyncTrip(params: {
   trip: Trip;
   allTollsForTrip: Toll[];
 }): Promise<void> {
+  assertTripAllowsTollMutation(params.trip);
   const remaining = params.allTollsForTrip.filter((t) => t.id !== params.toll.id);
   const summary = summarizeTollsForTrip(
     params.trip,
@@ -2916,6 +3094,11 @@ export async function settleDriverPayments(params: {
   );
   const adjustmentsAmount = roundCurrency(Number(params.adjustmentsAmount || 0));
   const totalPaid = roundCurrency(tripsAmount + tollReimbursementAmount + adjustmentsAmount);
+  if (totalPaid < 0) {
+    throw new Error(
+      'O total líquido do pagamento não pode ser negativo. Reduza o desconto aplicado.'
+    );
+  }
 
   const paymentRecord = cleanObj({
     id: paymentId,
@@ -3616,6 +3799,20 @@ export async function deleteDriverWithPIIAdmin(params: {
   driver: Driver;
 }): Promise<void> {
   const store = cloneStore(loadWorkspace());
+  const hasConfirmedPay = store.payments.some(
+    (p) => p.driverId === params.driver.id && p.status !== 'estornado'
+  );
+  if (hasConfirmedPay) {
+    throw new Error(
+      'Este motorista possui pagamentos confirmados. Estorne os pagamentos primeiro ou altere a situação para Inativo.'
+    );
+  }
+  const hasLinkedTrips = store.trips.some((t) => t.driverId === params.driver.id);
+  if (hasLinkedTrips) {
+    throw new Error(
+      'Este motorista possui viagens vinculadas no histórico. Altere a situação para Inativo para preservar os lançamentos.'
+    );
+  }
   store.drivers = store.drivers.filter((d) => d.id !== params.driver.id);
   delete store.driverPii[params.driver.id];
 

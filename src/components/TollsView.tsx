@@ -140,16 +140,38 @@ export const TollsView: React.FC<TollsViewProps> = ({
     };
   }, [filteredTolls]);
 
+  const isTripLockedForTolls = (trip?: Trip) =>
+    !trip ||
+    trip.paymentStatus === 'cancelada' ||
+    trip.paymentStatus === 'pago' ||
+    Boolean(trip.paymentId) ||
+    trip.clientBillingStatus === 'faturado' ||
+    trip.clientBillingStatus === 'recebido' ||
+    Boolean(trip.clientInvoiceId);
+
+  const tripById = useMemo(() => new Map(trips.map((t) => [t.id, t])), [trips]);
+
+  const unlockedTrips = useMemo(
+    () => trips.filter((t) => !isTripLockedForTolls(t)),
+    [trips]
+  );
+
   const openCreate = () => {
     setErrorMsg(null);
     setEditingToll(null);
-    const defaultTrip = trips.find((t) => t.paymentStatus !== 'cancelada') ?? trips[0];
+    const defaultTrip = unlockedTrips[0];
+    if (!defaultTrip) {
+      onNotify(
+        'Não há viagens em aberto (pendentes e não faturadas) para vincular novos pedágios.'
+      );
+      return;
+    }
     setForm({
-      tripId: defaultTrip?.id ?? '',
+      tripId: defaultTrip.id,
       amount: 0,
       highway: '',
       plaza: '',
-      tollDate: defaultTrip?.tripDate ?? getLocalIsoDate(),
+      tollDate: defaultTrip.tripDate ?? getLocalIsoDate(),
       paidBy: 'empresa',
       paymentMethod: 'tag',
       tagOperator: 'Sem Parar',
@@ -247,13 +269,8 @@ export const TollsView: React.FC<TollsViewProps> = ({
 
   const hasFilters = Boolean(search || dateFrom || dateTo || operatorFilter || reimbFilter);
 
-  const activeTripsForImport = useMemo(
-    () => trips.filter((t) => t.paymentStatus === 'pendente'),
-    [trips]
-  );
-
   const matchTripForToll = (plate: string, tollDate: string): string => {
-    const pool = activeTripsForImport.length > 0 ? activeTripsForImport : trips.filter((t) => t.paymentStatus !== 'cancelada');
+    const pool = unlockedTrips;
     if (pool.length === 0) return '';
     const cleanPlate = plate.toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (cleanPlate) {
@@ -572,18 +589,28 @@ export const TollsView: React.FC<TollsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={trips.length === 0}
+              disabled={unlockedTrips.length === 0}
               onClick={openImportModal}
-              className="ios-btn-secondary"
+              title={
+                unlockedTrips.length === 0
+                  ? 'Nenhuma viagem pendente e não faturada disponível'
+                  : 'Importar extrato ou foto de pedágio'
+              }
+              className="ios-btn-secondary disabled:opacity-45"
             >
               <Upload className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
               Importar Extrato / Foto
             </button>
             <button
               type="button"
-              disabled={trips.length === 0}
+              disabled={unlockedTrips.length === 0}
               onClick={openCreate}
-              className="ios-btn-primary"
+              title={
+                unlockedTrips.length === 0
+                  ? 'Nenhuma viagem pendente e não faturada disponível'
+                  : 'Lançar novo pedágio'
+              }
+              className="ios-btn-primary disabled:opacity-45"
             >
               <Plus className="h-4 w-4" />
               Lançar Pedágio
@@ -632,48 +659,55 @@ export const TollsView: React.FC<TollsViewProps> = ({
                       {REIMB_LABEL[toll.reimbursementStatus]}
                     </span>
                   </div>
-                  {canEdit && (
-                    <div className="flex items-center justify-end gap-1.5">
-                      {confirmDeleteId === toll.id ? (
-                        <>
-                          <button
-                            type="button"
-                            disabled={deletingId === toll.id}
-                            onClick={() => handleDelete(toll)}
-                            className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-xs font-semibold text-white dark:bg-[#FF453A]"
-                          >
-                            {deletingId === toll.id ? '...' : 'Confirmar'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="ios-btn-secondary px-2.5 py-1 text-xs"
-                          >
-                            Não
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => openEdit(toll)}
-                            className="ios-btn-secondary px-2.5 py-1 text-xs text-[#007AFF] dark:text-[#0A84FF]"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                            Editar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(toll.id)}
-                            className="ios-btn-secondary px-2.5 py-1 text-xs text-[#D92D20] dark:text-[#FF453A]"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Excluir
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
+                  {canEdit &&
+                    (isTripLockedForTolls(tripById.get(toll.tripId)) ? (
+                      <div className="flex items-center justify-end">
+                        <span className="text-[11px] font-medium text-[#8E8E93]">
+                          Viagem quitada/faturada
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-end gap-1.5">
+                        {confirmDeleteId === toll.id ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={deletingId === toll.id}
+                              onClick={() => handleDelete(toll)}
+                              className="rounded-lg bg-[#D92D20] px-2.5 py-1 text-xs font-semibold text-white dark:bg-[#FF453A]"
+                            >
+                              {deletingId === toll.id ? '...' : 'Confirmar'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="ios-btn-secondary px-2.5 py-1 text-xs"
+                            >
+                              Não
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEdit(toll)}
+                              className="ios-btn-secondary px-2.5 py-1 text-xs text-[#007AFF] dark:text-[#0A84FF]"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              Editar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(toll.id)}
+                              className="ios-btn-secondary px-2.5 py-1 text-xs text-[#D92D20] dark:text-[#FF453A]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Excluir
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    ))}
                 </div>
               ))}
             </div>
@@ -718,7 +752,11 @@ export const TollsView: React.FC<TollsViewProps> = ({
                       </td>
                       <td className="px-5 py-3 text-right">
                         {canEdit &&
-                          (confirmDeleteId === toll.id ? (
+                          (isTripLockedForTolls(tripById.get(toll.tripId)) ? (
+                            <span className="text-[11px] font-medium text-[#8E8E93]">
+                              Quitada / Faturada
+                            </span>
+                          ) : confirmDeleteId === toll.id ? (
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
@@ -815,7 +853,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
                   }}
                   className="ios-input mt-1 w-full py-2"
                 >
-                  {trips.map((t) => (
+                  {(editingToll ? trips.filter((t) => t.id === editingToll.tripId || !isTripLockedForTolls(t)) : unlockedTrips).map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.tripNumber} — {t.driverName} ({t.tripDate}, {t.km} km)
                     </option>
@@ -1195,9 +1233,7 @@ export const TollsView: React.FC<TollsViewProps> = ({
                               }`}
                             >
                               <option value="">-- Selecione a viagem --</option>
-                              {trips
-                                .filter((t) => t.paymentStatus !== 'cancelada')
-                                .map((t) => (
+                              {unlockedTrips.map((t) => (
                                   <option key={t.id} value={t.id}>
                                     {t.tripNumber} · {t.driverName} ({t.vehiclePlate} · {t.tripDate})
                                   </option>

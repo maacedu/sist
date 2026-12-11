@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   Briefcase,
@@ -126,6 +126,9 @@ function getUserInitials(name?: string | null): string {
 
 function MainApp() {
   const [sessionToken, setSessionToken] = useState<string>('local_session');
+  const sessionTokenRef = useRef<string>('local_session');
+  const directSessionPromiseRef = useRef<Promise<string> | null>(null);
+  sessionTokenRef.current = sessionToken;
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [baseAuthorizedUids, setBaseAuthorizedUids] = useState<string[]>([]);
@@ -195,7 +198,20 @@ function MainApp() {
       displayName: 'El Nathan Transportes',
       phoneNumber: null,
       isAnonymous: false,
-      getIdToken: async () => sessionToken,
+      getIdToken: async () => {
+        if (sessionTokenRef.current && sessionTokenRef.current !== 'local_session') {
+          return sessionTokenRef.current;
+        }
+        if (directSessionPromiseRef.current) {
+          try {
+            const resolved = await directSessionPromiseRef.current;
+            if (resolved) return resolved;
+          } catch {
+            // Keep local_session fallback
+          }
+        }
+        return sessionTokenRef.current;
+      },
     }),
     [sessionToken]
   );
@@ -228,7 +244,8 @@ function MainApp() {
     let cancelled = false;
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 3000);
-    (async () => {
+    let pendingSession: Promise<string> | null = null;
+    pendingSession = (async (): Promise<string> => {
       try {
         const res = await fetch('/api/auth/direct-session', {
           method: 'POST',
@@ -239,19 +256,29 @@ function MainApp() {
         if (res.ok && contentType.includes('application/json')) {
           const data = (await res.json()) as { token?: string };
           if (!cancelled && typeof data.token === 'string' && data.token) {
+            sessionTokenRef.current = data.token;
             setSessionToken(data.token);
+            return data.token;
           }
         }
       } catch {
         // Keep local_session fallback when running without an active backend
       } finally {
         window.clearTimeout(timer);
+        if (directSessionPromiseRef.current === pendingSession) {
+          directSessionPromiseRef.current = null;
+        }
       }
+      return sessionTokenRef.current;
     })();
+    directSessionPromiseRef.current = pendingSession;
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       controller.abort();
+      if (directSessionPromiseRef.current === pendingSession) {
+        directSessionPromiseRef.current = null;
+      }
     };
   }, []);
 
@@ -738,6 +765,7 @@ function MainApp() {
                 drivers={drivers}
                 agents={agents}
                 clients={clients}
+                categories={categories}
                 auditLogs={auditLogs}
                 settings={activeSettings}
                 pricingConfig={activePricingConfig}

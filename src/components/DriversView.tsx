@@ -17,8 +17,10 @@ import { useEscapeKey } from '../hooks/useEscapeKey';
 import { formatBRL } from '../lib/pricing';
 import {
   deleteDriverWithPIIAdmin,
+  fetchDriverPIIQuiet,
   formatCpfInput,
   formatPhoneInput,
+  getCachedDriverPiiMap,
   makeId,
   revealDriverPII,
   saveDriverWithPII,
@@ -72,12 +74,21 @@ export const DriversView: React.FC<DriversViewProps> = ({
   const [historyStatusFilter, setHistoryStatusFilter] = useState<'all' | 'pendente' | 'pago' | 'cancelada'>('all');
   const [historyDateFrom, setHistoryDateFrom] = useState('');
   const [historyDateTo, setHistoryDateTo] = useState('');
-  const [revealedPII, setRevealedPII] = useState<Record<string, DriverPrivatePII>>({});
+  const [revealedPII, setRevealedPII] = useState<Record<string, DriverPrivatePII>>(() =>
+    getCachedDriverPiiMap()
+  );
   const [revealingId, setRevealingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDeleteDriverId, setConfirmDeleteDriverId] = useState<string | null>(null);
   const [deletingDriverId, setDeletingDriverId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    const cached = getCachedDriverPiiMap();
+    if (Object.keys(cached).length > 0) {
+      setRevealedPII((prev) => ({ ...cached, ...prev }));
+    }
+  }, [drivers]);
 
   const selectedDriverHistoryTrips = useMemo(() => {
     if (!selectedDriverHistory) return [];
@@ -98,6 +109,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
     status: RecordStatus;
     notes: string;
     vehicles: DriverVehicle[];
+    piiLoaded: boolean;
   }>({
     name: '',
     phone: '',
@@ -106,6 +118,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
     status: 'ativo',
     notes: '',
     vehicles: [{ id: makeId('veh'), category: 'VAN', plate: '', model: '' }],
+    piiLoaded: true,
   });
 
   React.useEffect(() => {
@@ -169,6 +182,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
 
   const openCreate = () => {
     setErrorMsg(null);
+    setConfirmDeleteDriverId(null);
     setEditingDriver(null);
     setForm({
       name: '',
@@ -178,17 +192,21 @@ export const DriversView: React.FC<DriversViewProps> = ({
       status: 'ativo',
       notes: '',
       vehicles: [{ id: makeId('veh'), category: categories[0]?.code || 'VAN', plate: '', model: '' }],
+      piiLoaded: true,
     });
     setModalOpen(true);
   };
 
   const openEdit = async (driver: Driver) => {
     setErrorMsg(null);
+    setConfirmDeleteDriverId(null);
     setEditingDriver(driver);
-    let pii = revealedPII[driver.id];
-    if (!pii && isAdmin) {
+    let pii = revealedPII[driver.id] ?? getCachedDriverPiiMap()[driver.id];
+    if (!pii) {
       try {
-        const fetched = await revealDriverPII(user, authorizedUids, driver);
+        const fetched = isAdmin
+          ? await revealDriverPII(user, authorizedUids, driver)
+          : await fetchDriverPIIQuiet(driver);
         if (fetched) {
           pii = fetched;
           setRevealedPII((prev) => ({ ...prev, [driver.id]: fetched }));
@@ -214,6 +232,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
               model: '',
             },
           ],
+      piiLoaded: Boolean(pii),
     });
     setModalOpen(true);
   };
@@ -322,6 +341,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
         vehicles: form.vehicles,
         status: form.status,
         notes: form.notes,
+        preserveBlankPii: Boolean(editingDriver && !form.piiLoaded),
       });
       onNotify(
         editingDriver
@@ -339,6 +359,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
   const handleDeleteDriver = async (driver: Driver) => {
     if (!isAdmin) return;
     setDeletingDriverId(driver.id);
+    setErrorMsg(null);
     try {
       await deleteDriverWithPIIAdmin({ user, authorizedUids, driver });
       onNotify(`Cadastro do motorista ${driver.name} excluído.`);
@@ -351,7 +372,10 @@ export const DriversView: React.FC<DriversViewProps> = ({
         setSelectedDriverHistory(null);
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Erro ao excluir motorista.');
+      const msg = err instanceof Error ? err.message : 'Erro ao excluir motorista.';
+      setErrorMsg(msg);
+      onNotify(msg);
+      setConfirmDeleteDriverId(null);
     } finally {
       setDeletingDriverId(null);
     }
@@ -361,10 +385,10 @@ export const DriversView: React.FC<DriversViewProps> = ({
     if (!canEdit) return;
     setDeletingDriverId(driver.id);
     try {
-      let pii = revealedPII[driver.id];
+      let pii = revealedPII[driver.id] ?? getCachedDriverPiiMap()[driver.id];
       if (!pii) {
         try {
-          const fetched = await revealDriverPII(user, authorizedUids, driver);
+          const fetched = await fetchDriverPIIQuiet(driver);
           if (fetched) pii = fetched;
         } catch {
           // ignore if unavailable
@@ -381,6 +405,7 @@ export const DriversView: React.FC<DriversViewProps> = ({
         vehicles: driver.vehicles,
         status: 'inativo',
         notes: driver.notes,
+        preserveBlankPii: !pii,
       });
       onNotify(`Motorista ${driver.name} marcado como Inativo.`);
       setConfirmDeleteDriverId(null);
@@ -691,6 +716,12 @@ export const DriversView: React.FC<DriversViewProps> = ({
             {errorMsg && (
               <div className="mt-3 rounded-[12px] bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">
                 {errorMsg}
+              </div>
+            )}
+
+            {editingDriver && !form.piiLoaded && (
+              <div className="mt-3 rounded-[12px] border border-amber-300/60 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/35 dark:text-amber-200">
+                CPF, telefone e chave PIX protegidos não foram carregados neste navegador. Deixe esses campos em branco para preservar os dados originais na nuvem.
               </div>
             )}
 

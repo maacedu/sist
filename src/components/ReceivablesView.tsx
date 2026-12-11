@@ -69,6 +69,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
 
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [customClientName, setCustomClientName] = useState('');
+  const [clientNameManuallyEdited, setClientNameManuallyEdited] = useState(false);
   const [issueDate, setIssueDate] = useState(todayIso);
   const [dueDate, setDueDate] = useState(addDaysLocalIso(todayIso, 15));
   const [adjustments, setAdjustments] = useState(0);
@@ -152,12 +153,14 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
   }, [invoices, settings, invoiceNumber]);
 
   useEffect(() => {
-    if (selectedTrips.length === 0) return;
-    const named = selectedTrips.find((t) => t.clientName)?.clientName;
-    if (!customClientName) {
-      setCustomClientName(named || defaultClientLabel);
+    if (clientNameManuallyEdited) return;
+    if (selectedTrips.length === 0) {
+      setCustomClientName('');
+      return;
     }
-  }, [selectedTrips, customClientName, defaultClientLabel]);
+    const named = selectedTrips.find((t) => t.clientName)?.clientName;
+    setCustomClientName(named || defaultClientLabel);
+  }, [selectedTrips, clientNameManuallyEdited, defaultClientLabel]);
 
   const billingCalc = useMemo(() => {
     const freight = selectedTrips.reduce((s, t) => s + t.clientBilling, 0);
@@ -238,6 +241,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
       setAdjustments(0);
       setInvoiceNotes('');
       setCustomClientName('');
+      setClientNameManuallyEdited(false);
       setInvoiceNumber('');
       setTab('faturas');
     } catch (err) {
@@ -428,6 +432,9 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                   0
                 )
               )}. Se você já recebeu do cliente para liberar os motoristas, dê baixa em 1 clique.
+              {paidDriverPendingClientTrips.some((t) => !t.clientName && !t.clientId)
+                ? ` Viagens sem cliente vinculado serão baixadas como ${defaultClientLabel}.`
+                : ''}
             </p>
           </div>
           <button
@@ -463,7 +470,7 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
               tab === 'faturas' ? 'ios-segmented-active' : 'ios-segmented-idle'
             }`}
           >
-            Faturas Emitidas ({invoices.length})
+            Faturas Emitidas ({invoices.filter((inv) => inv.status !== 'cancelada').length})
           </button>
         </div>
       </div>
@@ -496,6 +503,8 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                   onChange={(e) => {
                     setClientFilter(e.target.value);
                     setSelectedTripIds(new Set());
+                    setCustomClientName('');
+                    setClientNameManuallyEdited(false);
                   }}
                   className="ios-input py-1.5 text-xs"
                 >
@@ -522,7 +531,11 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                   {selectedTripIds.size > 0 && (
                     <button
                       type="button"
-                      onClick={() => setSelectedTripIds(new Set())}
+                      onClick={() => {
+                        setSelectedTripIds(new Set());
+                        setCustomClientName('');
+                        setClientNameManuallyEdited(false);
+                      }}
                       className="text-[#636366] hover:underline dark:text-[#AEAEB2]"
                     >
                       Limpar
@@ -673,7 +686,11 @@ export const ReceivablesView: React.FC<ReceivablesViewProps> = ({
                     type="text"
                     required
                     value={customClientName}
-                    onChange={(e) => setCustomClientName(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCustomClientName(val);
+                      setClientNameManuallyEdited(val.trim().length > 0);
+                    }}
                     placeholder="Razão social / Nome do cliente"
                     className="ios-input mt-1 w-full py-2 text-xs"
                   />

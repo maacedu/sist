@@ -26,6 +26,7 @@ import {
   calculateTripFinancials,
   formatBRL,
   normalizeCategoryKey,
+  resolveDefaultAgentCommission,
   runMandatoryFinancialTests,
   type BonusCampaign,
   type OfficialPricingConfig,
@@ -1080,6 +1081,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
           });
         });
       } else {
+        const activeAgents = agents.filter((a) => a.status === 'ativo');
+        const defaultAgent = settings?.defaultAgentId
+          ? activeAgents.find((a) => a.id === settings.defaultAgentId) ?? null
+          : null;
+
         parsed.rows.forEach((row, idx) => {
           const tripDate = normalizeBrazilianDate(
             pickRowField(row, ['data', 'data_viagem', 'date']),
@@ -1091,6 +1097,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
             .toUpperCase()
             .replace(/[^A-Z0-9]/g, '');
           const clientRaw = pickRowField(row, ['cliente', 'client']);
+          const agentRaw = pickRowField(row, ['agenciador', 'agente', 'agent', 'nome_agenciador']);
+          const agentCommRaw = pickRowField(row, [
+            'comissao_agenciador',
+            'comissao',
+            'agent_commission',
+          ]);
           const km = Number(
             String(pickRowField(row, ['km', 'quilometragem', 'distancia'])).replace(',', '.')
           );
@@ -1128,7 +1140,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
               label: matchedDriver.name,
               detail: `${tripDate}`,
               status: 'error',
-              reason: 'KM inválido (deve ser entre 1 e 5000).',
+              reason: 'KM inválido (deve ser entre 0,1 e 5000).',
             });
             return;
           }
@@ -1148,6 +1160,42 @@ export const AdminView: React.FC<AdminViewProps> = ({
           const tollRule: TollReimbursementStatus =
             matchedClient?.defaultTollRule || settings?.defaultTollRule || 'reembolsavel_cliente';
 
+          const normalizedAgentInput = agentRaw.trim().toLowerCase();
+          const explicitlyNoAgent = ['nenhum', 'sem', 'não', 'nao', 'none', '-'].includes(
+            normalizedAgentInput
+          );
+          let matchedAgent = defaultAgent;
+          if (agentRaw.trim()) {
+            if (explicitlyNoAgent) {
+              matchedAgent = null;
+            } else {
+              matchedAgent =
+                activeAgents.find(
+                  (a) =>
+                    a.name.trim().toLowerCase() === normalizedAgentInput ||
+                    (normalizedAgentInput.length >= 3 &&
+                      a.name.trim().toLowerCase().includes(normalizedAgentInput))
+                ) ?? null;
+              if (!matchedAgent) {
+                preview.push({
+                  rowIndex: idx + 2,
+                  label: `${matchedDriver.name} (${vehicleCategory})`,
+                  detail: `${tripDate} · Agenciador: ${agentRaw}`,
+                  status: 'error',
+                  reason: `Agenciador "${agentRaw}" não encontrado ou inativo.`,
+                });
+                return;
+              }
+            }
+          }
+
+          const hasExplicitAgentComm = agentCommRaw.trim() !== '';
+          const agentCommissionAmount = matchedAgent
+            ? hasExplicitAgentComm
+              ? Math.max(0, parseBrazilianMoney(agentCommRaw))
+              : resolveDefaultAgentCommission(vehicleCategory, settings?.agentCommissionByCategory)
+            : 0;
+
           const calc = calculateTripFinancials({
             km,
             vehicleCategory,
@@ -1155,6 +1203,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
             clientId: matchedClient?.id,
             tolls: tollAmt > 0 ? [{ amount: tollAmt, reimbursementStatus: tollRule }] : [],
             companyExpenses,
+            agentCommissionAmount,
             pricingConfig,
             customOverride:
               customClient > 0 && customAgg > 0
@@ -1178,13 +1227,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
             label: `${matchedDriver.name} · ${vehicleCategory} (${km} km)`,
             detail: `${tripDate} · Fat. ${formatBRL(calc.clientBilling)} · Agreg. ${formatBRL(
               calc.aggregatePayment
-            )}${calc.driverBonusAmount > 0 ? ` (incl. bonif. ${formatBRL(calc.driverBonusAmount)})` : ''} · Lucro ${formatBRL(calc.netResult)}`,
+            )}${calc.driverBonusAmount > 0 ? ` (incl. bonif. ${formatBRL(calc.driverBonusAmount)})` : ''}${
+              matchedAgent && calc.agentCommissionAmount > 0
+                ? ` · Agenc. ${matchedAgent.name} (${formatBRL(calc.agentCommissionAmount)})`
+                : ''
+            } · Lucro ${formatBRL(calc.netResult)}`,
             status: 'ready',
             payload: {
               driver: matchedDriver,
               vehicleCategory,
               vehiclePlate,
               client: matchedClient,
+              clientName: !matchedClient && clientRaw.trim() ? clientRaw.trim() : undefined,
+              agent: matchedAgent,
+              agentCommissionAmount,
               km,
               tripDate,
               tolls:
@@ -1208,7 +1264,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 calc.customNegotiatedPricing && customClient > 0 && customAgg > 0
                   ? { clientBilling: customClient, aggregatePayment: customAgg }
                   : null,
-              notes: notes || (clientRaw && !matchedClient ? `Cliente planilha: ${clientRaw}` : ''),
+              notes: notes || '',
             },
           });
         });
@@ -1281,6 +1337,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
             vehicleCategory: p.vehicleCategory,
             vehiclePlate: p.vehiclePlate,
             client: p.client,
+            clientName: p.clientName,
+            agent: p.agent,
+            agentCommissionAmount: p.agentCommissionAmount,
             km: p.km,
             tripDate: p.tripDate,
             tolls: p.tolls,
@@ -2916,10 +2975,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     } else {
                       downloadCsvTemplate(
                         'modelo_importacao_viagens.csv',
-                        ['data', 'motorista', 'categoria', 'placa', 'cliente', 'km', 'pedagio', 'despesas', 'observacoes'],
+                        ['data', 'motorista', 'categoria', 'placa', 'cliente', 'km', 'pedagio', 'despesas', 'agenciador', 'observacoes'],
                         [
-                          ['05/12/2026', 'Carlos Pereira', 'VAN', 'ABC1D23', 'Distribuidora Alfa Ltda', '275', '38,90', '0', 'Rota Campinas'],
-                          ['05/12/2026', 'Marcos Souza', 'VUC', 'DEF4G56', '', '140', '0', '0', 'Entrega centro'],
+                          ['05/12/2026', 'Carlos Pereira', 'VAN', 'ABC1D23', 'Distribuidora Alfa Ltda', '275', '38,90', '0', '', 'Rota Campinas'],
+                          ['05/12/2026', 'Marcos Souza', 'VUC', 'DEF4G56', '', '140', '0', '0', 'nenhum', 'Entrega centro'],
                         ]
                       );
                     }

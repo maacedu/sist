@@ -260,7 +260,6 @@ export function calculateTripFinancials(params: {
   const canUseCustomOverride =
     Number.isFinite(km) &&
     km > 0 &&
-    isMissingFromTables &&
     Boolean(params.customOverride) &&
     Number.isFinite(overrideClient) &&
     Number.isFinite(overrideAgg) &&

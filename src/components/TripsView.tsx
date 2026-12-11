@@ -13,7 +13,17 @@ import {
   deleteTripWithTollsAdmin,
   updateTripFinancialsAndRecalcTolls,
 } from '../lib/dataService';
-import type { Agent, AppSessionUser, AppSettings, AuditLog, Client, Driver, Toll, Trip } from '../types';
+import type {
+  Agent,
+  AppSessionUser,
+  AppSettings,
+  AuditLog,
+  Client,
+  Driver,
+  Toll,
+  Trip,
+  VehicleCategory,
+} from '../types';
 
 interface TripsViewProps {
   user: AppSessionUser;
@@ -23,6 +33,7 @@ interface TripsViewProps {
   drivers: Driver[];
   agents?: Agent[];
   clients: Client[];
+  categories?: VehicleCategory[];
   auditLogs: AuditLog[];
   settings?: AppSettings | null;
   pricingConfig: OfficialPricingConfig;
@@ -61,6 +72,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
   drivers,
   agents = [],
   clients,
+  categories = [],
   auditLogs,
   settings,
   pricingConfig,
@@ -209,9 +221,20 @@ export const TripsView: React.FC<TripsViewProps> = ({
     return tolls.filter((t) => t.tripId === selectedTrip.id);
   }, [selectedTrip, tolls]);
 
+  const isTripFinanciallyLocked = (trip: Trip) =>
+    trip.paymentStatus === 'pago' ||
+    Boolean(trip.paymentId) ||
+    trip.clientBillingStatus === 'faturado' ||
+    trip.clientBillingStatus === 'recebido' ||
+    Boolean(trip.clientInvoiceId);
+
+  const editModalLocked = editingTrip ? isTripFinanciallyLocked(editingTrip) : false;
+
   const openEdit = (trip: Trip) => {
     setErrorMsg(null);
+    setConfirmRowDeleteId(null);
     setEditingTrip(trip);
+    const locked = isTripFinanciallyLocked(trip);
     const baseClient =
       typeof trip.pricingSnapshot?.clientBilling === 'number' &&
       trip.pricingSnapshot.clientBilling > 0
@@ -246,7 +269,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
       customAggregatePayment: baseAgg,
       receiptRef: trip.receiptRef || '',
       notes: trip.notes || '',
-      recalculateFromTable: true,
+      recalculateFromTable: !locked,
     });
   };
 
@@ -321,7 +344,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
     setErrorMsg(null);
     try {
       const customOverride =
-        editBaseCalc?.outOfRange && editForm.useCustomNegotiated
+        !editModalLocked && editForm.recalculateFromTable && editForm.useCustomNegotiated
           ? {
               clientBilling: Number(editForm.customClientBilling || 0),
               aggregatePayment: Number(editForm.customAggregatePayment || 0),
@@ -891,18 +914,24 @@ export const TripsView: React.FC<TripsViewProps> = ({
                               <CopyPlus className="h-3.5 w-3.5" />
                             </button>
                           )}
-                          {canEdit && (trip.paymentStatus !== 'pago' || isAdmin) && (
+                          {canEdit && trip.paymentStatus !== 'cancelada' && (trip.paymentStatus !== 'pago' || isAdmin) && (
                             <button
                               type="button"
                               onClick={() => openEdit(trip)}
                               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#007AFF] hover:bg-[#007AFF]/10 dark:text-[#0A84FF] dark:hover:bg-[#0A84FF]/20"
-                              title="Editar / Corrigir rota"
+                              title={
+                                isTripFinanciallyLocked(trip)
+                                  ? 'Editar referência/observações (financeiro bloqueado)'
+                                  : 'Editar / Corrigir rota'
+                              }
                             >
                               <Edit3 className="h-3.5 w-3.5" />
                               <span className="hidden xl:inline">Editar</span>
                             </button>
                           )}
                           {isAdmin &&
+                            !isTripFinanciallyLocked(trip) &&
+                            trip.agentCommissionStatus !== 'pago' &&
                             (confirmRowDeleteId === trip.id ? (
                               <span className="inline-flex items-center gap-1">
                                 <button
@@ -1263,7 +1292,9 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       Cancelar Viagem
                     </button>
                   )}
-                  {isAdmin && selectedTrip.paymentStatus !== 'pago' && (
+                  {isAdmin &&
+                    !isTripFinanciallyLocked(selectedTrip) &&
+                    selectedTrip.agentCommissionStatus !== 'pago' && (
                     <button
                       type="button"
                       onClick={() => setConfirmAction('delete')}
@@ -1312,6 +1343,12 @@ export const TripsView: React.FC<TripsViewProps> = ({
               </div>
             )}
 
+            {editModalLocked && (
+              <div className="mt-3 rounded-[12px] border border-amber-300/60 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/35 dark:text-amber-200">
+                Viagem já paga ao motorista e/ou faturada ao cliente. Estorne o pagamento ou a fatura antes de alterar valores, KM, motorista ou cliente; apenas <strong>Comprovante / Referência</strong> e <strong>Observações</strong> podem ser editados.
+              </div>
+            )}
+
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
@@ -1319,6 +1356,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </label>
                 <input
                   type="date"
+                  disabled={editModalLocked}
                   value={editForm.tripDate}
                   onChange={(e) => {
                     const nextDate = e.target.value;
@@ -1341,7 +1379,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                     });
                   }}
                   required
-                  className="ios-input mt-1 w-full py-2"
+                  className="ios-input mt-1 w-full py-2 disabled:opacity-60"
                 />
               </div>
               <div>
@@ -1349,6 +1387,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   Motorista
                 </label>
                 <select
+                  disabled={editModalLocked}
                   value={editForm.driverId}
                   onChange={(e) => {
                     const drv = drivers.find((d) => d.id === e.target.value);
@@ -1359,7 +1398,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       vehiclePlate: drv?.defaultPlate ?? f.vehiclePlate,
                     }));
                   }}
-                  className="ios-input mt-1 w-full py-2"
+                  className="ios-input mt-1 w-full py-2 disabled:opacity-60"
                 >
                   {!drivers.some((d) => d.id === editForm.driverId) && editingTrip && (
                     <option value={editingTrip.driverId}>{editingTrip.driverName}</option>
@@ -1375,8 +1414,8 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
                   Categoria Veículo
                 </label>
-                <input
-                  type="text"
+                <select
+                  disabled={editModalLocked}
                   value={editForm.vehicleCategory}
                   onChange={(e) => {
                     const nextCat = e.target.value.toUpperCase();
@@ -1390,8 +1429,33 @@ export const TripsView: React.FC<TripsViewProps> = ({
                     }));
                   }}
                   required
-                  className="ios-input mt-1 w-full py-2"
-                />
+                  className="ios-input mt-1 w-full py-2 disabled:opacity-60"
+                >
+                  {!categories.some(
+                    (c) => c.code.toUpperCase() === editForm.vehicleCategory.toUpperCase()
+                  ) &&
+                    editForm.vehicleCategory && (
+                      <option value={editForm.vehicleCategory}>{editForm.vehicleCategory}</option>
+                    )}
+                  {(categories.length > 0
+                    ? categories.filter(
+                        (c) =>
+                          c.active ||
+                          c.code.toUpperCase() === editForm.vehicleCategory.toUpperCase()
+                      )
+                    : [
+                        { code: 'VAN', label: 'VAN' },
+                        { code: 'HR', label: 'HR' },
+                        { code: 'VUC', label: 'VUC' },
+                        { code: 'MÉDIO 3/4', label: 'MÉDIO 3/4' },
+                      ]
+                  ).map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.code}
+                      {'label' in c && c.label && c.label !== c.code ? ` — ${c.label}` : ''}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
@@ -1399,12 +1463,13 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </label>
                 <input
                   type="text"
+                  disabled={editModalLocked}
                   value={editForm.vehiclePlate}
                   onChange={(e) =>
                     setEditForm((f) => ({ ...f, vehiclePlate: e.target.value.toUpperCase() }))
                   }
                   required
-                  className="ios-input mt-1 w-full py-2"
+                  className="ios-input mt-1 w-full py-2 disabled:opacity-60"
                 />
               </div>
               <div>
@@ -1413,12 +1478,14 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </label>
                 <input
                   type="number"
-                  min={1}
+                  disabled={editModalLocked}
+                  min={0.1}
                   max={5000}
+                  step="any"
                   value={editForm.km}
                   onChange={(e) => setEditForm((f) => ({ ...f, km: Number(e.target.value) }))}
                   required
-                  className="ios-input mt-1 w-full py-2 font-mono"
+                  className="ios-input mt-1 w-full py-2 font-mono disabled:opacity-60"
                 />
               </div>
               <div>
@@ -1427,6 +1494,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </label>
                 <input
                   type="number"
+                  disabled={editModalLocked}
                   min={0}
                   step="0.01"
                   value={editForm.driverExtraPayment}
@@ -1436,7 +1504,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       driverExtraPayment: Math.max(0, Number(e.target.value) || 0),
                     }))
                   }
-                  className="ios-input mt-1 w-full py-2 font-mono"
+                  className="ios-input mt-1 w-full py-2 font-mono disabled:opacity-60"
                 />
                 <p className="mt-0.5 text-[10px] text-[#636366] dark:text-[#AEAEB2]">
                   Soma no pagamento do agregado e abate do lucro
@@ -1448,6 +1516,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </label>
                 <input
                   type="number"
+                  disabled={editModalLocked}
                   min={0}
                   step="0.01"
                   value={editForm.companyExpenses}
@@ -1457,7 +1526,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       companyExpenses: Math.max(0, Number(e.target.value) || 0),
                     }))
                   }
-                  className="ios-input mt-1 w-full py-2 font-mono"
+                  className="ios-input mt-1 w-full py-2 font-mono disabled:opacity-60"
                 />
               </div>
               <div>
@@ -1466,6 +1535,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </label>
                 <input
                   type="number"
+                  disabled={editModalLocked}
                   min={0}
                   step="0.01"
                   value={editForm.clientBonusAmount}
@@ -1475,7 +1545,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       clientBonusAmount: Math.max(0, Number(e.target.value) || 0),
                     }))
                   }
-                  className="ios-input mt-1 w-full py-2 font-mono"
+                  className="ios-input mt-1 w-full py-2 font-mono disabled:opacity-60"
                 />
               </div>
               <div>
@@ -1484,6 +1554,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </label>
                 <input
                   type="number"
+                  disabled={editModalLocked}
                   min={0}
                   step="0.01"
                   value={editForm.driverBonusAmount}
@@ -1493,7 +1564,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       driverBonusAmount: Math.max(0, Number(e.target.value) || 0),
                     }))
                   }
-                  className="ios-input mt-1 w-full py-2 font-mono"
+                  className="ios-input mt-1 w-full py-2 font-mono disabled:opacity-60"
                 />
               </div>
               <div className="sm:col-span-2">
@@ -1501,6 +1572,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   Cliente
                 </label>
                 <select
+                  disabled={editModalLocked}
                   value={editForm.clientId}
                   onChange={(e) => {
                     const nextClientId = e.target.value;
@@ -1522,7 +1594,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       };
                     });
                   }}
-                  className="ios-input mt-1 w-full py-2"
+                  className="ios-input mt-1 w-full py-2 disabled:opacity-60"
                 >
                   <option value="">Não informado</option>
                   {clients.map((c) => (
@@ -1537,7 +1609,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   Agenciador
                 </label>
                 <select
-                  disabled={editingTrip?.agentCommissionStatus === 'pago'}
+                  disabled={editModalLocked || editingTrip?.agentCommissionStatus === 'pago'}
                   value={editForm.agentId}
                   onChange={(e) => {
                     const nextAgentId = e.target.value;
@@ -1574,7 +1646,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                   type="number"
                   min={0}
                   step="0.01"
-                  disabled={editingTrip?.agentCommissionStatus === 'pago'}
+                  disabled={editModalLocked || editingTrip?.agentCommissionStatus === 'pago'}
                   value={editForm.agentCommissionAmount}
                   onChange={(e) =>
                     setEditForm((f) => ({
@@ -1619,6 +1691,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 <button
                   type="button"
                   role="switch"
+                  disabled={editModalLocked}
                   aria-checked={editForm.recalculateFromTable}
                   onClick={() =>
                     setEditForm((f) => {
@@ -1640,7 +1713,7 @@ export const TripsView: React.FC<TripsViewProps> = ({
                       };
                     })
                   }
-                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
                     editForm.recalculateFromTable
                       ? 'bg-[#34C759] dark:bg-[#30D158]'
                       : 'bg-black/15 dark:bg-white/20'
@@ -1654,11 +1727,13 @@ export const TripsView: React.FC<TripsViewProps> = ({
                 </button>
               </div>
 
-              {editForm.recalculateFromTable && editBaseCalc?.outOfRange && (
+              {!editModalLocked && editForm.recalculateFromTable && (
                 <div className="space-y-3 rounded-[12px] border border-amber-300/60 bg-amber-50 p-3.5 sm:col-span-2 dark:border-amber-700/50 dark:bg-amber-950/35">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-amber-900 dark:text-amber-200">
-                      KM/Categoria fora das faixas — usar valor combinado
+                      {editBaseCalc?.outOfRange
+                        ? 'KM/Categoria fora das faixas — usar valor combinado'
+                        : 'Usar valor combinado manual (sobrescrever tabela)'}
                     </span>
                     <input
                       type="checkbox"
@@ -1786,7 +1861,10 @@ export const TripsView: React.FC<TripsViewProps> = ({
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
               <div>
-                {isAdmin && editingTrip && (
+                {isAdmin &&
+                  editingTrip &&
+                  !editModalLocked &&
+                  editingTrip.agentCommissionStatus !== 'pago' && (
                   confirmRowDeleteId === editingTrip.id ? (
                     <div className="inline-flex items-center gap-1.5">
                       <button
