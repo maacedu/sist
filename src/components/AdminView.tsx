@@ -158,6 +158,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   } | null>(null);
   const [pasteBackupOpen, setPasteBackupOpen] = useState(false);
   const [pasteBackupText, setPasteBackupText] = useState('');
+  const [exportedBackupJson, setExportedBackupJson] = useState<string | null>(null);
   const backupRestoreInputRef = useRef<HTMLInputElement | null>(null);
 
   // Bulk CSV/Excel Import
@@ -766,22 +767,69 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
-  const handleDownloadBackup = () => {
+  const handleDownloadBackup = async () => {
     const backup = buildFullWorkspaceBackupPayload();
     const jsonText = JSON.stringify(backup, null, 2);
-    const blob = new Blob([jsonText], { type: 'application/json' });
+    const filename = `elnathan_backup_${getLocalIsoDate()}.json`;
+
+    const win = window as Window & {
+      showSaveFilePicker?: (options?: {
+        suggestedName?: string;
+        types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+      }) => Promise<{
+        createWritable: () => Promise<{
+          write: (data: string) => Promise<void>;
+          close: () => Promise<void>;
+        }>;
+      }>;
+    };
+
+    if (window.self === window.top && typeof win.showSaveFilePicker === 'function') {
+      try {
+        const fileHandle = await win.showSaveFilePicker({
+          suggestedName: filename,
+          types: [
+            {
+              description: 'Arquivo de Backup JSON',
+              accept: { 'application/json': ['.json'] },
+            },
+          ],
+        });
+        const writable = await fileHandle.createWritable();
+        await writable.write(jsonText);
+        await writable.close();
+        const ts = recordBackupTimestamp();
+        setLastBackupAt(ts);
+        setExportedBackupJson(null);
+        onNotify('Backup salvo diretamente no seu computador!');
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        // Fallback to standard browser download below
+      }
+    }
+
+    const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `elnathan_backup_${getLocalIsoDate()}.json`;
+    a.download = filename;
+    a.rel = 'noopener';
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+
+    if (window.self !== window.top) {
+      setExportedBackupJson(jsonText);
+    }
+
     const ts = recordBackupTimestamp();
     setLastBackupAt(ts);
-    onNotify('Backup JSON completo gerado e baixado.');
+    onNotify('Backup JSON gerado para salvar no seu computador.');
   };
 
   const handleCopyBackupJson = async () => {
@@ -2436,13 +2484,244 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
           <div className="space-y-6">
             <div className="ios-card p-6">
+              <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                Backup no Computador (Arquivo JSON)
+              </h3>
+              <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                Salve e restaure todos os dados diretamente no seu computador (motoristas, agenciadores, clientes, viagens, pedágios, pagamentos e tabelas). Não precisa de nuvem nem internet.
+              </p>
+              <div className="mt-4 grid grid-cols-3 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]">
+                <div>
+                  <span>Viagens</span>
+                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                    {trips.length}
+                  </p>
+                </div>
+                <div>
+                  <span>Motoristas</span>
+                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                    {drivers.length}
+                  </p>
+                </div>
+                <div>
+                  <span>Pagamentos</span>
+                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
+                    {payments.length}
+                  </p>
+                </div>
+              </div>
+
+              {(() => {
+                const isOverdue =
+                  trips.length > 0 &&
+                  (!lastBackupAt ||
+                    Date.now() - Date.parse(lastBackupAt) > 7 * 24 * 60 * 60 * 1000);
+                return (
+                  <div
+                    className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 text-xs ${
+                      isOverdue
+                        ? 'border border-amber-300/60 bg-amber-50 text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200'
+                        : 'bg-[#F2F2F7] text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]'
+                    }`}
+                  >
+                    <span>
+                      Último Backup:{' '}
+                      <strong className="font-mono text-[#1D1D1F] dark:text-white">
+                        {lastBackupAt
+                          ? new Date(lastBackupAt).toLocaleString('pt-BR')
+                          : 'Nenhum realizado ainda'}
+                      </strong>
+                    </span>
+                    {isOverdue && (
+                      <span className="font-semibold">Recomendado salvar nova cópia no PC hoje</span>
+                    )}
+                  </div>
+                );
+              })()}
+
+              <input
+                ref={backupRestoreInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleSelectBackupFile}
+                className="hidden"
+              />
+
+              <div className="mt-5 flex flex-wrap items-center gap-3">
+                <button type="button" onClick={handleDownloadBackup} className="ios-btn-primary">
+                  <Download className="h-4 w-4" />
+                  Salvar Backup no Computador
+                </button>
+
+                <button type="button" onClick={handleCopyBackupJson} className="ios-btn-secondary">
+                  <Copy className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                  Copiar Backup JSON
+                </button>
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={restoreBusy}
+                    onClick={() => backupRestoreInputRef.current?.click()}
+                    className="ios-btn-secondary"
+                  >
+                    <Upload className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                    Restaurar do Computador
+                  </button>
+                )}
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={restoreBusy}
+                    onClick={() => setPasteBackupOpen((v) => !v)}
+                    className="ios-btn-secondary"
+                  >
+                    <Copy className="h-4 w-4 text-[#636366] dark:text-[#AEAEB2]" />
+                    Colar JSON
+                  </button>
+                )}
+
+                {isAdmin && !confirmResetWorkspace && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetWorkspace(true)}
+                    className="ios-btn-secondary text-[#D92D20] dark:text-[#FF453A]"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    Zerar Tudo (Novo Início)
+                  </button>
+                )}
+              </div>
+
+              {exportedBackupJson && (
+                <div className="mt-4 space-y-2 rounded-[14px] border border-[#007AFF]/25 bg-[#F2F2F7] p-4 text-xs dark:border-[#0A84FF]/30 dark:bg-[#2C2C2E]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold text-[#1D1D1F] dark:text-white">
+                      Se o navegador não iniciou o download na janela incorporada, copie o texto abaixo e salve em um arquivo .json no seu computador:
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setExportedBackupJson(null)}
+                      className="text-xs font-semibold text-[#636366] hover:text-[#1D1D1F] dark:text-[#AEAEB2] dark:hover:text-white"
+                    >
+                      Fechar
+                    </button>
+                  </div>
+                  <textarea
+                    readOnly
+                    rows={4}
+                    value={exportedBackupJson}
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="ios-input w-full font-mono text-[11px]"
+                  />
+                </div>
+              )}
+
+              {isAdmin && pasteBackupOpen && (
+                <div className="mt-4 space-y-2.5 rounded-[14px] bg-[#F2F2F7] p-4 text-xs dark:bg-[#2C2C2E]">
+                  <p className="font-semibold text-[#1D1D1F] dark:text-white">
+                    Cole aqui o texto copiado de "Copiar Backup JSON":
+                  </p>
+                  <textarea
+                    rows={4}
+                    value={pasteBackupText}
+                    onChange={(e) => setPasteBackupText(e.target.value)}
+                    placeholder='{"schemaVersion": 2, "drivers": [...], ...}'
+                    className="ios-input w-full font-mono text-[11px]"
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={!pasteBackupText.trim()}
+                      onClick={handleParsePastedBackup}
+                      className="ios-btn-primary py-2 text-xs"
+                    >
+                      Validar e Pré-visualizar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPasteBackupOpen(false);
+                        setPasteBackupText('');
+                      }}
+                      className="ios-btn-secondary py-2 text-xs"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isAdmin && restorePreview && (
+                <div className="mt-4 rounded-[14px] border border-[#007AFF]/30 bg-[#007AFF]/5 p-4 text-xs dark:border-[#0A84FF]/35 dark:bg-[#0A84FF]/10">
+                  <p className="font-bold text-[#1D1D1F] dark:text-white">
+                    Confirmar restauração de "{restorePreview.filename}"?
+                  </p>
+                  <p className="mt-1 text-[#636366] dark:text-[#AEAEB2]">
+                    Conteúdo identificado: <strong>{restorePreview.driversCount}</strong> motorista(s),{' '}
+                    <strong>{restorePreview.tripsCount}</strong> viagem(ns),{' '}
+                    <strong>{restorePreview.paymentsCount}</strong> pagamento(s) e{' '}
+                    <strong>{restorePreview.invoicesCount}</strong> fatura(s). Os dados atuais serão substituídos pelos do backup.
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={restoreBusy}
+                      onClick={handleConfirmRestoreBackup}
+                      className="ios-btn-primary py-2 text-xs"
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      {restoreBusy ? 'Restaurando...' : 'Sim, Restaurar Backup'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={restoreBusy}
+                      onClick={() => setRestorePreview(null)}
+                      className="ios-btn-secondary py-2 text-xs"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isAdmin && confirmResetWorkspace && (
+                <div className="mt-4 rounded-[14px] border border-red-300/70 bg-red-50 p-4 text-xs text-red-900 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-200">
+                  <p className="font-bold">Confirmar limpeza completa?</p>
+                  <p className="mt-1 leading-relaxed">
+                    Isso apaga motoristas, clientes, viagens, pedágios, pagamentos e faturas locais, mantendo suas tabelas de preço padrão e categorias de veículos.
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={resettingWorkspace}
+                      onClick={handleResetWorkspace}
+                      className="rounded-[10px] bg-[#D92D20] px-3.5 py-2 font-semibold text-white hover:bg-[#B42318] disabled:opacity-50"
+                    >
+                      {resettingWorkspace ? 'Zerando...' : 'Sim, Zerar Agora'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resettingWorkspace}
+                      onClick={() => setConfirmResetWorkspace(false)}
+                      className="ios-btn-secondary py-2 text-xs"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="ios-card p-6">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
-                    Sincronização em Nuvem (Firebase)
+                    Sincronização em Nuvem (Firebase · Opcional)
                   </h3>
                   <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
-                    Mantém viagens, motoristas, pedágios e acertos sincronizados entre dispositivos em tempo real.
+                    Opcional: sincroniza viagens, motoristas, pedágios e acertos entre dispositivos em tempo real.
                   </p>
                 </div>
                 <span
@@ -2544,213 +2823,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   </button>
                 )}
               </div>
-            </div>
-
-            <div className="ios-card p-6">
-              <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
-                Backup e Restauração de Dados
-              </h3>
-              <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
-                Exporte ou restaure uma cópia integral de motoristas (inclusive dados privados), agenciadores, clientes, viagens, pedágios, pagamentos e tabelas oficiais em JSON.
-              </p>
-              <div className="mt-4 grid grid-cols-3 gap-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]">
-                <div>
-                  <span>Viagens</span>
-                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
-                    {trips.length}
-                  </p>
-                </div>
-                <div>
-                  <span>Motoristas</span>
-                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
-                    {drivers.length}
-                  </p>
-                </div>
-                <div>
-                  <span>Pagamentos</span>
-                  <p className="mt-0.5 font-mono text-sm font-bold text-[#1D1D1F] dark:text-white">
-                    {payments.length}
-                  </p>
-                </div>
-              </div>
-
-              {(() => {
-                const isOverdue =
-                  trips.length > 0 &&
-                  (!lastBackupAt ||
-                    Date.now() - Date.parse(lastBackupAt) > 7 * 24 * 60 * 60 * 1000);
-                return (
-                  <div
-                    className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 text-xs ${
-                      isOverdue
-                        ? 'border border-amber-300/60 bg-amber-50 text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200'
-                        : 'bg-[#F2F2F7] text-[#636366] dark:bg-[#2C2C2E] dark:text-[#AEAEB2]'
-                    }`}
-                  >
-                    <span>
-                      Último Backup JSON:{' '}
-                      <strong className="font-mono text-[#1D1D1F] dark:text-white">
-                        {lastBackupAt
-                          ? new Date(lastBackupAt).toLocaleString('pt-BR')
-                          : 'Nenhum realizado ainda'}
-                      </strong>
-                    </span>
-                    {isOverdue && (
-                      <span className="font-semibold">Recomendado baixar nova cópia hoje</span>
-                    )}
-                  </div>
-                );
-              })()}
-
-              <input
-                ref={backupRestoreInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={handleSelectBackupFile}
-                className="hidden"
-              />
-
-              <div className="mt-5 flex flex-wrap items-center gap-3">
-                <button type="button" onClick={handleDownloadBackup} className="ios-btn-primary">
-                  <Download className="h-4 w-4" />
-                  Baixar Backup JSON
-                </button>
-
-                <button type="button" onClick={handleCopyBackupJson} className="ios-btn-secondary">
-                  <Copy className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
-                  Copiar Backup JSON
-                </button>
-
-                {isAdmin && (
-                  <button
-                    type="button"
-                    disabled={restoreBusy}
-                    onClick={() => backupRestoreInputRef.current?.click()}
-                    className="ios-btn-secondary"
-                  >
-                    <Upload className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
-                    Restaurar Backup JSON
-                  </button>
-                )}
-
-                {isAdmin && (
-                  <button
-                    type="button"
-                    disabled={restoreBusy}
-                    onClick={() => setPasteBackupOpen((v) => !v)}
-                    className="ios-btn-secondary"
-                  >
-                    <Copy className="h-4 w-4 text-[#636366] dark:text-[#AEAEB2]" />
-                    Colar JSON
-                  </button>
-                )}
-
-                {isAdmin && !confirmResetWorkspace && (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmResetWorkspace(true)}
-                    className="ios-btn-secondary text-[#D92D20] dark:text-[#FF453A]"
-                  >
-                    <RotateCcw className="h-4 w-4" />
-                    Zerar Tudo (Novo Início)
-                  </button>
-                )}
-              </div>
-
-              {isAdmin && pasteBackupOpen && (
-                <div className="mt-4 space-y-2.5 rounded-[14px] bg-[#F2F2F7] p-4 text-xs dark:bg-[#2C2C2E]">
-                  <p className="font-semibold text-[#1D1D1F] dark:text-white">
-                    Cole aqui o texto copiado de "Copiar Backup JSON":
-                  </p>
-                  <textarea
-                    rows={4}
-                    value={pasteBackupText}
-                    onChange={(e) => setPasteBackupText(e.target.value)}
-                    placeholder='{"schemaVersion": 2, "drivers": [...], ...}'
-                    className="ios-input w-full font-mono text-[11px]"
-                  />
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={!pasteBackupText.trim()}
-                      onClick={handleParsePastedBackup}
-                      className="ios-btn-primary py-2 text-xs"
-                    >
-                      Validar e Pré-visualizar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPasteBackupOpen(false);
-                        setPasteBackupText('');
-                      }}
-                      className="ios-btn-secondary py-2 text-xs"
-                    >
-                      Cancelar
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {isAdmin && restorePreview && (
-                <div className="mt-4 rounded-[14px] border border-[#007AFF]/30 bg-[#007AFF]/5 p-4 text-xs dark:border-[#0A84FF]/35 dark:bg-[#0A84FF]/10">
-                  <p className="font-bold text-[#1D1D1F] dark:text-white">
-                    Confirmar restauração de "{restorePreview.filename}"?
-                  </p>
-                  <p className="mt-1 text-[#636366] dark:text-[#AEAEB2]">
-                    Conteúdo identificado: <strong>{restorePreview.driversCount}</strong> motorista(s),{' '}
-                    <strong>{restorePreview.tripsCount}</strong> viagem(ns),{' '}
-                    <strong>{restorePreview.paymentsCount}</strong> pagamento(s) e{' '}
-                    <strong>{restorePreview.invoicesCount}</strong> fatura(s). Os dados atuais serão substituídos pelos do backup.
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={restoreBusy}
-                      onClick={handleConfirmRestoreBackup}
-                      className="ios-btn-primary py-2 text-xs"
-                    >
-                      <CheckCircle2 className="h-4 w-4" />
-                      {restoreBusy ? 'Restaurando...' : 'Sim, Restaurar Backup'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={restoreBusy}
-                      onClick={() => setRestorePreview(null)}
-                      className="ios-btn-secondary py-2 text-xs"
-                    >
-                      Cancelar
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {isAdmin && confirmResetWorkspace && (
-                <div className="mt-4 rounded-[14px] border border-red-300/70 bg-red-50 p-4 text-xs text-red-900 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-200">
-                  <p className="font-bold">Confirmar limpeza completa?</p>
-                  <p className="mt-1 leading-relaxed">
-                    Isso apaga motoristas, clientes, viagens, pedágios, pagamentos e faturas locais, mantendo suas tabelas de preço padrão e categorias de veículos.
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={resettingWorkspace}
-                      onClick={handleResetWorkspace}
-                      className="rounded-[10px] bg-[#D92D20] px-3.5 py-2 font-semibold text-white hover:bg-[#B42318] disabled:opacity-50"
-                    >
-                      {resettingWorkspace ? 'Zerando...' : 'Sim, Zerar Agora'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={resettingWorkspace}
-                      onClick={() => setConfirmResetWorkspace(false)}
-                      className="ios-btn-secondary py-2 text-xs"
-                    >
-                      Cancelar
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
           </div>
         </div>
