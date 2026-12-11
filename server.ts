@@ -11,91 +11,9 @@ import { GoogleGenAI, Type } from '@google/genai';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PIN_STATE_DIR = path.resolve(__dirname, '.data');
-const PIN_STATE_FILE = path.join(PIN_STATE_DIR, 'pin-auth.json');
-
-interface ClaimedPinRecord {
-  salt: string;
-  hash: string;
-}
-
-interface PersistedAuthState {
-  claimedPinRecord: ClaimedPinRecord | null;
-  sessionSecret?: string;
-}
-
-function loadPersistedAuthState(): PersistedAuthState {
-  try {
-    if (fs.existsSync(PIN_STATE_FILE)) {
-      const raw = fs.readFileSync(PIN_STATE_FILE, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedAuthState>;
-      const validPin =
-        parsed.claimedPinRecord &&
-        typeof parsed.claimedPinRecord.salt === 'string' &&
-        typeof parsed.claimedPinRecord.hash === 'string'
-          ? parsed.claimedPinRecord
-          : null;
-      const validSecret =
-        typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32
-          ? parsed.sessionSecret
-          : undefined;
-      return { claimedPinRecord: validPin, sessionSecret: validSecret };
-    }
-  } catch {
-    // Fallback gracefully to in-memory state
-  }
-  return { claimedPinRecord: null };
-}
-
-function savePersistedAuthState(state: PersistedAuthState): void {
-  try {
-    fs.mkdirSync(PIN_STATE_DIR, { recursive: true });
-    const tmpFile = `${PIN_STATE_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpFile, PIN_STATE_FILE);
-  } catch {
-    // Keep functional in RAM if disk is read-only
-  }
-}
-
-const initialPersistedAuth = loadPersistedAuthState();
-const fallbackSecret =
-  initialPersistedAuth.sessionSecret || crypto.randomBytes(32).toString('hex');
-if (!initialPersistedAuth.sessionSecret && !(process.env.SESSION_SECRET || '').trim()) {
-  savePersistedAuthState({
-    claimedPinRecord: initialPersistedAuth.claimedPinRecord,
-    sessionSecret: fallbackSecret,
-  });
-}
-
-// Server-side session signing secret (persisted fallback if SESSION_SECRET is unset)
-const SESSION_SIGNING_SECRET = (process.env.SESSION_SECRET || '').trim() || fallbackSecret;
+// Automatic server-side session signing key (no manual SESSION_SECRET configuration required)
+const SESSION_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
-
-let claimedPinRecord: ClaimedPinRecord | null = initialPersistedAuth.claimedPinRecord;
-
-function getConfiguredEnvPin(): string {
-  return (process.env.APP_ACCESS_PIN || '').trim();
-}
-
-function hashPinWithScrypt(pin: string): ClaimedPinRecord {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(pin, salt, 64).toString('hex');
-  return { salt, hash };
-}
-
-function verifyPinWithScrypt(pin: string, record: ClaimedPinRecord): boolean {
-  const derived = crypto.scryptSync(pin, record.salt, 64);
-  const stored = Buffer.from(record.hash, 'hex');
-  if (derived.length !== stored.length) return false;
-  return crypto.timingSafeEqual(derived, stored);
-}
-
-function verifyPinAgainstEnv(inputPin: string, envPin: string): boolean {
-  const a = crypto.createHash('sha256').update(inputPin, 'utf8').digest();
-  const b = crypto.createHash('sha256').update(envPin, 'utf8').digest();
-  return crypto.timingSafeEqual(a, b);
-}
 
 function signSessionToken(uid: string): string {
   const nowSec = Math.floor(Date.now() / 1000);
@@ -321,46 +239,22 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
 const smallJsonParser = express.json({ limit: '1mb' });
 const mediaJsonParser = express.json({ limit: '12mb' });
 
-const authRateBuckets = new Map<string, number[]>();
-const AUTH_RATE_WINDOW_MS = 5 * 60_000;
-const AUTH_RATE_MAX_ATTEMPTS = 15;
-
-const getAuthRateKey = (req: Request): string => req.ip || 'unknown';
-
-const pinAuthRateLimit = (req: Request, res: Response, next: NextFunction) => {
-  const key = getAuthRateKey(req);
-  const now = Date.now();
-  const cutoff = now - AUTH_RATE_WINDOW_MS;
-  const recent = (authRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
-  if (recent.length >= AUTH_RATE_MAX_ATTEMPTS) {
-    res.status(429).json({
-      error: 'Muitas tentativas incorretas de PIN. Aguarde alguns minutos e tente novamente.',
-    });
-    return;
+function isSameOriginDirectRequest(req: Request): boolean {
+  const secFetchSite = (req.get('sec-fetch-site') || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
+  const originHeader = (req.get('origin') || '').trim();
+  if (!originHeader) return true;
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    const requestHost = (req.get('x-forwarded-host') || req.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(requestHost) && originHost === requestHost;
+  } catch {
+    return false;
   }
-  authRateBuckets.set(key, recent);
-  next();
-};
-
-const recordFailedPinAttempt = (req: Request) => {
-  const key = getAuthRateKey(req);
-  const now = Date.now();
-  const cutoff = now - AUTH_RATE_WINDOW_MS;
-  const recent = (authRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
-  recent.push(now);
-  authRateBuckets.set(key, recent);
-  if (authRateBuckets.size > 500) {
-    for (const [bucketKey, timestamps] of authRateBuckets.entries()) {
-      const active = timestamps.filter((ts) => ts > cutoff);
-      if (active.length === 0) authRateBuckets.delete(bucketKey);
-      else authRateBuckets.set(bucketKey, active);
-    }
-  }
-};
-
-const clearPinAttempts = (req: Request) => {
-  authRateBuckets.delete(getAuthRateKey(req));
-};
+}
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -369,72 +263,24 @@ app.get('/api/health', (_req: Request, res: Response) => {
     service: 'el-nathan-inteligente',
     uptimeSec: Math.round(process.uptime()),
     aiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
-    pinConfigured: Boolean(getConfiguredEnvPin() || claimedPinRecord),
+    directAccess: true,
   });
 });
 
 app.get('/api/auth/status', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({
-    pinConfigured: Boolean(getConfiguredEnvPin() || claimedPinRecord),
+    pinConfigured: false,
+    directAccess: true,
   });
 });
 
-app.post('/api/auth/claim-pin', smallJsonParser, pinAuthRateLimit, (req: Request, res: Response) => {
+app.post('/api/auth/direct-session', (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
-  if (getConfiguredEnvPin() || claimedPinRecord) {
-    res.status(409).json({
-      error: 'O PIN de acesso já está definido. Digite o PIN para entrar.',
-    });
+  if (!isSameOriginDirectRequest(req)) {
+    res.status(403).json({ error: 'Origem não autorizada.' });
     return;
   }
-  const { pin } = (req.body || {}) as { pin?: unknown };
-  const cleanPin = typeof pin === 'string' ? pin.trim() : '';
-  if (cleanPin.length < 4 || cleanPin.length > 32) {
-    recordFailedPinAttempt(req);
-    res.status(400).json({ error: 'Informe um PIN entre 4 e 32 caracteres.' });
-    return;
-  }
-
-  claimedPinRecord = hashPinWithScrypt(cleanPin);
-  savePersistedAuthState({
-    claimedPinRecord,
-    sessionSecret: fallbackSecret,
-  });
-  clearPinAttempts(req);
-  const token = signSessionToken('elnathan_admin');
-  res.json({ token, expiresIn: SESSION_TTL_SECONDS });
-});
-
-app.post('/api/auth/login-pin', smallJsonParser, pinAuthRateLimit, (req: Request, res: Response) => {
-  res.setHeader('Cache-Control', 'no-store');
-  const { pin } = (req.body || {}) as { pin?: unknown };
-  const cleanPin = typeof pin === 'string' ? pin.trim() : '';
-  if (!cleanPin) {
-    res.status(400).json({ error: 'Digite seu PIN para entrar.' });
-    return;
-  }
-
-  const envPin = getConfiguredEnvPin();
-  let valid = false;
-  if (envPin) {
-    valid = verifyPinAgainstEnv(cleanPin, envPin);
-  } else if (claimedPinRecord) {
-    valid = verifyPinWithScrypt(cleanPin, claimedPinRecord);
-  } else {
-    res.status(409).json({
-      error: 'Nenhum PIN configurado ainda. Recarregue a página para definir seu PIN.',
-    });
-    return;
-  }
-
-  if (!valid) {
-    recordFailedPinAttempt(req);
-    res.status(401).json({ error: 'PIN incorreto. Verifique e tente novamente.' });
-    return;
-  }
-
-  clearPinAttempts(req);
   const token = signSessionToken('elnathan_admin');
   res.json({ token, expiresIn: SESSION_TTL_SECONDS });
 });

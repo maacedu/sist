@@ -12,13 +12,7 @@ import {
   Cloud,
   CloudOff,
   CreditCard,
-  Delete,
-  Eye,
-  EyeOff,
   FileSpreadsheet,
-  KeyRound,
-  Lock,
-  LogOut,
   Menu,
   Moon,
   PlusCircle,
@@ -34,7 +28,6 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_BONUS_CAMPAIGNS,
-  formatBRL,
   OFFICIAL_PRICING_CONFIG,
   type OfficialPricingConfig,
 } from './lib/pricing';
@@ -47,11 +40,6 @@ import {
   subscribeCloudSyncStatus,
   subscribeWorkspace,
 } from './lib/dataService';
-import {
-  hasLocalPinConfigured,
-  registerLocalPin,
-  verifyLocalPin,
-} from './lib/localPinAuth';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { AIAssistantView } from './components/AIAssistantView';
@@ -137,14 +125,7 @@ function getUserInitials(name?: string | null): string {
 }
 
 function MainApp() {
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
-  const [authMode, setAuthMode] = useState<'server' | 'local'>('server');
-  const [pinStatusLoading, setPinStatusLoading] = useState(true);
-  const [pinConfigured, setPinConfigured] = useState(true);
-  const [pinInput, setPinInput] = useState('');
-  const [showPin, setShowPin] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [sessionToken, setSessionToken] = useState<string>('local_session');
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [baseAuthorizedUids, setBaseAuthorizedUids] = useState<string[]>([]);
@@ -207,18 +188,15 @@ function MainApp() {
     isAnonymous: false,
   });
 
-  const user: AppSessionUser | null = useMemo(
-    () =>
-      sessionToken
-        ? {
-            uid: 'elnathan_admin',
-            email: '',
-            displayName: 'El Nathan Transportes',
-            phoneNumber: null,
-            isAnonymous: false,
-            getIdToken: async () => sessionToken,
-          }
-        : null,
+  const user: AppSessionUser = useMemo(
+    () => ({
+      uid: 'elnathan_admin',
+      email: '',
+      displayName: 'El Nathan Transportes',
+      phoneNumber: null,
+      isAnonymous: false,
+      getIdToken: async () => sessionToken,
+    }),
     [sessionToken]
   );
 
@@ -252,39 +230,22 @@ function MainApp() {
     const timer = window.setTimeout(() => controller.abort(), 3000);
     (async () => {
       try {
-        const res = await fetch('/api/auth/status', {
+        const res = await fetch('/api/auth/direct-session', {
+          method: 'POST',
           cache: 'no-store',
           signal: controller.signal,
         });
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         if (res.ok && contentType.includes('application/json')) {
-          const text = await res.text();
-          const data = text
-            ? (JSON.parse(text) as { pinConfigured?: boolean; statelessFallback?: boolean })
-            : {};
-          if (!cancelled) {
-            if (data.statelessFallback) {
-              setAuthMode('local');
-              setPinConfigured(hasLocalPinConfigured());
-            } else if (typeof data.pinConfigured === 'boolean') {
-              setAuthMode('server');
-              setPinConfigured(data.pinConfigured);
-            }
+          const data = (await res.json()) as { token?: string };
+          if (!cancelled && typeof data.token === 'string' && data.token) {
+            setSessionToken(data.token);
           }
-        } else if (!cancelled) {
-          setAuthMode('local');
-          setPinConfigured(hasLocalPinConfigured());
         }
       } catch {
-        if (!cancelled) {
-          setAuthMode('local');
-          setPinConfigured(hasLocalPinConfigured());
-        }
+        // Keep local_session fallback when running without an active backend
       } finally {
         window.clearTimeout(timer);
-        if (!cancelled) {
-          setPinStatusLoading(false);
-        }
       }
     })();
     return () => {
@@ -339,144 +300,6 @@ function MainApp() {
     setTimeout(() => {
       setToastMsg((cur) => (cur === msg ? null : cur));
     }, 4500);
-  };
-
-  const completeLocalPinAuth = async (cleanPin: string) => {
-    setAuthMode('local');
-    if (hasLocalPinConfigured()) {
-      const valid = await verifyLocalPin(cleanPin);
-      if (!valid) {
-        setAuthError('PIN incorreto. Verifique e tente novamente.');
-        return;
-      }
-    } else {
-      await registerLocalPin(cleanPin);
-    }
-    setPinConfigured(true);
-    setPinInput('');
-    setSessionToken('local_session');
-  };
-
-  const handlePinSubmit = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    setAuthError(null);
-    const cleanPin = pinInput.trim();
-    if (cleanPin.length < 4) {
-      setAuthError('Digite o PIN de acesso (mínimo 4 dígitos).');
-      return;
-    }
-
-    setAuthBusy(true);
-    try {
-      if (authMode === 'local') {
-        await completeLocalPinAuth(cleanPin);
-        return;
-      }
-
-      const postPin = (url: string) =>
-        fetch(url, {
-          method: 'POST',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin: cleanPin }),
-        });
-
-      const endpoint = pinConfigured ? '/api/auth/login-pin' : '/api/auth/claim-pin';
-      let res = await postPin(endpoint);
-
-      // Handle case where PIN state changed between status check and submit
-      if (res.status === 409 && !pinConfigured) {
-        setPinConfigured(true);
-        res = await postPin('/api/auth/login-pin');
-      } else if (res.status === 409 && pinConfigured) {
-        setPinConfigured(false);
-        res = await postPin('/api/auth/claim-pin');
-      }
-
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      const rawText = await res.text();
-      let data: { token?: string; error?: string; statelessFallback?: boolean } = {};
-      if (contentType.includes('application/json') && rawText) {
-        try {
-          data = JSON.parse(rawText) as {
-            token?: string;
-            error?: string;
-            statelessFallback?: boolean;
-          };
-        } catch {
-          data = {};
-        }
-      }
-
-      const noApiBackend =
-        res.status === 404 ||
-        res.status === 405 ||
-        res.status === 501 ||
-        !contentType.includes('application/json') ||
-        Boolean(data.statelessFallback);
-
-      if (noApiBackend) {
-        await completeLocalPinAuth(cleanPin);
-        return;
-      }
-
-      if (!res.ok || !data.token) {
-        setAuthError(data.error || `Não foi possível entrar (status ${res.status}). Tente novamente.`);
-        return;
-      }
-
-      setPinConfigured(true);
-      setPinInput('');
-      setSessionToken(data.token);
-    } catch (err) {
-      if (authMode === 'local') {
-        setAuthError(
-          err instanceof Error ? err.message : 'Não foi possível validar o PIN localmente.'
-        );
-        return;
-      }
-      // If server endpoint is unreachable (e.g. static host/offline), check /api/health before falling back
-      let serverReachable = false;
-      try {
-        const healthRes = await fetch('/api/health', { cache: 'no-store' });
-        const ct = (healthRes.headers.get('content-type') || '').toLowerCase();
-        serverReachable = healthRes.ok && ct.includes('application/json');
-      } catch {
-        serverReachable = false;
-      }
-      if (!serverReachable) {
-        try {
-          await completeLocalPinAuth(cleanPin);
-          return;
-        } catch (localErr) {
-          setAuthError(
-            localErr instanceof Error ? localErr.message : 'Não foi possível validar o PIN agora.'
-          );
-          return;
-        }
-      }
-      setAuthError('Erro de conexão com o servidor. Tente novamente.');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleLockSession = () => {
-    stopFirestoreSync();
-    setSessionToken(null);
-    setProfile(null);
-    setPinInput('');
-    setAuthError(null);
-  };
-
-  const handleKeypadPress = (digit: string) => {
-    setAuthError(null);
-    setPinInput((prev) => (prev.length >= 32 ? prev : `${prev}${digit}`));
-  };
-
-  const handleKeypadBackspace = () => {
-    setAuthError(null);
-    setPinInput((prev) => prev.slice(0, -1));
   };
 
   const activePricingDoc = useMemo(
@@ -572,255 +395,7 @@ function MainApp() {
     [trips]
   );
 
-  if (pinStatusLoading) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F2F2F7] dark:bg-black">
-        <div className="text-center">
-          <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-black/15 border-t-[#007AFF] dark:border-white/15 dark:border-t-[#0A84FF]" />
-          <p className="mt-3 text-sm font-medium text-[#636366] dark:text-[#AEAEB2]">
-            Carregando EL NATHAN INTELIGENTE...
-          </p>
-        </div>
-      </div>
-    );
-  }
 
-  if (!user) {
-    return (
-      <div className="flex min-h-screen flex-col justify-between p-5 sm:p-8">
-        <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-[11px] bg-[#007AFF] text-white shadow-[0_6px_16px_-4px_rgba(0,122,255,0.55)] dark:bg-[#0A84FF]">
-              <Truck className="h-4.5 w-4.5" />
-            </div>
-            <div className="leading-tight">
-              <span className="block font-display text-base font-bold tracking-tight text-[#1D1D1F] dark:text-white whitespace-nowrap">
-                EL NATHAN INTELIGENTE
-              </span>
-              <span className="hidden text-[11px] font-medium text-[#636366] sm:block dark:text-[#AEAEB2]">
-                El Nathan Transportes
-              </span>
-            </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton />
-            <button
-              type="button"
-              onClick={() => setDarkMode((d) => !d)}
-              className="flex h-9 w-9 items-center justify-center rounded-full border border-black/[0.08] bg-white text-[#1D1D1F] shadow-xs transition-colors hover:bg-[#E5E5EA] dark:border-white/[0.12] dark:bg-[#1C1C1E] dark:text-white dark:hover:bg-[#2C2C2E]"
-              aria-label="Alternar tema"
-            >
-              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </button>
-          </div>
-        </header>
-
-        <main className="mx-auto my-6 grid w-full max-w-6xl grid-cols-1 items-stretch gap-6 lg:my-10 lg:grid-cols-12">
-          <div className="ios-card hidden flex-col justify-between p-7 sm:p-9 lg:col-span-7 lg:flex">
-            <div>
-              <p className="text-xs font-semibold tracking-wide text-[#007AFF] dark:text-[#0A84FF]">
-                Sistema Operacional e Financeiro · Gestão de Agregados
-              </p>
-              <h1 className="mt-3 font-display text-3xl font-bold leading-[1.12] tracking-tight text-[#1D1D1F] dark:text-white sm:text-[40px] [text-wrap:balance]">
-                Controle de rotas, agregados e lucro em segundos.
-              </h1>
-              <p className="mt-3.5 max-w-xl text-[15px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
-                Lance viagens manualmente ou importe romaneios com cruzamento automático entre a tabela oficial de faturamento dos clientes e a tabela de pagamento dos motoristas agregados.
-              </p>
-
-              <div className="mt-7 grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="rounded-[14px] bg-[#F2F2F7]/85 p-3.5 dark:bg-[#2C2C2E]/80">
-                  <p className="text-xs font-bold text-[#1D1D1F] dark:text-white">
-                    Lançamento &amp; Conferência
-                  </p>
-                  <p className="mt-1 text-[11px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
-                    Cadastro manual rápido, leitura de romaneios, consultor financeiro e auditoria DHL.
-                  </p>
-                </div>
-                <div className="rounded-[14px] bg-[#F2F2F7]/85 p-3.5 dark:bg-[#2C2C2E]/80">
-                  <p className="text-xs font-bold text-[#1D1D1F] dark:text-white">
-                    Pedágios por Foto/Tag
-                  </p>
-                  <p className="mt-1 text-[11px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
-                    Leitura de extratos CSV/Excel e recibos com vínculo à viagem.
-                  </p>
-                </div>
-                <div className="rounded-[14px] bg-[#F2F2F7]/85 p-3.5 dark:bg-[#2C2C2E]/80">
-                  <p className="text-xs font-bold text-[#1D1D1F] dark:text-white">
-                    Acertos e Faturas
-                  </p>
-                  <p className="mt-1 text-[11px] leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
-                    Repasse semanal de agregados e cobrança de clientes em PDF/WhatsApp.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <div className="fintech-blue-card mt-7 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-white/85">
-                  Cruzamento Oficial em Tempo Real (VAN · 275 km)
-                </p>
-                <span className="font-mono text-[11px] font-medium text-white/75">
-                  Faixa 251–300 km
-                </span>
-              </div>
-              <div className="mt-3.5 grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div>
-                  <span className="text-[11px] font-medium text-white/75">
-                    Faturamento Cliente
-                  </span>
-                  <p className="mt-1 font-mono text-lg font-bold text-white">
-                    {formatBRL(521)}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[11px] font-medium text-white/75">
-                    Pagamento Agregado
-                  </span>
-                  <p className="mt-1 font-mono text-lg font-bold text-white">
-                    {formatBRL(471)}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[11px] font-medium text-white/75">
-                    Lucro Bruto
-                  </span>
-                  <p className="mt-1 font-mono text-lg font-bold text-[#86EFAC]">
-                    + {formatBRL(50)}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="ios-card flex flex-col justify-between p-7 sm:p-9 lg:col-span-5">
-            <div>
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex h-12 w-12 items-center justify-center rounded-[15px] bg-[#007AFF] text-white shadow-[0_10px_24px_-6px_rgba(0,122,255,0.65)] dark:bg-[#0A84FF]">
-                  <KeyRound className="h-5.5 w-5.5" />
-                </div>
-                <span className="text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]">
-                  {pinConfigured ? 'Acesso por PIN' : 'Ativação do PIN'}
-                </span>
-              </div>
-
-              <h1 className="mt-5 font-display text-2xl font-bold tracking-tight text-[#1D1D1F] dark:text-white">
-                {pinConfigured ? 'Entrar com PIN' : 'Definir e Entrar com PIN'}
-              </h1>
-              <p className="mt-1.5 text-sm leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
-                {pinConfigured
-                  ? 'Digite seu PIN de acesso para abrir o sistema.'
-                  : 'Primeiro acesso: digite seu PIN desejado para ativar e entrar imediatamente.'}
-              </p>
-
-              {authError && (
-                <div className="mt-4 rounded-[12px] border border-red-200 bg-red-50 p-3 text-xs leading-relaxed text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
-                  {authError}
-                </div>
-              )}
-
-              <form onSubmit={handlePinSubmit} className="mt-5 space-y-4">
-                <div>
-                  <label
-                    htmlFor="access-pin"
-                    className="block text-xs font-semibold text-[#636366] dark:text-[#AEAEB2]"
-                  >
-                    PIN de Acesso
-                  </label>
-                  <div className="relative mt-1.5">
-                    <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E8E93]" />
-                    <input
-                      id="access-pin"
-                      type={showPin ? 'text' : 'password'}
-                      inputMode="numeric"
-                      autoComplete="off"
-                      autoFocus
-                      required
-                      value={pinInput}
-                      onChange={(e) => {
-                        setAuthError(null);
-                        setPinInput(e.target.value);
-                      }}
-                      placeholder="••••••••"
-                      className="ios-input h-[50px] w-full pl-10 pr-11 text-center font-mono text-lg tracking-[0.25em]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPin((s) => !s)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-[#8E8E93] hover:text-[#1D1D1F] dark:hover:text-white"
-                      aria-label="Mostrar ou ocultar PIN"
-                    >
-                      {showPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Compact numeric keypad */}
-                <div className="grid grid-cols-3 gap-2">
-                  {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
-                    <button
-                      key={digit}
-                      type="button"
-                      onClick={() => handleKeypadPress(digit)}
-                      className="flex h-11 items-center justify-center rounded-[12px] bg-[#F2F2F7] font-mono text-base font-bold text-[#1D1D1F] transition-colors hover:bg-[#E5E5EA] active:scale-[0.98] dark:bg-[#2C2C2E] dark:text-white dark:hover:bg-[#3A3A3C]"
-                    >
-                      {digit}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthError(null);
-                      setPinInput('');
-                    }}
-                    className="flex h-11 items-center justify-center rounded-[12px] bg-[#F2F2F7] text-xs font-semibold text-[#636366] transition-colors hover:bg-[#E5E5EA] dark:bg-[#2C2C2E] dark:text-[#AEAEB2] dark:hover:bg-[#3A3A3C]"
-                  >
-                    Limpar
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleKeypadPress('0')}
-                    className="flex h-11 items-center justify-center rounded-[12px] bg-[#F2F2F7] font-mono text-base font-bold text-[#1D1D1F] transition-colors hover:bg-[#E5E5EA] active:scale-[0.98] dark:bg-[#2C2C2E] dark:text-white dark:hover:bg-[#3A3A3C]"
-                  >
-                    0
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleKeypadBackspace}
-                    aria-label="Apagar último dígito"
-                    className="flex h-11 items-center justify-center rounded-[12px] bg-[#F2F2F7] text-[#636366] transition-colors hover:bg-[#E5E5EA] dark:bg-[#2C2C2E] dark:text-[#AEAEB2] dark:hover:bg-[#3A3A3C]"
-                  >
-                    <Delete className="h-4.5 w-4.5" />
-                  </button>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={authBusy}
-                  className="ios-btn-primary w-full py-3.5 text-sm"
-                >
-                  <Lock className="h-4 w-4" />
-                  <span>{authBusy ? 'Entrando...' : 'Entrar'}</span>
-                </button>
-              </form>
-            </div>
-
-            <div className="mt-6 border-t border-black/[0.06] pt-3.5 text-center text-xs text-[#8E8E93] dark:border-white/[0.08]">
-              {authMode === 'local'
-                ? 'Acesso por PIN · Modo local ativo neste navegador'
-                : 'Acesso exclusivo com PIN · Dados salvos localmente no dispositivo'}
-            </div>
-          </div>
-        </main>
-
-        <footer className="mx-auto w-full max-w-6xl text-center text-xs text-[#8E8E93]">
-          El Nathan Transportes · Plataforma Operacional e Financeira
-        </footer>
-        <OfflineIndicator />
-      </div>
-    );
-  }
 
   if (!profile) {
     return (
@@ -1093,15 +668,6 @@ function MainApp() {
               aria-label="Alternar tema"
             >
               {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={handleLockSession}
-              className="ios-btn-secondary"
-              title="Bloquear painel com PIN"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Sair</span>
             </button>
           </div>
         </header>

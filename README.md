@@ -23,8 +23,6 @@ Copie `.env.example` para `.env` em ambiente local ou configure no painel do pro
 
 - `GEMINI_API_KEY`: chave da API Gemini usada exclusivamente no servidor (`/api/ai/*`)
 - `APP_URL`: URL pública da aplicação
-- `APP_ACCESS_PIN` *(opcional)*: PIN de acesso via servidor
-- `SESSION_SECRET` *(recomendado em produção)*: chave secreta para assinatura de sessão
 - `PORT` *(opcional, padrão `3000`)*: porta HTTP do servidor Node.js
 
 ## Comandos
@@ -42,8 +40,6 @@ npm test           # Executa testes unitários financeiros e de auditoria
 
 1. Conecte o repositório na Netlify com os comandos padrão do `netlify.toml` (`npm run build`, diretório `dist`, funções em `netlify/functions`).
 2. Em **Site configuration → Environment variables**, cadastre:
-   - `GEMINI_API_KEY` (obrigatória para leitura de romaneio, pedágios, consultor e conferência DHL)
-   - `APP_ACCESS_PIN` (obrigatória para autenticar a sessão no servidor e liberar as rotas `/api/ai/*`)
-   - `SESSION_SECRET` *(opcional)*
+   - `GEMINI_API_KEY` (obrigatória apenas se usar leitura de romaneio, pedágios por foto, consultor e conferência DHL)
 3. No **Firebase Console → Authentication → Settings → Authorized domains**, adicione o domínio `.netlify.app` do seu site para habilitar a sincronização com Google.
 

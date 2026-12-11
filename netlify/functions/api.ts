@@ -1,30 +1,12 @@
 import crypto from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 
-const configuredSecretSeed = [
-  (process.env.SESSION_SECRET || '').trim(),
-  (process.env.APP_ACCESS_PIN || '').trim(),
-  (process.env.GEMINI_API_KEY || '').trim(),
-]
-  .filter(Boolean)
-  .join(':');
+const configuredSecretSeed = (process.env.GEMINI_API_KEY || '').trim();
 
-const SESSION_SIGNING_SECRET =
-  (process.env.SESSION_SECRET || '').trim() ||
-  (configuredSecretSeed
-    ? crypto.createHmac('sha256', 'elnathan-netlify-session-v1').update(configuredSecretSeed).digest('hex')
-    : crypto.randomBytes(32).toString('hex'));
+const SESSION_SIGNING_SECRET = configuredSecretSeed
+  ? crypto.createHmac('sha256', 'elnathan-netlify-session-v1').update(configuredSecretSeed).digest('hex')
+  : crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
-
-function getConfiguredEnvPin(): string {
-  return (process.env.APP_ACCESS_PIN || '').trim();
-}
-
-function verifyPinAgainstEnv(inputPin: string, envPin: string): boolean {
-  const a = crypto.createHash('sha256').update(inputPin, 'utf8').digest();
-  const b = crypto.createHash('sha256').update(envPin, 'utf8').digest();
-  return crypto.timingSafeEqual(a, b);
-}
 
 function signSessionToken(uid: string): string {
   const nowSec = Math.floor(Date.now() / 1000);
@@ -123,36 +105,6 @@ function safeParseGeminiJson<T = Record<string, unknown>>(rawText: string): T {
   }
 }
 
-const authRateBuckets = new Map<string, number[]>();
-const AUTH_RATE_WINDOW_MS = 5 * 60_000;
-const AUTH_RATE_MAX_ATTEMPTS = 15;
-
-function getClientIp(req: Request): string {
-  return (
-    req.headers.get('x-nf-client-connection-ip') ||
-    req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-    'unknown'
-  );
-}
-
-function isRateLimited(ip: string): boolean {
-  const cutoff = Date.now() - AUTH_RATE_WINDOW_MS;
-  const recent = (authRateBuckets.get(ip) || []).filter((ts) => ts > cutoff);
-  authRateBuckets.set(ip, recent);
-  return recent.length >= AUTH_RATE_MAX_ATTEMPTS;
-}
-
-function recordFailedAttempt(ip: string) {
-  const cutoff = Date.now() - AUTH_RATE_WINDOW_MS;
-  const recent = (authRateBuckets.get(ip) || []).filter((ts) => ts > cutoff);
-  recent.push(Date.now());
-  authRateBuckets.set(ip, recent);
-}
-
-function clearAttempts(ip: string) {
-  authRateBuckets.delete(ip);
-}
-
 function authenticateBearer(req: Request): { uid: string } | null {
   const authHeader = req.headers.get('authorization') || '';
   if (!authHeader.startsWith('Bearer ')) return null;
@@ -188,70 +140,38 @@ export default async function handler(req: Request): Promise<Response> {
   }
 
   if (req.method === 'GET' && routePath === '/auth/status') {
-    const envPin = getConfiguredEnvPin();
     return jsonResponse({
-      pinConfigured: Boolean(envPin),
-      statelessFallback: !envPin,
+      pinConfigured: false,
+      directAccess: true,
     });
   }
 
-  if (req.method === 'POST' && routePath === '/auth/login-pin') {
-    const ip = getClientIp(req);
-    if (isRateLimited(ip)) {
-      return jsonResponse(
-        { error: 'Muitas tentativas incorretas de PIN. Aguarde alguns minutos e tente novamente.' },
-        429
-      );
+  if (req.method === 'POST' && routePath === '/auth/direct-session') {
+    const secFetchSite = (req.headers.get('sec-fetch-site') || '').trim().toLowerCase();
+    if (secFetchSite === 'cross-site') {
+      return jsonResponse({ error: 'Origem não autorizada.' }, 403);
     }
-
-    let body: { pin?: unknown } = {};
-    try {
-      body = (await req.json()) as { pin?: unknown };
-    } catch {
-      return jsonResponse({ error: 'Formato JSON inválido na solicitação.' }, 400);
+    const originHeader = (req.headers.get('origin') || '').trim();
+    if (originHeader) {
+      try {
+        const originHost = new URL(originHeader).host.toLowerCase();
+        const requestHost = (
+          req.headers.get('x-forwarded-host') ||
+          req.headers.get('host') ||
+          url.host
+        )
+          .split(',')[0]
+          .trim()
+          .toLowerCase();
+        if (!requestHost || originHost !== requestHost) {
+          return jsonResponse({ error: 'Origem não autorizada.' }, 403);
+        }
+      } catch {
+        return jsonResponse({ error: 'Origem inválida.' }, 403);
+      }
     }
-
-    const cleanPin = typeof body.pin === 'string' ? body.pin.trim() : '';
-    if (!cleanPin) {
-      return jsonResponse({ error: 'Digite seu PIN para entrar.' }, 400);
-    }
-
-    const envPin = getConfiguredEnvPin();
-    if (!envPin) {
-      return jsonResponse(
-        {
-          error: 'APP_ACCESS_PIN não configurado no servidor Netlify. Usando modo local.',
-          statelessFallback: true,
-        },
-        503
-      );
-    }
-
-    if (!verifyPinAgainstEnv(cleanPin, envPin)) {
-      recordFailedAttempt(ip);
-      return jsonResponse({ error: 'PIN incorreto. Verifique e tente novamente.' }, 401);
-    }
-
-    clearAttempts(ip);
     const token = signSessionToken('elnathan_admin');
     return jsonResponse({ token, expiresIn: SESSION_TTL_SECONDS });
-  }
-
-  if (req.method === 'POST' && routePath === '/auth/claim-pin') {
-    const envPin = getConfiguredEnvPin();
-    if (envPin) {
-      return jsonResponse(
-        { error: 'O PIN de acesso já está definido. Digite o PIN para entrar.' },
-        409
-      );
-    }
-    return jsonResponse(
-      {
-        error: 'Defina APP_ACCESS_PIN nas variáveis do Netlify ou use o PIN local do navegador.',
-        statelessFallback: true,
-      },
-      503
-    );
   }
 
   if (req.method === 'POST' && routePath.startsWith('/ai/')) {
