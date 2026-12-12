@@ -3006,11 +3006,25 @@ export const AdminView: React.FC<AdminViewProps> = ({
           <div className="ios-card p-6 lg:col-span-2">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <Globe className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
                   <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
                     Publicação e Deploy Contínuo no Netlify
                   </h3>
+                  <a
+                    href="https://app.netlify.com/projects/sisteminhaw/deploys"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Abrir histórico de deploys do projeto sisteminhaw no Netlify"
+                    className="inline-flex items-center"
+                  >
+                    <img
+                      src="https://api.netlify.com/api/v1/badges/d74ff113-8d23-4746-99c8-a7ab4ca3c325/deploy-status"
+                      alt="Netlify Status"
+                      loading="lazy"
+                      className="h-5 w-auto rounded"
+                    />
+                  </a>
                 </div>
                 <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
                   Atalhos e validação para manter{' '}
@@ -3041,13 +3055,22 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   Abrir sisteminhaw.netlify.app
                 </a>
                 <a
-                  href="https://app.netlify.com/"
+                  href="https://app.netlify.com/projects/sisteminhaw/deploys"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="ios-btn-secondary"
                 >
                   <ExternalLink className="h-4 w-4 text-[#636366] dark:text-[#AEAEB2]" />
-                  Painel Netlify
+                  Deploys (sisteminhaw)
+                </a>
+                <a
+                  href="https://app.netlify.com/projects/sisteminhaw/configuration/deploys"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ios-btn-secondary"
+                >
+                  <ExternalLink className="h-4 w-4 text-[#636366] dark:text-[#AEAEB2]" />
+                  Config. Git/Build
                 </a>
                 <a
                   href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}

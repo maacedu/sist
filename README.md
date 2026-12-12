@@ -1,6 +1,11 @@
 # EL NATHAN INTELIGENTE
 
+[![Netlify Status](https://api.netlify.com/api/v1/badges/d74ff113-8d23-4746-99c8-a7ab4ca3c325/deploy-status)](https://app.netlify.com/projects/sisteminhaw/deploys)
+
 Sistema de gestão operacional e financeira para **El Nathan Transportes**: controle de motoristas agregados, frota, tabelas oficiais de frete (1–500 km), pedágios, faturamento de clientes, comissões de agenciadores, auditoria de rotas e conferência inteligente com Gemini AI.
+
+- **Site em produção:** https://sisteminhaw.netlify.app/
+- **Deploys Netlify:** https://app.netlify.com/projects/sisteminhaw/deploys
 
 ## Principais Recursos
 
