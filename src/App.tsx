@@ -51,7 +51,7 @@ import { AgentsView } from './components/AgentsView';
 import { PaymentsView } from './components/PaymentsView';
 import { ReceivablesView } from './components/ReceivablesView';
 import { ReportsView } from './components/ReportsView';
-import { AdminView } from './components/AdminView';
+import { AdminView, type AdminTab } from './components/AdminView';
 import { CommandPalette } from './components/CommandPalette';
 import type {
   Agent,
@@ -164,6 +164,10 @@ function MainApp() {
   } | null>(null);
   const [duplicateTripRequest, setDuplicateTripRequest] = useState<{
     trip: Trip;
+    nonce: number;
+  } | null>(null);
+  const [adminTabRequest, setAdminTabRequest] = useState<{
+    tab: AdminTab;
     nonce: number;
   } | null>(null);
 
@@ -626,10 +630,16 @@ function MainApp() {
             <button
               type="button"
               onClick={async () => {
+                if (!cloudSyncStatus.firebaseEmail) {
+                  setAdminTabRequest({ tab: 'config', nonce: Date.now() });
+                  setActiveModule('admin');
+                  return;
+                }
                 if (
                   (cloudSyncStatus.state === 'error' || cloudSyncStatus.state === 'offline') &&
                   cloudSyncStatus.pendingCount === 0
                 ) {
+                  setAdminTabRequest({ tab: 'config', nonce: Date.now() });
                   setActiveModule('admin');
                   return;
                 }
@@ -641,11 +651,14 @@ function MainApp() {
                     `${status.pendingCount} alteração(ões) na fila aguardando conexão com a nuvem.`
                   );
                 } else {
+                  setAdminTabRequest({ tab: 'config', nonce: Date.now() });
                   setActiveModule('admin');
                 }
               }}
               className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors sm:inline-flex ${
-                cloudSyncStatus.state === 'synced' && cloudSyncStatus.pendingCount === 0
+                cloudSyncStatus.state === 'synced' &&
+                cloudSyncStatus.pendingCount === 0 &&
+                cloudSyncStatus.firebaseEmail
                   ? 'border-[#34C759]/30 bg-[#34C759]/10 text-[#15803D] dark:border-[#30D158]/30 dark:bg-[#30D158]/15 dark:text-[#30D158]'
                   : cloudSyncStatus.state === 'syncing' || cloudSyncStatus.pendingCount > 0
                   ? 'border-[#007AFF]/30 bg-[#007AFF]/10 text-[#0051D5] dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/15 dark:text-[#64D2FF]'
@@ -655,14 +668,18 @@ function MainApp() {
                 cloudSyncStatus.lastError ||
                 (cloudSyncStatus.pendingCount > 0
                   ? `${cloudSyncStatus.pendingCount} alteração(ões) salva(s) localmente aguardando envio à nuvem`
+                  : cloudSyncStatus.state === 'synced' && cloudSyncStatus.firebaseEmail
+                  ? `Sincronizado com ${cloudSyncStatus.firebaseEmail} · Clique para re-sincronizar`
                   : cloudSyncStatus.state === 'synced'
-                  ? 'Sincronizado com Firebase · Clique para re-sincronizar'
-                  : 'Sincronização em modo local · Clique para configurar na Administração')
+                  ? 'Sessão isolada neste site · Clique para conectar sua conta Google e sincronizar com o Netlify'
+                  : 'Sincronização em modo local · Clique para conectar sua conta Google em Configurações')
               }
             >
               {cloudSyncStatus.state === 'syncing' ? (
                 <RefreshCw className="h-3 w-3 animate-spin" />
-              ) : cloudSyncStatus.state === 'synced' && cloudSyncStatus.pendingCount === 0 ? (
+              ) : cloudSyncStatus.state === 'synced' &&
+                cloudSyncStatus.pendingCount === 0 &&
+                cloudSyncStatus.firebaseEmail ? (
                 <Cloud className="h-3 w-3" />
               ) : (
                 <CloudOff className="h-3 w-3" />
@@ -670,8 +687,10 @@ function MainApp() {
               <span>
                 {cloudSyncStatus.pendingCount > 0
                   ? `Fila (${cloudSyncStatus.pendingCount})`
-                  : cloudSyncStatus.state === 'synced'
+                  : cloudSyncStatus.state === 'synced' && cloudSyncStatus.firebaseEmail
                   ? 'Nuvem'
+                  : cloudSyncStatus.state === 'synced'
+                  ? 'Só este site'
                   : cloudSyncStatus.state === 'syncing'
                   ? 'Sincronizando'
                   : 'Local'}
@@ -894,6 +913,7 @@ function MainApp() {
                 agentPayments={agentPayments}
                 clientInvoices={clientInvoices}
                 cloudSyncStatus={cloudSyncStatus}
+                requestedTab={adminTabRequest}
                 onNotify={notify}
               />
             )}

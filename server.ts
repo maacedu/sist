@@ -7,6 +7,14 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  fetchNetlifyDeployDetail,
+  fetchNetlifyMonitorSnapshot,
+  normalizeNetlifyDeployPayload,
+  triggerNetlifyBuildHook,
+  verifyNetlifyWebhookAuth,
+  type NetlifyDeployRecord,
+} from './src/lib/netlifyServer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1038,6 +1046,130 @@ ${hasText ? `\nConteúdo do extrato/fechamento:\n${rawText!.trim().slice(0, 80_0
     }
   }
 );
+
+// --- Netlify Build Monitor, Webhook Receiver & Automation Proxy ---
+const NETLIFY_EVENTS_FILE = path.resolve(__dirname, '.data', 'netlify-webhook-events.json');
+
+function loadStoredNetlifyEvents(): NetlifyDeployRecord[] {
+  try {
+    if (!fs.existsSync(NETLIFY_EVENTS_FILE)) return [];
+    const raw = fs.readFileSync(NETLIFY_EVENTS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as NetlifyDeployRecord[]).slice(0, 30) : [];
+  } catch {
+    return [];
+  }
+}
+
+let netlifyWebhookEvents: NetlifyDeployRecord[] = loadStoredNetlifyEvents();
+
+function saveStoredNetlifyEvents(events: NetlifyDeployRecord[]) {
+  netlifyWebhookEvents = events.slice(0, 30);
+  try {
+    fs.mkdirSync(path.dirname(NETLIFY_EVENTS_FILE), { recursive: true });
+    fs.writeFileSync(NETLIFY_EVENTS_FILE, JSON.stringify(netlifyWebhookEvents, null, 2), 'utf8');
+  } catch {
+    // Ignore filesystem errors in read-only runtimes
+  }
+}
+
+app.get('/api/netlify/monitor', requireAuth, async (_req: AuthRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const snapshot = await fetchNetlifyMonitorSnapshot({
+    webhookEvents: netlifyWebhookEvents,
+  });
+  res.json(snapshot);
+});
+
+app.get('/api/netlify/deploys/:deployId', requireAuth, async (req: AuthRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await fetchNetlifyDeployDetail({
+    deployId: String(req.params.deployId || ''),
+    webhookEvents: netlifyWebhookEvents,
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+  res.json({ deploy: result.deploy });
+});
+
+app.post(
+  '/api/netlify/trigger-build',
+  smallJsonParser,
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    const clearCache = Boolean((req.body as { clearCache?: unknown } | undefined)?.clearCache);
+    const result = await triggerNetlifyBuildHook({ clearCache });
+    if (result.ok) {
+      const syntheticEvent = normalizeNetlifyDeployPayload(
+        {
+          id: `trigger_${Date.now()}`,
+          state: 'enqueued',
+          branch: 'main',
+          title: clearCache
+            ? 'Rebuild manual acionado (Limpar cache)'
+            : 'Rebuild manual acionado via Painel Admin',
+          context: 'production',
+          created_at: result.triggeredAt,
+        },
+        'webhook'
+      );
+      saveStoredNetlifyEvents([syntheticEvent, ...netlifyWebhookEvents]);
+    }
+    res.status(result.status).json(result);
+  }
+);
+
+app.post('/api/netlify/webhook', smallJsonParser, (req: Request, res: Response) => {
+  const rawBodyStr = JSON.stringify(req.body ?? {});
+  const authorized = verifyNetlifyWebhookAuth({
+    secret: process.env.NETLIFY_WEBHOOK_SECRET,
+    headerSecret:
+      req.get('x-webhook-secret') ||
+      (req.get('authorization')?.startsWith('Bearer ')
+        ? req.get('authorization')!.slice('Bearer '.length)
+        : undefined),
+    queryToken: typeof req.query.token === 'string' ? req.query.token : undefined,
+    jwsHeader: req.get('x-webhook-signature') || undefined,
+    rawBody: rawBodyStr,
+  });
+  if (!authorized) {
+    res.status(401).json({ error: 'Assinatura ou token de webhook inválido.' });
+    return;
+  }
+
+  const bodyObj =
+    req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const event = normalizeNetlifyDeployPayload(bodyObj, 'webhook');
+  const filtered = netlifyWebhookEvents.filter((item) => item.id !== event.id || item.state !== event.state);
+  saveStoredNetlifyEvents([event, ...filtered]);
+  res.json({ received: true, event });
+});
+
+app.post('/api/netlify/webhook/test', smallJsonParser, requireAuth, (_req: AuthRequest, res: Response) => {
+  const testEvent = normalizeNetlifyDeployPayload(
+    {
+      id: `test_${Date.now()}`,
+      state: 'ready',
+      branch: 'main',
+      commit_ref: 'teste-webhook',
+      title: 'Simulação de webhook Netlify (Deploy concluído em sisteminhaw)',
+      context: 'production',
+      deploy_time: 28,
+      created_at: new Date().toISOString(),
+      published_at: new Date().toISOString(),
+    },
+    'test'
+  );
+  saveStoredNetlifyEvents([testEvent, ...netlifyWebhookEvents]);
+  res.json({ received: true, event: testEvent });
+});
+
+app.delete('/api/netlify/webhook', requireAuth, (_req: AuthRequest, res: Response) => {
+  saveStoredNetlifyEvents([]);
+  res.json({ cleared: true });
+});
 
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (err && typeof err === 'object' && 'type' in err) {

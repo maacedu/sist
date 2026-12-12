@@ -1,6 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   CheckCircle2,
+  Clock,
   Cloud,
   CloudOff,
   Copy,
@@ -10,18 +13,23 @@ import {
   FileSpreadsheet,
   Globe,
   History,
+  Link2,
   Plus,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Save,
   Search,
   ShieldAlert,
   ShieldCheck,
+  Terminal,
   Trash2,
   Upload,
+  Webhook,
   X,
 } from 'lucide-react';
 import firebaseConfig from '../../firebase-applet-config.json';
+import type { NetlifyDeployRecord, NetlifyMonitorSnapshot } from '../lib/netlifyServer';
 import {
   DEFAULT_AGENT_COMMISSION_BY_CATEGORY,
   DEFAULT_BONUS_CAMPAIGNS,
@@ -110,10 +118,11 @@ interface AdminViewProps {
   agentPayments?: AgentCommissionPayment[];
   clientInvoices: ClientInvoice[];
   cloudSyncStatus?: CloudSyncStatus;
+  requestedTab?: { tab: AdminTab; nonce: number } | null;
   onNotify: (msg: string) => void;
 }
 
-type AdminTab =
+export type AdminTab =
   | 'clientes'
   | 'tabelas'
   | 'bonificacoes'
@@ -144,11 +153,18 @@ export const AdminView: React.FC<AdminViewProps> = ({
   agentPayments = [],
   clientInvoices,
   cloudSyncStatus,
+  requestedTab,
   onNotify,
 }) => {
-  const [tab, setTab] = useState<AdminTab>('tabelas');
+  const [tab, setTab] = useState<AdminTab>(requestedTab?.tab ?? 'tabelas');
   const [auditSearch, setAuditSearch] = useState('');
   const [syncingTeam, setSyncingTeam] = useState(false);
+
+  useEffect(() => {
+    if (requestedTab?.tab) {
+      setTab(requestedTab.tab);
+    }
+  }, [requestedTab]);
   const [cloudBusy, setCloudBusy] = useState(false);
   const [restoreBusy, setRestoreBusy] = useState(false);
   const [lastBackupAt, setLastBackupAt] = useState<string | null>(() => getLastBackupAt());
@@ -210,6 +226,23 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [confirmResetWorkspace, setConfirmResetWorkspace] = useState(false);
   const [resettingWorkspace, setResettingWorkspace] = useState(false);
   const [netlifyCheckBusy, setNetlifyCheckBusy] = useState(false);
+  const [netlifyTriggerBusy, setNetlifyTriggerBusy] = useState<false | 'normal' | 'clear_cache'>(false);
+  const [netlifyWebhookBusy, setNetlifyWebhookBusy] = useState(false);
+  const [netlifyMonitor, setNetlifyMonitor] = useState<NetlifyMonitorSnapshot | null>(null);
+  const [netlifyLocalLogs, setNetlifyLocalLogs] = useState<NetlifyDeployRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem('elnathan_netlify_webhook_logs_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? (parsed as NetlifyDeployRecord[]).slice(0, 30) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [deployLogFilter, setDeployLogFilter] = useState<'all' | 'ready' | 'building' | 'error' | 'webhook'>('all');
+  const [selectedDeployDetail, setSelectedDeployDetail] = useState<NetlifyDeployRecord | null>(null);
+  const [loadingDeployId, setLoadingDeployId] = useState<string | null>(null);
+  const [deployDetailError, setDeployDetailError] = useState<string | null>(null);
   const [netlifyCheckResult, setNetlifyCheckResult] = useState<{
     checkedAt: string;
     currentOrigin: string;
@@ -1070,8 +1103,188 @@ export const AdminView: React.FC<AdminViewProps> = ({
       firebaseProjectId: firebaseConfig.projectId,
       firebaseSynced: cloudSyncStatus?.state === 'synced',
     });
+
+    try {
+      const token = await user.getIdToken();
+      if (token && token !== 'local_session') {
+        const monRes = await fetch('/api/netlify/monitor', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        if (monRes.ok) {
+          const snap = (await monRes.json()) as NetlifyMonitorSnapshot;
+          setNetlifyMonitor(snap);
+          if (Array.isArray(snap.webhookEvents) && snap.webhookEvents.length > 0) {
+            persistLocalNetlifyLogs([...snap.webhookEvents, ...netlifyLocalLogs]);
+          }
+        }
+      }
+    } catch {
+      // Ignore monitor error when running purely offline
+    }
+
     setNetlifyCheckBusy(false);
-    onNotify('Validação da configuração Netlify concluída.');
+    onNotify('Monitoramento e validação Netlify atualizados.');
+  };
+
+  const persistLocalNetlifyLogs = (items: NetlifyDeployRecord[]) => {
+    const seen = new Set<string>();
+    const deduped: NetlifyDeployRecord[] = [];
+    for (const item of items) {
+      const key = `${item.id}:${item.state}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(item);
+      if (deduped.length >= 30) break;
+    }
+    deduped.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    setNetlifyLocalLogs(deduped);
+    try {
+      localStorage.setItem('elnathan_netlify_webhook_logs_v1', JSON.stringify(deduped));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const mergedNetlifyLogs = useMemo(() => {
+    const combined = [
+      ...(netlifyMonitor?.deploys ?? []),
+      ...(netlifyMonitor?.webhookEvents ?? []),
+      ...netlifyLocalLogs,
+    ];
+    const seen = new Set<string>();
+    const out: NetlifyDeployRecord[] = [];
+    for (const item of combined) {
+      const key = `${item.id}:${item.state}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }, [netlifyMonitor, netlifyLocalLogs]);
+
+  const filteredNetlifyLogs = useMemo(() => {
+    return mergedNetlifyLogs.filter((item) => {
+      if (deployLogFilter === 'ready') return ['ready', 'published', 'success'].includes(item.state);
+      if (deployLogFilter === 'building') return ['building', 'enqueued', 'new', 'uploading', 'processing'].includes(item.state);
+      if (deployLogFilter === 'error') return ['error', 'failed', 'canceled', 'cancelled'].includes(item.state);
+      if (deployLogFilter === 'webhook') return item.source === 'webhook' || item.source === 'test';
+      return true;
+    });
+  }, [mergedNetlifyLogs, deployLogFilter]);
+
+  const handleTriggerNetlifyBuild = async (clearCache: boolean) => {
+    setNetlifyTriggerBusy(clearCache ? 'clear_cache' : 'normal');
+    try {
+      const token = await user.getIdToken();
+      if (!token || token === 'local_session') {
+        onNotify('Servidor backend inativo no momento. Conecte o site na Netlify ou inicie o servidor.');
+        return;
+      }
+      const res = await fetch('/api/netlify/trigger-build', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ clearCache }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!res.ok) {
+        onNotify(data.message || data.error || 'Build Hook não configurado no servidor.');
+      } else {
+        onNotify(data.message || 'Build disparado no Netlify!');
+        await handleValidateNetlifyDeploy();
+      }
+    } catch {
+      onNotify('Falha ao acionar Build Hook do Netlify.');
+    } finally {
+      setNetlifyTriggerBusy(false);
+    }
+  };
+
+  const handleTestNetlifyWebhook = async () => {
+    setNetlifyWebhookBusy(true);
+    try {
+      const token = await user.getIdToken();
+      if (!token || token === 'local_session') {
+        onNotify('Sessão backend indisponível para simular o webhook.');
+        return;
+      }
+      const res = await fetch('/api/netlify/webhook/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = (await res.json()) as { event?: NetlifyDeployRecord; error?: string };
+      if (!res.ok || !data.event) {
+        onNotify(data.error || 'Erro ao simular evento de webhook.');
+        return;
+      }
+      persistLocalNetlifyLogs([data.event, ...netlifyLocalLogs]);
+      setSelectedDeployDetail(data.event);
+      setDeployDetailError(null);
+      onNotify('Webhook de teste recebido e registrado no histórico de logs.');
+      await handleValidateNetlifyDeploy();
+    } catch {
+      onNotify('Não foi possível testar o endpoint de webhook agora.');
+    } finally {
+      setNetlifyWebhookBusy(false);
+    }
+  };
+
+  const handleInspectDeployLog = async (item: NetlifyDeployRecord) => {
+    setSelectedDeployDetail(item);
+    setDeployDetailError(null);
+    setLoadingDeployId(item.id);
+    try {
+      const token = await user.getIdToken();
+      if (!token || token === 'local_session') return;
+      const res = await fetch(`/api/netlify/deploys/${encodeURIComponent(item.id)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { deploy?: NetlifyDeployRecord };
+        if (data.deploy) {
+          setSelectedDeployDetail(data.deploy);
+        }
+      } else if (item.source === 'netlify_api') {
+        const errData = (await res.json()) as { error?: string };
+        setDeployDetailError(errData.error || 'Detalhes indisponíveis.');
+      }
+    } catch {
+      // Keep basic item details visible
+    } finally {
+      setLoadingDeployId(null);
+    }
+  };
+
+  const handleClearNetlifyWebhookLogs = async () => {
+    setNetlifyLocalLogs([]);
+    setSelectedDeployDetail(null);
+    try {
+      localStorage.removeItem('elnathan_netlify_webhook_logs_v1');
+    } catch {
+      // ignore
+    }
+    try {
+      const token = await user.getIdToken();
+      if (token && token !== 'local_session') {
+        await fetch('/api/netlify/webhook', {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+      if (netlifyMonitor) {
+        setNetlifyMonitor({ ...netlifyMonitor, webhookEvents: [] });
+      }
+    } catch {
+      // ignore
+    }
+    onNotify('Histórico local de logs de webhook limpo.');
   };
 
   const handleResetWorkspace = async () => {
@@ -2967,6 +3180,22 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </div>
               )}
 
+              {!cloudSyncStatus?.firebaseEmail && (
+                <div className="mt-3 rounded-[12px] border border-[#007AFF]/20 bg-[#007AFF]/[0.05] p-3 text-xs leading-relaxed text-[#1D1D1F] dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/[0.1] dark:text-[#E5E5EA]">
+                  <p className="font-bold text-[#0051D5] dark:text-[#64D2FF]">
+                    Como sincronizar os mesmos dados entre o AI Studio e sisteminhaw.netlify.app:
+                  </p>
+                  <p className="mt-1">
+                    No modo <strong>Local</strong> ou <strong>Sessão Anônima</strong>, cada endereço guarda apenas seus próprios dados separados. Para compartilhar viagens, motoristas e financeiro em tempo real entre os dois sites, clique em{' '}
+                    <strong>Conectar Conta Google (Multi-Dispositivo)</strong> abaixo usando a conta{' '}
+                    <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[11px] dark:bg-white/10">
+                      elnathan.transportes@gmail.com
+                    </code>{' '}
+                    nos dois endereços (e mantenha ambos os domínios autorizados no botão <strong>Domínios Firebase</strong>).
+                  </p>
+                </div>
+              )}
+
               <div className="mt-4 flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
@@ -3248,6 +3477,410 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </p>
               </div>
             )}
+
+            {/* Painel Avançado de Automação, Webhook & Logs de Build */}
+            <div className="mt-6 border-t border-black/[0.06] pt-6 dark:border-white/[0.08]">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Webhook className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                    <h4 className="font-display text-sm font-bold text-[#1D1D1F] dark:text-white">
+                      Automação, Webhook &amp; Monitoramento Avançado de Builds
+                    </h4>
+                  </div>
+                  <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                    Receba notificações automáticas de deploy do Netlify em{' '}
+                    <code className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[11px] dark:bg-white/10">
+                      /api/netlify/webhook
+                    </code>
+                    , dispare rebuilds com 1 clique via Build Hook e acompanhe logs recentes.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={netlifyTriggerBusy !== false}
+                    onClick={() => handleTriggerNetlifyBuild(false)}
+                    className="ios-btn-secondary py-1.5 text-xs"
+                  >
+                    <Rocket className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                    {netlifyTriggerBusy === 'normal' ? 'Disparando...' : 'Disparar Build'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={netlifyTriggerBusy !== false}
+                    onClick={() => handleTriggerNetlifyBuild(true)}
+                    className="ios-btn-secondary py-1.5 text-xs"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 text-[#B45309] dark:text-[#FF9F0A] ${netlifyTriggerBusy === 'clear_cache' ? 'animate-spin' : ''}`} />
+                    {netlifyTriggerBusy === 'clear_cache' ? 'Limpando Cache...' : 'Rebuild + Limpar Cache'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={netlifyWebhookBusy}
+                    onClick={handleTestNetlifyWebhook}
+                    className="ios-btn-secondary py-1.5 text-xs"
+                  >
+                    <Activity className="h-3.5 w-3.5 text-[#15803D] dark:text-[#30D158]" />
+                    {netlifyWebhookBusy ? 'Testando...' : 'Simular Webhook'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+                {/* Webhook URL + Configuração Server-side */}
+                <div className="space-y-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs dark:bg-[#2C2C2E]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-[#1D1D1F] dark:text-white">
+                      Endpoint Receptor de Outgoing Webhook (Netlify)
+                    </span>
+                    <a
+                      href="https://app.netlify.com/projects/sisteminhaw/configuration/notifications"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[#007AFF] hover:underline dark:text-[#0A84FF]"
+                    >
+                      Abrir Notificações Netlify
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-white/90 px-3 py-2 font-mono text-[11px] dark:bg-[#1C1C1E]/90">
+                    <span className="break-all text-[#1D1D1F] dark:text-white">
+                      https://sisteminhaw.netlify.app/api/netlify/webhook
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyDeployValue(
+                          'https://sisteminhaw.netlify.app/api/netlify/webhook',
+                          'URL do Webhook Netlify'
+                        )
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#007AFF]/10 px-2 py-1 font-sans text-[11px] font-semibold text-[#007AFF] hover:bg-[#007AFF]/20 dark:bg-[#0A84FF]/20 dark:text-[#64D2FF]"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copiar
+                    </button>
+                  </div>
+
+                  <p className="leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                    No painel da Netlify em <strong className="text-[#1D1D1F] dark:text-white">Project configuration → Notifications → HTTP Post Request</strong>, cadastre essa URL para os eventos{' '}
+                    <strong className="text-[#1D1D1F] dark:text-white">Deploy started</strong>, <strong className="text-[#1D1D1F] dark:text-white">Deploy succeeded</strong> e{' '}
+                    <strong className="text-[#1D1D1F] dark:text-white">Deploy failed</strong>.
+                  </p>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <div className="rounded-[10px] bg-white/80 p-2.5 dark:bg-[#1C1C1E]/80">
+                      <span className="text-[10px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                        NETLIFY_ACCESS_TOKEN
+                      </span>
+                      <p
+                        className={`mt-0.5 font-semibold ${
+                          netlifyMonitor?.apiTokenConfigured
+                            ? 'text-[#15803D] dark:text-[#30D158]'
+                            : 'text-[#636366] dark:text-[#AEAEB2]'
+                        }`}
+                      >
+                        {netlifyMonitor?.apiTokenConfigured
+                          ? 'Ativo no servidor'
+                          : netlifyMonitor
+                          ? 'Opcional (não definido)'
+                          : 'Clique em Validar'}
+                      </p>
+                    </div>
+                    <div className="rounded-[10px] bg-white/80 p-2.5 dark:bg-[#1C1C1E]/80">
+                      <span className="text-[10px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                        NETLIFY_BUILD_HOOK_URL
+                      </span>
+                      <p
+                        className={`mt-0.5 font-semibold ${
+                          netlifyMonitor?.buildHookConfigured
+                            ? 'text-[#15803D] dark:text-[#30D158]'
+                            : 'text-[#636366] dark:text-[#AEAEB2]'
+                        }`}
+                      >
+                        {netlifyMonitor?.buildHookConfigured
+                          ? 'Ativo no servidor'
+                          : netlifyMonitor
+                          ? 'Opcional (não definido)'
+                          : 'Clique em Validar'}
+                      </p>
+                    </div>
+                    <div className="rounded-[10px] bg-white/80 p-2.5 dark:bg-[#1C1C1E]/80">
+                      <span className="text-[10px] font-semibold text-[#636366] dark:text-[#AEAEB2]">
+                        Badge ao vivo
+                      </span>
+                      <p
+                        className={`mt-0.5 font-semibold ${
+                          netlifyMonitor?.badgeStatus === 'success'
+                            ? 'text-[#15803D] dark:text-[#30D158]'
+                            : netlifyMonitor?.badgeStatus === 'failed'
+                            ? 'text-[#D92D20] dark:text-[#FF453A]'
+                            : netlifyMonitor?.badgeStatus === 'building'
+                            ? 'text-[#007AFF] dark:text-[#0A84FF]'
+                            : 'text-[#636366] dark:text-[#AEAEB2]'
+                        }`}
+                      >
+                        {netlifyMonitor ? netlifyMonitor.badgeLabel : 'Aguardando validação'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Resumo de configuração das Variáveis Server-Side */}
+                <div className="space-y-2.5 rounded-[14px] bg-[#F2F2F7] p-4 text-xs dark:bg-[#2C2C2E]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-[#1D1D1F] dark:text-white">
+                      Variáveis de Automação (Environment Variables no Netlify)
+                    </span>
+                    <a
+                      href="https://app.netlify.com/projects/sisteminhaw/configuration/env"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[#007AFF] hover:underline dark:text-[#0A84FF]"
+                    >
+                      Abrir Env Vars
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                  <ul className="space-y-1.5 leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                    <li>
+                      <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[11px] text-[#1D1D1F] dark:bg-white/10 dark:text-white">
+                        NETLIFY_SITE_ID
+                      </code>{' '}
+                      — já pré-configurado como{' '}
+                      <code className="font-mono text-[11px]">d74ff113-8d23-4746-99c8-a7ab4ca3c325</code>.
+                    </li>
+                    <li>
+                      <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[11px] text-[#1D1D1F] dark:bg-white/10 dark:text-white">
+                        NETLIFY_BUILD_HOOK_URL
+                      </code>{' '}
+                      — URL gerada em <em>Build &amp; deploy → Build hooks</em> para habilitar os botões de rebuild direto por aqui.
+                    </li>
+                    <li>
+                      <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[11px] text-[#1D1D1F] dark:bg-white/10 dark:text-white">
+                        NETLIFY_ACCESS_TOKEN
+                      </code>{' '}
+                      — token pessoal (Netlify User Settings → Applications) para puxar a lista completa de deploys e etapas de log.
+                    </li>
+                    <li>
+                      <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[11px] text-[#1D1D1F] dark:bg-white/10 dark:text-white">
+                        NETLIFY_WEBHOOK_SECRET
+                      </code>{' '}
+                      — segredo opcional (assinatura JWS ou <code className="font-mono text-[11px]">?token=</code>) para autenticar o webhook.
+                    </li>
+                  </ul>
+                  {netlifyMonitor?.apiError && (
+                    <div className="flex items-start gap-2 rounded-[10px] border border-amber-300/60 bg-amber-50 p-2.5 text-[11px] text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>{netlifyMonitor.apiError}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Feed de Deploys & Webhooks */}
+              <div className="mt-4 rounded-[14px] border border-black/[0.06] bg-[#F2F2F7]/60 p-4 text-xs dark:border-white/[0.08] dark:bg-[#2C2C2E]/60">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Terminal className="mr-1 h-4 w-4 text-[#636366] dark:text-[#AEAEB2]" />
+                    <span className="mr-2 font-bold text-[#1D1D1F] dark:text-white">
+                      Histórico de Builds &amp; Eventos Webhook ({filteredNetlifyLogs.length})
+                    </span>
+                    {(
+                      [
+                        ['all', 'Todos'],
+                        ['ready', 'Publicados'],
+                        ['building', 'Em Build'],
+                        ['error', 'Erros'],
+                        ['webhook', 'Webhooks'],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setDeployLogFilter(k)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          deployLogFilter === k
+                            ? 'bg-[#007AFF] text-white dark:bg-[#0A84FF]'
+                            : 'bg-white/80 text-[#636366] hover:bg-white dark:bg-[#1C1C1E]/80 dark:text-[#AEAEB2]'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
+                  {netlifyLocalLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearNetlifyWebhookLogs}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#636366] hover:text-[#D92D20] dark:text-[#AEAEB2] dark:hover:text-[#FF453A]"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Limpar Webhooks Locais
+                    </button>
+                  )}
+                </div>
+
+                {filteredNetlifyLogs.length === 0 ? (
+                  <p className="py-6 text-center text-[#636366] dark:text-[#AEAEB2]">
+                    Nenhum evento de build ou webhook registrado ainda. Clique em{' '}
+                    <strong className="text-[#1D1D1F] dark:text-white">Validar Site &amp; API</strong> ou{' '}
+                    <strong className="text-[#1D1D1F] dark:text-white">Simular Webhook</strong> acima para testar.
+                  </p>
+                ) : (
+                  <div className="mt-3 max-h-72 space-y-2 overflow-y-auto pr-1">
+                    {filteredNetlifyLogs.map((item) => {
+                      const isOk = ['ready', 'published', 'success'].includes(item.state);
+                      const isFail = ['error', 'failed', 'canceled', 'cancelled'].includes(item.state);
+                      const isBuild = ['building', 'enqueued', 'new', 'uploading', 'processing'].includes(item.state);
+                      return (
+                        <div
+                          key={`${item.id}:${item.state}`}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] bg-white/90 px-3.5 py-2.5 dark:bg-[#1C1C1E]/90"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${
+                                  isOk
+                                    ? 'bg-[#34C759]/15 text-[#15803D] dark:bg-[#30D158]/20 dark:text-[#30D158]'
+                                    : isFail
+                                    ? 'bg-[#D92D20]/15 text-[#D92D20] dark:bg-[#FF453A]/20 dark:text-[#FF453A]'
+                                    : isBuild
+                                    ? 'bg-[#007AFF]/15 text-[#0051D5] dark:bg-[#0A84FF]/20 dark:text-[#64D2FF]'
+                                    : 'bg-black/5 text-[#636366] dark:bg-white/10 dark:text-[#AEAEB2]'
+                                }`}
+                              >
+                                {item.state}
+                              </span>
+                              <span className="truncate font-semibold text-[#1D1D1F] dark:text-white">
+                                {item.title}
+                              </span>
+                              <span className="rounded bg-black/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-[#636366] dark:bg-white/[0.06] dark:text-[#AEAEB2]">
+                                {item.source === 'netlify_api'
+                                  ? 'API Netlify'
+                                  : item.source === 'test'
+                                  ? 'Teste Webhook'
+                                  : 'Webhook'}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                              <span className="inline-flex items-center gap-1">
+                                <Clock className="h-3 w-3" />
+                                {item.createdAt ? new Date(item.createdAt).toLocaleString('pt-BR') : '-'}
+                              </span>
+                              <span>branch: {item.branch || 'main'}</span>
+                              {item.commitRef && <span>commit: {item.commitRef.slice(0, 7)}</span>}
+                              {item.deployTimeSec !== null && <span>{item.deployTimeSec}s</span>}
+                            </div>
+                            {item.errorMessage && (
+                              <p className="mt-1 text-[11px] font-medium text-[#D92D20] dark:text-[#FF453A]">
+                                {item.errorMessage}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={loadingDeployId === item.id}
+                              onClick={() => handleInspectDeployLog(item)}
+                              className="ios-btn-secondary py-1 text-[11px]"
+                            >
+                              <Terminal className="h-3 w-3" />
+                              {loadingDeployId === item.id ? 'Lendo...' : 'Ver Log'}
+                            </button>
+                            <a
+                              href={item.adminUrl || 'https://app.netlify.com/projects/sisteminhaw/deploys'}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="ios-btn-secondary py-1 text-[11px]"
+                              title="Abrir log completo no Netlify"
+                            >
+                              <Link2 className="h-3 w-3" />
+                              Netlify
+                            </a>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedDeployDetail && (
+                  <div className="mt-4 rounded-[12px] border border-[#007AFF]/25 bg-white p-4 dark:border-[#0A84FF]/30 dark:bg-[#1C1C1E]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] pb-2.5 dark:border-white/[0.08]">
+                      <div>
+                        <p className="font-mono text-xs font-bold text-[#1D1D1F] dark:text-white">
+                          Log do Deploy: {selectedDeployDetail.id} ({selectedDeployDetail.state})
+                        </p>
+                        <p className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                          {selectedDeployDetail.title} · branch {selectedDeployDetail.branch} · contexto{' '}
+                          {selectedDeployDetail.context}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedDeployDetail(null);
+                          setDeployDetailError(null);
+                        }}
+                        className="rounded-lg p-1 text-[#636366] hover:bg-black/5 dark:text-[#AEAEB2] dark:hover:bg-white/10"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    {deployDetailError && (
+                      <p className="mt-2.5 text-[11px] text-[#B45309] dark:text-[#FF9F0A]">
+                        {deployDetailError}
+                      </p>
+                    )}
+
+                    {selectedDeployDetail.errorMessage && (
+                      <div className="mt-2.5 rounded-[10px] bg-red-50 p-2.5 font-mono text-[11px] text-red-800 dark:bg-red-950/35 dark:text-red-200">
+                        Erro reportado: {selectedDeployDetail.errorMessage}
+                      </div>
+                    )}
+
+                    {selectedDeployDetail.summaryMessages &&
+                    selectedDeployDetail.summaryMessages.length > 0 ? (
+                      <div className="mt-3 space-y-1.5 rounded-[10px] bg-[#1D1D1F] p-3 font-mono text-[11px] text-zinc-100">
+                        {selectedDeployDetail.summaryMessages.map((msg, i) => (
+                          <div key={i} className="leading-relaxed">
+                            <span
+                              className={`mr-2 font-bold uppercase ${
+                                msg.type === 'error'
+                                  ? 'text-red-400'
+                                  : msg.type === 'warning'
+                                  ? 'text-amber-300'
+                                  : 'text-emerald-400'
+                              }`}
+                            >
+                              [{msg.type}]
+                            </span>
+                            <span className="font-semibold text-white">{msg.title}</span>
+                            {msg.description ? (
+                              <span className="text-zinc-300"> — {msg.description}</span>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="mt-2.5 text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                        {selectedDeployDetail.source === 'netlify_api'
+                          ? 'Sem etapas adicionais retornadas no resumo deste deploy. Clique em "Netlify" ao lado para abrir o console completo do build.'
+                          : 'Evento recebido via webhook/teste. Para consultar etapas completas do build diretamente aqui, configure NETLIFY_ACCESS_TOKEN nas variáveis da Netlify.'}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

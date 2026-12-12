@@ -1,5 +1,15 @@
 import crypto from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  fetchNetlifyDeployDetail,
+  fetchNetlifyMonitorSnapshot,
+  normalizeNetlifyDeployPayload,
+  triggerNetlifyBuildHook,
+  verifyNetlifyWebhookAuth,
+  type NetlifyDeployRecord,
+} from '../../src/lib/netlifyServer';
+
+let netlifyWebhookEvents: NetlifyDeployRecord[] = [];
 
 const configuredSecretSeed = (process.env.GEMINI_API_KEY || '').trim();
 
@@ -828,6 +838,131 @@ ${hasText ? `\nConteúdo do extrato/fechamento:\n${rawText!.trim().slice(0, 80_0
         );
       }
     }
+  }
+
+  if (req.method === 'GET' && routePath === '/netlify/monitor') {
+    const user = authenticateBearer(req);
+    if (!user) {
+      return jsonResponse({ error: 'Sessão inválida para monitoramento.' }, 401);
+    }
+    const snapshot = await fetchNetlifyMonitorSnapshot({
+      webhookEvents: netlifyWebhookEvents,
+    });
+    return jsonResponse(snapshot);
+  }
+
+  if (req.method === 'GET' && routePath.startsWith('/netlify/deploys/')) {
+    const user = authenticateBearer(req);
+    if (!user) {
+      return jsonResponse({ error: 'Sessão inválida para consultar log.' }, 401);
+    }
+    const deployId = decodeURIComponent(routePath.slice('/netlify/deploys/'.length));
+    const result = await fetchNetlifyDeployDetail({
+      deployId,
+      webhookEvents: netlifyWebhookEvents,
+    });
+    if (!result.ok) {
+      return jsonResponse({ error: result.error }, result.status);
+    }
+    return jsonResponse({ deploy: result.deploy });
+  }
+
+  if (req.method === 'POST' && routePath === '/netlify/trigger-build') {
+    const user = authenticateBearer(req);
+    if (!user) {
+      return jsonResponse({ error: 'Sessão inválida para disparar build.' }, 401);
+    }
+    let clearCache = false;
+    try {
+      const body = (await req.json()) as { clearCache?: unknown };
+      clearCache = Boolean(body?.clearCache);
+    } catch {
+      clearCache = false;
+    }
+    const result = await triggerNetlifyBuildHook({ clearCache });
+    if (result.ok) {
+      const syntheticEvent = normalizeNetlifyDeployPayload(
+        {
+          id: `trigger_${Date.now()}`,
+          state: 'enqueued',
+          branch: 'main',
+          title: clearCache
+            ? 'Rebuild manual acionado (Limpar cache)'
+            : 'Rebuild manual acionado via Painel Admin',
+          context: 'production',
+          created_at: result.triggeredAt,
+        },
+        'webhook'
+      );
+      netlifyWebhookEvents = [syntheticEvent, ...netlifyWebhookEvents].slice(0, 30);
+    }
+    return jsonResponse(result, result.status);
+  }
+
+  if (req.method === 'POST' && routePath === '/netlify/webhook') {
+    const rawBody = await req.text();
+    let parsedBody: Record<string, unknown> = {};
+    try {
+      const parsed = rawBody ? (JSON.parse(rawBody) as unknown) : {};
+      if (parsed && typeof parsed === 'object') {
+        parsedBody = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return jsonResponse({ error: 'Payload JSON inválido.' }, 400);
+    }
+
+    const authHeader = req.headers.get('authorization') || '';
+    const authorized = verifyNetlifyWebhookAuth({
+      secret: process.env.NETLIFY_WEBHOOK_SECRET,
+      headerSecret:
+        req.headers.get('x-webhook-secret') ||
+        (authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length) : undefined),
+      queryToken: url.searchParams.get('token') || undefined,
+      jwsHeader: req.headers.get('x-webhook-signature') || undefined,
+      rawBody,
+    });
+    if (!authorized) {
+      return jsonResponse({ error: 'Assinatura ou token de webhook inválido.' }, 401);
+    }
+
+    const event = normalizeNetlifyDeployPayload(parsedBody, 'webhook');
+    const filtered = netlifyWebhookEvents.filter(
+      (item) => item.id !== event.id || item.state !== event.state
+    );
+    netlifyWebhookEvents = [event, ...filtered].slice(0, 30);
+    return jsonResponse({ received: true, event });
+  }
+
+  if (req.method === 'POST' && routePath === '/netlify/webhook/test') {
+    const user = authenticateBearer(req);
+    if (!user) {
+      return jsonResponse({ error: 'Sessão inválida para testar webhook.' }, 401);
+    }
+    const testEvent = normalizeNetlifyDeployPayload(
+      {
+        id: `test_${Date.now()}`,
+        state: 'ready',
+        branch: 'main',
+        commit_ref: 'teste-webhook',
+        title: 'Simulação de webhook Netlify (Deploy concluído em sisteminhaw)',
+        context: 'production',
+        deploy_time: 28,
+        created_at: new Date().toISOString(),
+        published_at: new Date().toISOString(),
+      },
+      'test'
+    );
+    netlifyWebhookEvents = [testEvent, ...netlifyWebhookEvents].slice(0, 30);
+    return jsonResponse({ received: true, event: testEvent });
+  }
+
+  if (req.method === 'DELETE' && routePath === '/netlify/webhook') {
+    const user = authenticateBearer(req);
+    if (!user) {
+      return jsonResponse({ error: 'Sessão inválida.' }, 401);
+    }
+    netlifyWebhookEvents = [];
+    return jsonResponse({ cleared: true });
   }
 
   return jsonResponse({ error: 'Rota não encontrada.' }, 404);

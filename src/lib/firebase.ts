@@ -101,6 +101,13 @@ export async function testConnection(): Promise<boolean> {
 void testConnection();
 
 export async function ensureFirebaseSession(): Promise<FirebaseUser | null> {
+  try {
+    if (typeof auth.authStateReady === 'function') {
+      await auth.authStateReady();
+    }
+  } catch {
+    // Ignore persistence readiness check errors and inspect auth.currentUser below
+  }
   if (auth.currentUser) {
     lastFirebaseAuthError = null;
     return auth.currentUser;
@@ -129,9 +136,39 @@ export async function ensureFirebaseSession(): Promise<FirebaseUser | null> {
 export async function signInWithGoogleForSync(): Promise<FirebaseUser> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  const cred = await signInWithPopup(auth, provider);
-  lastFirebaseAuthError = null;
-  return cred.user;
+  try {
+    const cred = await signInWithPopup(auth, provider);
+    lastFirebaseAuthError = null;
+    return cred.user;
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    const hostname =
+      typeof window !== 'undefined' && window.location?.hostname
+        ? window.location.hostname
+        : 'este domínio';
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        `Domínio "${hostname}" não autorizado no Firebase Authentication. Clique em "Domínios Firebase" abaixo e adicione "${hostname}" em Authorized domains.`
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'O navegador bloqueou a janela de login do Google. Libere pop-ups para este site e tente novamente.'
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Login Google cancelado antes da conclusão.');
+    }
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        'Login com Google não está habilitado no Firebase Authentication (Sign-in method → Google).'
+      );
+    }
+    throw error;
+  }
 }
 
 export async function signOutFirebaseSync(): Promise<void> {

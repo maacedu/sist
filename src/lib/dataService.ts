@@ -1275,9 +1275,6 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
 
   ensureOnlineSyncListener();
   if (firebaseUser) {
-    if (loadPendingSyncQueue().length > 0) {
-      await flushPendingSyncQueue();
-    }
     emitCloudSyncStatus({
       state: 'syncing',
       lastError: null,
@@ -1560,7 +1557,10 @@ export async function bootstrapWorkspaceForUser(user: AppSessionUser): Promise<{
       }
     }
     if (seedOps.length > 0) {
-      void commitFirestoreOps(seedOps);
+      enqueuePendingSyncOps(seedOps);
+    }
+    if (loadPendingSyncQueue().length > 0) {
+      await flushPendingSyncQueue();
     }
   }
 
@@ -1659,37 +1659,74 @@ export async function forceCloudResync(user: AppSessionUser): Promise<CloudSyncS
     });
     return cloudSyncStatus;
   }
-  await flushPendingSyncQueue();
-  const store = cloneStore(loadWorkspace());
-  const pushOps: SyncOp[] = [];
+
+  // Snapshot local records before pulling from Firestore so offline edits/records are preserved
+  const localBeforePull = cloneStore(loadWorkspace());
+
+  // 1. Pull cloud documents first so cloudMetaCache has exact ownerId/createdAt of existing docs
+  await bootstrapWorkspaceForUser(user);
+
+  // 2. Push any local records that do not yet exist in Firestore (skipping factory/system-only defaults if cloud has them)
+  const afterPull = cloneStore(loadWorkspace());
+  const missingLocalOps: SyncOp[] = [];
+  let mergedAny = false;
+
   for (const cfg of COLLECTION_SYNC_MAP) {
-    if (cfg.colName === 'users') continue;
-    const list = store[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
-    for (const item of list) {
+    if (cfg.colName === 'users' || cfg.colName === 'auditLogs') continue;
+    const localList = localBeforePull[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
+    const currentList = afterPull[cfg.storeKey] as unknown as Array<Record<string, unknown>>;
+    const existingIds = new Set(currentList.map((item) => String(item[cfg.idField] || '')));
+
+    for (const item of localList) {
       const id = String(item[cfg.idField] || '');
       if (!id) continue;
-      if (cfg.colName === 'auditLogs' && cloudMetaCache.has(`${cfg.colName}/${id}`)) continue;
-      pushOps.push({ kind: 'set', path: [cfg.colName, id], data: item });
+      if (!cloudMetaCache.has(`${cfg.colName}/${id}`)) {
+        if (!existingIds.has(id)) {
+          currentList.push(item);
+          existingIds.add(id);
+          mergedAny = true;
+        }
+        missingLocalOps.push({ kind: 'set', path: [cfg.colName, id], data: item });
+      }
     }
   }
-  for (const [driverId, pii] of Object.entries(store.driverPii)) {
-    pushOps.push({
-      kind: 'set',
-      path: ['drivers', driverId, 'private', 'pii'],
-      data: pii as unknown as Record<string, unknown>,
-    });
+
+  for (const [driverId, pii] of Object.entries(localBeforePull.driverPii)) {
+    if (!cloudMetaCache.has(`drivers/${driverId}/private/pii`)) {
+      if (!afterPull.driverPii[driverId]) {
+        afterPull.driverPii[driverId] = pii;
+        mergedAny = true;
+      }
+      missingLocalOps.push({
+        kind: 'set',
+        path: ['drivers', driverId, 'private', 'pii'],
+        data: pii as unknown as Record<string, unknown>,
+      });
+    }
   }
-  for (const [agentId, pii] of Object.entries(store.agentPii)) {
-    pushOps.push({
-      kind: 'set',
-      path: ['agents', agentId, 'private', 'pii'],
-      data: pii as unknown as Record<string, unknown>,
-    });
+
+  for (const [agentId, pii] of Object.entries(localBeforePull.agentPii)) {
+    if (!cloudMetaCache.has(`agents/${agentId}/private/pii`)) {
+      if (!afterPull.agentPii[agentId]) {
+        afterPull.agentPii[agentId] = pii;
+        mergedAny = true;
+      }
+      missingLocalOps.push({
+        kind: 'set',
+        path: ['agents', agentId, 'private', 'pii'],
+        data: pii as unknown as Record<string, unknown>,
+      });
+    }
   }
-  if (pushOps.length > 0) {
-    await commitFirestoreOps(pushOps);
+
+  if (mergedAny) {
+    persistWorkspace(afterPull, { syncToCloud: false });
   }
-  await bootstrapWorkspaceForUser(user);
+  if (missingLocalOps.length > 0) {
+    await commitFirestoreOps(missingLocalOps);
+  } else if (loadPendingSyncQueue().length > 0) {
+    await flushPendingSyncQueue();
+  }
   return cloudSyncStatus;
 }
 
