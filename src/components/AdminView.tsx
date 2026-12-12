@@ -6,7 +6,9 @@ import {
   Copy,
   Download,
   Edit3,
+  ExternalLink,
   FileSpreadsheet,
+  Globe,
   History,
   Plus,
   RefreshCw,
@@ -19,6 +21,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   DEFAULT_AGENT_COMMISSION_BY_CATEGORY,
   DEFAULT_BONUS_CAMPAIGNS,
@@ -206,6 +209,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
   const [confirmResetWorkspace, setConfirmResetWorkspace] = useState(false);
   const [resettingWorkspace, setResettingWorkspace] = useState(false);
+  const [netlifyCheckBusy, setNetlifyCheckBusy] = useState(false);
+  const [netlifyCheckResult, setNetlifyCheckResult] = useState<{
+    checkedAt: string;
+    currentOrigin: string;
+    isOnNetlifyProduction: boolean;
+    localApiOk: boolean;
+    localRuntime: string;
+    localDirectAccess: boolean;
+    remoteReachable: 'ok' | 'cors_or_offline';
+    remoteRuntime?: string;
+    remoteNote: string;
+    firebaseProjectId: string;
+    firebaseSynced: boolean;
+  } | null>(null);
 
   useEscapeKey(clientModal, () => {
     if (!savingClient) setClientModal(false);
@@ -955,6 +972,106 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } finally {
       setCloudBusy(false);
     }
+  };
+
+  const handleCopyDeployValue = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify(`${label} copiado: ${text}`);
+    } catch {
+      onNotify(`Não foi possível copiar automaticamente. Valor: ${text}`);
+    }
+  };
+
+  const handleValidateNetlifyDeploy = async () => {
+    setNetlifyCheckBusy(true);
+    const targetOrigin = 'https://sisteminhaw.netlify.app';
+    const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+    const isOnNetlifyProduction = currentOrigin.toLowerCase().includes('sisteminhaw.netlify.app');
+
+    let localApiOk = false;
+    let localRuntime = 'indisponível';
+    let localDirectAccess = false;
+
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 4500);
+      try {
+        const [healthRes, authRes] = await Promise.all([
+          fetch('/api/health', { cache: 'no-store', signal: controller.signal }),
+          fetch('/api/auth/status', { cache: 'no-store', signal: controller.signal }),
+        ]);
+        if (healthRes.ok) {
+          const hData = (await healthRes.json()) as { status?: string; runtime?: string };
+          localApiOk = hData.status === 'ok';
+          localRuntime = hData.runtime || 'express';
+        }
+        if (authRes.ok) {
+          const aData = (await authRes.json()) as { directAccess?: boolean };
+          localDirectAccess = Boolean(aData.directAccess);
+        }
+      } finally {
+        window.clearTimeout(timer);
+      }
+    } catch {
+      // ignore local check error
+    }
+
+    let remoteReachable: 'ok' | 'cors_or_offline' = 'cors_or_offline';
+    let remoteRuntime: string | undefined;
+    let remoteNote = '';
+
+    if (isOnNetlifyProduction) {
+      remoteReachable = localApiOk ? 'ok' : 'cors_or_offline';
+      remoteRuntime = localRuntime;
+      remoteNote = localApiOk
+        ? 'Você já está acessando diretamente em sisteminhaw.netlify.app e a API /api/health respondeu normalmente.'
+        : 'Você está em sisteminhaw.netlify.app, mas a função /api/health não respondeu. Confira o deploy em Functions na Netlify.';
+    } else {
+      try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 5000);
+        try {
+          const remoteRes = await fetch(`${targetOrigin}/api/health`, {
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (remoteRes.ok) {
+            const rData = (await remoteRes.json()) as { status?: string; runtime?: string };
+            if (rData.status === 'ok') {
+              remoteReachable = 'ok';
+              remoteRuntime = rData.runtime || 'netlify';
+              remoteNote = `Endpoint remoto ${targetOrigin}/api/health online e atualizado (runtime: ${remoteRuntime}).`;
+            } else {
+              remoteNote = `O endereço ${targetOrigin}/api/health respondeu sem status ok. Verifique a aba Deploys na Netlify.`;
+            }
+          } else {
+            remoteNote = `O site respondeu HTTP ${remoteRes.status} em ${targetOrigin}/api/health. Confira o último deploy e redirecionamentos do netlify.toml.`;
+          }
+        } finally {
+          window.clearTimeout(timer);
+        }
+      } catch {
+        remoteNote =
+          'O navegador bloqueou a leitura cruzada de outro domínio ou o site remoto ainda está com a versão anterior. Clique em "Testar /api/health" para abrir em nova aba e confirmar {"status":"ok"}.';
+      }
+    }
+
+    setNetlifyCheckResult({
+      checkedAt: new Date().toLocaleTimeString('pt-BR'),
+      currentOrigin: currentOrigin || 'Navegador',
+      isOnNetlifyProduction,
+      localApiOk,
+      localRuntime,
+      localDirectAccess,
+      remoteReachable,
+      remoteRuntime,
+      remoteNote,
+      firebaseProjectId: firebaseConfig.projectId,
+      firebaseSynced: cloudSyncStatus?.state === 'synced',
+    });
+    setNetlifyCheckBusy(false);
+    onNotify('Validação da configuração Netlify concluída.');
   };
 
   const handleResetWorkspace = async () => {
@@ -2883,6 +3000,231 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 )}
               </div>
             </div>
+          </div>
+
+          {/* Deploy Contínuo no Netlify (sisteminhaw.netlify.app) */}
+          <div className="ios-card p-6 lg:col-span-2">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                  <h3 className="font-display text-base font-bold text-[#1D1D1F] dark:text-white">
+                    Publicação e Deploy Contínuo no Netlify
+                  </h3>
+                </div>
+                <p className="mt-1 text-xs text-[#636366] dark:text-[#AEAEB2]">
+                  Atalhos e validação para manter{' '}
+                  <strong className="font-mono text-[#1D1D1F] dark:text-white">
+                    https://sisteminhaw.netlify.app/
+                  </strong>{' '}
+                  atualizado direto pelo GitHub (sem precisar baixar arquivos no computador).
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={netlifyCheckBusy}
+                  onClick={handleValidateNetlifyDeploy}
+                  className="ios-btn-primary"
+                >
+                  <RefreshCw className={`h-4 w-4 ${netlifyCheckBusy ? 'animate-spin' : ''}`} />
+                  {netlifyCheckBusy ? 'Validando...' : 'Validar Site & API'}
+                </button>
+                <a
+                  href="https://sisteminhaw.netlify.app/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ios-btn-secondary"
+                >
+                  <ExternalLink className="h-4 w-4 text-[#007AFF] dark:text-[#0A84FF]" />
+                  Abrir sisteminhaw.netlify.app
+                </a>
+                <a
+                  href="https://app.netlify.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ios-btn-secondary"
+                >
+                  <ExternalLink className="h-4 w-4 text-[#636366] dark:text-[#AEAEB2]" />
+                  Painel Netlify
+                </a>
+                <a
+                  href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ios-btn-secondary"
+                >
+                  <ShieldCheck className="h-4 w-4 text-[#15803D] dark:text-[#30D158]" />
+                  Domínios Firebase
+                </a>
+              </div>
+            </div>
+
+            <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="rounded-[14px] bg-[#F2F2F7] p-4 text-xs dark:bg-[#2C2C2E]">
+                <p className="font-bold text-[#1D1D1F] dark:text-white">
+                  Passo a passo sem salvar no computador (AI Studio → GitHub → Netlify)
+                </p>
+                <ol className="mt-2.5 list-decimal space-y-2 pl-4 leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                  <li>
+                    No topo do <strong className="text-[#1D1D1F] dark:text-white">AI Studio</strong>, clique no ícone do{' '}
+                    <strong className="text-[#1D1D1F] dark:text-white">GitHub</strong> e salve no mesmo repositório e mesma branch (ex.:{' '}
+                    <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[11px] dark:bg-white/10">main</code>) conectados ao site{' '}
+                    <strong className="text-[#1D1D1F] dark:text-white">sisteminhaw</strong>.
+                  </li>
+                  <li>
+                    Na Netlify, confira em{' '}
+                    <strong className="text-[#1D1D1F] dark:text-white">
+                      Site configuration → Build &amp; deploy → Continuous deployment
+                    </strong>{' '}
+                    se o repositório e a branch de produção correspondem aos mesmos usados no AI Studio.
+                  </li>
+                  <li>
+                    Em <strong className="text-[#1D1D1F] dark:text-white">Environment variables</strong> na Netlify, mantenha apenas{' '}
+                    <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[11px] dark:bg-white/10">GEMINI_API_KEY</code>{' '}
+                    (se usar recursos de IA). <strong className="text-[#1D1D1F] dark:text-white">Não precisa cadastrar SESSION_SECRET.</strong>
+                  </li>
+                  <li>
+                    Se a atualização não aparecer após o deploy, clique em{' '}
+                    <strong className="text-[#1D1D1F] dark:text-white">
+                      Deploys → Trigger deploy → Clear cache and deploy site
+                    </strong>{' '}
+                    e recarregue a página com <kbd className="rounded bg-black/5 px-1 py-0.5 font-mono text-[11px] dark:bg-white/10">Ctrl + Shift + R</kbd>.
+                  </li>
+                </ol>
+              </div>
+
+              <div className="space-y-3 rounded-[14px] bg-[#F2F2F7] p-4 text-xs dark:bg-[#2C2C2E]">
+                <p className="font-bold text-[#1D1D1F] dark:text-white">
+                  Parâmetros do Projeto &amp; Atalhos de Cópia
+                </p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="rounded-[10px] bg-white/80 p-2.5 dark:bg-[#1C1C1E]/80">
+                    <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Build &amp; Pasta Publicada</span>
+                    <p className="mt-0.5 font-mono font-semibold text-[#1D1D1F] dark:text-white">
+                      npm run build → dist
+                    </p>
+                  </div>
+                  <div className="rounded-[10px] bg-white/80 p-2.5 dark:bg-[#1C1C1E]/80">
+                    <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Serverless Functions &amp; Node</span>
+                    <p className="mt-0.5 font-mono font-semibold text-[#1D1D1F] dark:text-white">
+                      netlify/functions · Node 22
+                    </p>
+                  </div>
+                  <div className="rounded-[10px] bg-white/80 p-2.5 dark:bg-[#1C1C1E]/80">
+                    <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Projeto Firebase Compartilhado</span>
+                    <p className="mt-0.5 font-mono font-semibold text-[#1D1D1F] dark:text-white">
+                      {firebaseConfig.projectId}
+                    </p>
+                  </div>
+                  <div className="rounded-[10px] bg-white/80 p-2.5 dark:bg-[#1C1C1E]/80">
+                    <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">Acesso &amp; Sessão IA</span>
+                    <p className="mt-0.5 font-mono font-semibold text-[#15803D] dark:text-[#30D158]">
+                      Direto (sem SESSION_SECRET)
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handleCopyDeployValue('sisteminhaw.netlify.app', 'Domínio Firebase')}
+                    className="ios-btn-secondary py-1.5 text-xs"
+                  >
+                    <Copy className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                    Copiar Domínio (Firebase)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyDeployValue('https://sisteminhaw.netlify.app/', 'URL Netlify')}
+                    className="ios-btn-secondary py-1.5 text-xs"
+                  >
+                    <Copy className="h-3.5 w-3.5 text-[#007AFF] dark:text-[#0A84FF]" />
+                    Copiar URL do Site
+                  </button>
+                  <a
+                    href="https://sisteminhaw.netlify.app/api/health"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ios-btn-secondary py-1.5 text-xs"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-[#15803D] dark:text-[#30D158]" />
+                    Testar /api/health
+                  </a>
+                </div>
+              </div>
+            </div>
+
+            {netlifyCheckResult && (
+              <div className="mt-4 rounded-[14px] border border-[#007AFF]/20 bg-[#007AFF]/[0.04] p-4 text-xs dark:border-[#0A84FF]/30 dark:bg-[#0A84FF]/[0.08]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-bold text-[#1D1D1F] dark:text-white">
+                    Resultado da Validação ({netlifyCheckResult.checkedAt})
+                  </p>
+                  <span className="font-mono text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                    Origem atual: {netlifyCheckResult.currentOrigin}
+                  </span>
+                </div>
+
+                <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="rounded-[10px] bg-white/90 p-3 dark:bg-[#1C1C1E]/90">
+                    <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">API do Ambiente Atual</span>
+                    <p
+                      className={`mt-0.5 font-semibold ${
+                        netlifyCheckResult.localApiOk
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : 'text-[#B45309] dark:text-[#FF9F0A]'
+                      }`}
+                    >
+                      {netlifyCheckResult.localApiOk
+                        ? `Ativa (${netlifyCheckResult.localRuntime}) · Acesso direto ${
+                            netlifyCheckResult.localDirectAccess ? 'OK' : 'pendente'
+                          }`
+                        : 'Sem backend local ativo'}
+                    </p>
+                  </div>
+
+                  <div className="rounded-[10px] bg-white/90 p-3 dark:bg-[#1C1C1E]/90">
+                    <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                      Site sisteminhaw.netlify.app
+                    </span>
+                    <p
+                      className={`mt-0.5 font-semibold ${
+                        netlifyCheckResult.remoteReachable === 'ok'
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : 'text-[#B45309] dark:text-[#FF9F0A]'
+                      }`}
+                    >
+                      {netlifyCheckResult.remoteReachable === 'ok'
+                        ? `Online (${netlifyCheckResult.remoteRuntime || 'netlify'})`
+                        : 'Verificar abrindo /api/health'}
+                    </p>
+                  </div>
+
+                  <div className="rounded-[10px] bg-white/90 p-3 dark:bg-[#1C1C1E]/90">
+                    <span className="text-[11px] text-[#636366] dark:text-[#AEAEB2]">
+                      Banco Compartilhado ({netlifyCheckResult.firebaseProjectId})
+                    </span>
+                    <p
+                      className={`mt-0.5 font-semibold ${
+                        netlifyCheckResult.firebaseSynced
+                          ? 'text-[#15803D] dark:text-[#30D158]'
+                          : 'text-[#B45309] dark:text-[#FF9F0A]'
+                      }`}
+                    >
+                      {netlifyCheckResult.firebaseSynced
+                        ? 'Nuvem Firebase sincronizada'
+                        : 'Modo local (conecte o Google acima para nuvem)'}
+                    </p>
+                  </div>
+                </div>
+
+                <p className="mt-2.5 leading-relaxed text-[#636366] dark:text-[#AEAEB2]">
+                  {netlifyCheckResult.remoteNote}
+                </p>
+              </div>
+            )}
           </div>
         </div>
       )}

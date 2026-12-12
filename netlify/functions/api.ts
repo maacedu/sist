@@ -136,7 +136,18 @@ export default async function handler(req: Request): Promise<Response> {
       .replace(/^\/api/, '') || '/';
 
   if (req.method === 'GET' && routePath === '/health') {
-    return jsonResponse({ status: 'ok', service: 'el-nathan-inteligente', runtime: 'netlify' });
+    return new Response(
+      JSON.stringify({ status: 'ok', service: 'el-nathan-inteligente', runtime: 'netlify' }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Access-Control-Allow-Origin': '*',
+        },
+      }
+    );
   }
 
   if (req.method === 'GET' && routePath === '/auth/status') {
