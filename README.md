@@ -18,7 +18,7 @@ Sistema de gestão operacional e financeira para **El Nathan Transportes**: cont
 ## Tecnologias
 
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS, PWA (`vite-plugin-pwa`)
-- **Backend**: Node.js + Express (`server.ts`) com suporte opcional a Netlify Functions (`netlify/functions/api.ts`)
+- **Backend**: Node.js + Express (`server.ts`) com suporte opcional a Netlify Functions (`netlify/functions/api.mts`)
 - **Banco e Autenticação**: Firebase Authentication + Cloud Firestore (`firestore.rules`)
 - **IA (somente server-side)**: `@google/genai`
 
